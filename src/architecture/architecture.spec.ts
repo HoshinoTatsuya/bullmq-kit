@@ -23,3 +23,5 @@ rules.specsDoNotTimeWithWallClock(ARCH, {
 rules.noEmptyDirectories(ARCH, { minVisited: 4 });
 
 rules.typeCheckNotSuppressed(ARCH, { tsconfigs: { 'tsconfig.json': 28 } });
+
+rules.noForbiddenScripts(ARCH, { scripts: ['Cyrillic'], allowFiles: ['README.ru.md'], minFiles: 110 });

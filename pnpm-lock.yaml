@@ -170,8 +170,8 @@ importers:
         specifier: 2.5.12
         version: 2.5.12
       '@hoshinotatsuya/arch-gates':
-        specifier: ^0.12.2
-        version: 0.12.3(@jest/globals@30.2.0(supports-color@8.1.1))(typescript@5.9.3)
+        specifier: ^0.13.0
+        version: 0.13.0(@jest/globals@30.2.0(supports-color@8.1.1))(typescript@5.9.3)
       '@hoshinotatsuya/jest-groups':
         specifier: ^0.7.2
         version: 0.7.3(@typescript/typescript6@6.0.2)(typescript@5.9.3)
@@ -436,8 +436,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@hoshinotatsuya/arch-gates@0.12.3':
-    resolution: {integrity: sha512-u+BRQk8T+Bac1OWuCONVBKULR72QdNac0BXXaJlyvN9nuWzX/Qge/P2PD8yKOHG3TU4zUYOORw9/hVnMTgZ0Mg==}
+  '@hoshinotatsuya/arch-gates@0.13.0':
+    resolution: {integrity: sha512-xSuRq0ooy63Xe7nzaA7Ef7SkuGlg99MFBvucJEPlGpS0/CUCB7lcsSA8W2XtIJuLNKW6vUnJCMuEV3D7Cg6zRA==}
     engines: {node: '>=24.0.0'}
     peerDependencies:
       '@jest/globals': '>=29'
@@ -2283,7 +2283,7 @@ snapshots:
   '@biomejs/cli-win32-x64@2.5.12':
     optional: true
 
-  '@hoshinotatsuya/arch-gates@0.12.3(@jest/globals@30.2.0(supports-color@8.1.1))(typescript@5.9.3)':
+  '@hoshinotatsuya/arch-gates@0.13.0(@jest/globals@30.2.0(supports-color@8.1.1))(typescript@5.9.3)':
     dependencies:
       '@hoshinotatsuya/node-guard': 0.4.2
       '@typescript/typescript6': 6.0.2

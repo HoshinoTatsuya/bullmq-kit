@@ -107,7 +107,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.12",
-    "@hoshinotatsuya/arch-gates": "^0.12.2",
+    "@hoshinotatsuya/arch-gates": "^0.13.0",
     "@hoshinotatsuya/jest-groups": "^0.7.2",
     "@types/jest": "30.0.0",
     "@types/node": "24.0.15",
