@@ -6,27 +6,27 @@ import { QueueKeys } from 'bullmq';
 import { BULLMQ_KEYS } from './constants/bullmq-keys.constant';
 
 /**
- * Словарь ключей уборки против `QueueKeys` УСТАНОВЛЕННОЙ BullMQ: в прогоне
- * `test:oldest` `bullmq` подменён нижней границей, в `test:latest` — последняя.
- * На `QueueKeys` построен и `Queue.removeOrphanedJobs` самой BullMQ (5.72+):
- * ключ, которого нет в словаре, уборка сочла бы хэшем задачи.
+ * The cleanup key vocabulary against `QueueKeys` of the INSTALLED BullMQ: in the
+ * `test:oldest` run `bullmq` is replaced by the lower bound, in `test:latest` it is the latest.
+ * BullMQ's own `Queue.removeOrphanedJobs` (5.72+) is built on `QueueKeys` too:
+ * a key missing from the vocabulary would be taken by the cleanup for a job hash.
  */
-describe('BULLMQ_KEYS против QueueKeys установленной BullMQ', () => {
+describe('BULLMQ_KEYS against QueueKeys of the installed BullMQ', () => {
   const keys = Object.keys(new QueueKeys('bull').getKeys('q')).filter((key) => key !== '');
 
-  it('выборка не выродилась', () => {
+  it('the sample did not degenerate', () => {
     expect(keys.length).toBeGreaterThanOrEqual(15);
   });
 
-  it('каждый ключ очереди BullMQ — служебный в словаре', () => {
+  it('every BullMQ queue key is internal in the vocabulary', () => {
     expect(keys.filter((key) => !BULLMQ_KEYS.INTERNAL.includes(key as never))).toEqual([]);
   });
 
-  it('служебное словаря сверх QueueKeys — только пространство metrics:* (в QueueKeys его нет)', () => {
+  it('internal vocabulary entries beyond QueueKeys are only the metrics:* key space (QueueKeys does not have it)', () => {
     expect(BULLMQ_KEYS.INTERNAL.filter((key) => !keys.includes(key))).toEqual(['metrics']);
   });
 
-  it('каждый индекс статуса словаря — ключ BullMQ', () => {
+  it('every status index of the vocabulary is a BullMQ key', () => {
     const statuses = [
       ...BULLMQ_KEYS.ZSET_STATUSES,
       ...BULLMQ_KEYS.LIST_STATUSES,
@@ -37,12 +37,12 @@ describe('BULLMQ_KEYS против QueueKeys установленной BullMQ',
 });
 
 /**
- * Пер-задачные ключи, которые уборка удаляет вместе с хэшем сироты, — ровно
- * набор `removeJobKeys.lua` УСТАНОВЛЕННОЙ BullMQ (её собственное удаление
- * задачи). Ключ сверх него — удалили бы то, чего BullMQ не удаляет; ключ,
- * которого в словаре нет, — остался бы хвостом удалённой сироты.
+ * Per-job keys the cleanup deletes together with an orphan hash are exactly
+ * the set of `removeJobKeys.lua` of the INSTALLED BullMQ (its own job
+ * deletion). A key beyond it — we would delete what BullMQ does not delete; a key
+ * missing from the vocabulary — it would stay as a tail of a deleted orphan.
  */
-describe('AUX_SUFFIXES_DELETED_WITH_JOB против removeJobKeys.lua установленной BullMQ', () => {
+describe('AUX_SUFFIXES_DELETED_WITH_JOB against removeJobKeys.lua of the installed BullMQ', () => {
   const pkg = process.env.BULLMQ_UNDER_TEST ?? 'bullmq';
   const lua = readFileSync(
     join(dirname(require.resolve(`${pkg}/package.json`)), 'dist/cjs/commands/includes/removeJobKeys.lua'),
@@ -50,11 +50,11 @@ describe('AUX_SUFFIXES_DELETED_WITH_JOB против removeJobKeys.lua уста�
   );
   const suffixes = [...lua.matchAll(/jobKey \.\. ':([a-z-]+)'/g)].map((match) => match[1]);
 
-  it('выборка не выродилась', () => {
+  it('the sample did not degenerate', () => {
     expect(suffixes.length).toBeGreaterThanOrEqual(5);
   });
 
-  it('множество суффиксов совпадает', () => {
+  it('the suffix sets match', () => {
     expect([...BULLMQ_KEYS.AUX_SUFFIXES_DELETED_WITH_JOB].sort()).toEqual([...suffixes].sort());
   });
 });

@@ -5,16 +5,16 @@ import Redis from 'ioredis';
 import { GroupRateLimit } from './group-rate-limit';
 
 /**
- * Темп группы на НАСТОЯЩЕМ Redis: ведро токенов, время сервера. Утверждения —
- * про значения, которые отдаёт Redis (подсказка, срок ключа), а не про часы
- * теста.
+ * A group rate on REAL Redis: the token bucket, server time. The assertions are
+ * about the values Redis returns (the hint, the key TTL), not about the test's
+ * clocks.
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-describeRedis('GroupRateLimit [нужен REDIS_TEST_URL]', () => {
+describeRedis('GroupRateLimit [needs REDIS_TEST_URL]', () => {
   let redis: Redis;
   let prefix: string;
   let limiter: GroupRateLimit;
@@ -30,7 +30,7 @@ describeRedis('GroupRateLimit [нужен REDIS_TEST_URL]', () => {
     limiter = new GroupRateLimit(redis, { prefix });
   });
 
-  it('всплеск до ёмкости, дальше — отказ с ТОЧНОЙ подсказкой (интервал / ёмкость)', async () => {
+  it('a burst up to capacity, then a refusal with an EXACT hint (interval / capacity)', async () => {
     const rate = { limit: 5, intervalMs: 1_000 };
     const outcomes = [];
     for (let i = 0; i < 6; i += 1) {
@@ -39,12 +39,12 @@ describeRedis('GroupRateLimit [нужен REDIS_TEST_URL]', () => {
     expect(outcomes.slice(0, 5).map(({ outcome }) => outcome)).toEqual(Array(5).fill('acquired'));
     const refused = outcomes[5];
     expect(refused).toMatchObject({ outcome: 'limit', exact: true });
-    // Один токен наливается за 200 мс; с начала всплеска прошло немного — подсказка близка к 200.
+    // One token is poured in per 200 ms; little time passed since the burst started — the hint is close to 200.
     expect(refused?.retryAfterMs).toBeGreaterThan(100);
     expect(refused?.retryAfterMs).toBeLessThanOrEqual(200);
   });
 
-  it('по подсказке токен есть: ожидание retryAfterMs — следующий захват проходит', async () => {
+  it('per the hint a token is there: after waiting retryAfterMs the next take succeeds', async () => {
     const rate = { limit: 2, intervalMs: 400 };
     await limiter.take('g', rate);
     await limiter.take('g', rate);
@@ -54,28 +54,28 @@ describeRedis('GroupRateLimit [нужен REDIS_TEST_URL]', () => {
     expect((await limiter.take('g', rate)).outcome).toBe('acquired');
   });
 
-  it('группы независимы; ключ живёт не дольше полного наполнения ведра', async () => {
+  it('groups are independent; the key lives no longer than a full refill of the bucket', async () => {
     const rate = { limit: 3, intervalMs: 3_000 };
     await limiter.take('a', rate);
     expect((await limiter.take('b', rate)).outcome).toBe('acquired');
     const pttl = await redis.pttl(`${prefix}:a`);
-    // Взят один токен из трёх: до полного ведра — треть интервала.
+    // One of three tokens was taken: a third of the interval until a full bucket.
     expect(pttl).toBeGreaterThan(500);
     expect(pttl).toBeLessThanOrEqual(1_000);
   });
 
-  it('стоимость больше одного токена и неверные аргументы — отказ до Redis', async () => {
+  it('a cost of more than one token and invalid arguments are refused before Redis', async () => {
     const rate = { limit: 4, intervalMs: 1_000 };
     expect((await limiter.take('g', rate, 3)).outcome).toBe('acquired');
     expect((await limiter.take('g', rate, 3)).outcome).toBe('limit');
     await expect(limiter.take('g', rate, 5)).rejects.toThrow('cost');
     await expect(limiter.take('g', { limit: 0, intervalMs: 1_000 })).rejects.toThrow('limit');
     await expect(limiter.take('g', { limit: 1, intervalMs: 0 })).rejects.toThrow('intervalMs');
-    await expect(limiter.take(' ', rate)).rejects.toThrow('группа');
+    await expect(limiter.take(' ', rate)).rejects.toThrow('group');
     expect(() => new GroupRateLimit(redis, { prefix: ' ' })).toThrow('prefix');
   });
 
-  it('параллельные захваты атомарны: 30 одновременных при ёмкости 10 — ровно 10', async () => {
+  it('concurrent takes are atomic: 30 concurrent with a capacity of 10 — exactly 10', async () => {
     const results = await Promise.all(
       Array.from({ length: 30 }, () => limiter.take('hot', { limit: 10, intervalMs: 60_000 })),
     );

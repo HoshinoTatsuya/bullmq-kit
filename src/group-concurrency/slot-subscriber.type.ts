@@ -1,7 +1,7 @@
 /**
- * Соединение-подписчик для ожидания слота (`acquireWaiting`): ОТДЕЛЬНОЕ
- * соединение ioredis (`redis.duplicate()`) — в режиме подписки соединение
- * других команд не принимает. Подходит сам клиент ioredis.
+ * A subscriber connection for waiting for a slot (`acquireWaiting`): a SEPARATE
+ * ioredis connection (`redis.duplicate()`) — in subscribe mode a connection
+ * accepts no other commands. The ioredis client itself fits.
  */
 export interface SlotSubscriber {
   subscribe(...channels: string[]): Promise<unknown>;

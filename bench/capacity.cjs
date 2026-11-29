@@ -1,13 +1,13 @@
 'use strict';
 /**
- * Замер предела потолка групп. Запуск:
+ * Measurement of the group cap limits. Run:
  * `pnpm build && scripts/with-redis.sh node bench/capacity.cjs`.
  *
- * Меряется то, что решает при эксплуатации:
- *  1. пропускная способность «занять → снять» от числа параллельных вызывающих
- *     (одна горячая группа и много разных групп);
- *  2. цена захвата от числа держателей группы (ZSET: prune + ZCARD + ZRANGE);
- *  3. память Redis на группу — пространство ключей задаётся внешним вводом.
+ * What is measured is what matters in operation:
+ *  1. "acquire → release" throughput by the number of concurrent callers
+ *     (one hot group and many different groups);
+ *  2. the cost of an acquire by the number of group holders (ZSET: prune + ZCARD + ZRANGE);
+ *  3. Redis memory per group — the key space comes from external input.
  */
 const { performance } = require('node:perf_hooks');
 const Redis = require('ioredis');
@@ -54,26 +54,26 @@ async function cycles(url, { callers, groups, perCaller, limit }) {
 async function main() {
   const url = process.env.REDIS_TEST_URL;
   if (!url) {
-    throw new Error('REDIS_TEST_URL не задан: запуск через scripts/with-redis.sh');
+    throw new Error('REDIS_TEST_URL is not set: run via scripts/with-redis.sh');
   }
   const admin = new Redis(url);
   await admin.flushall();
 
-  console.log('## 1. занять → снять, пары в секунду (ttl 30 с)');
+  console.log('## 1. acquire → release, pairs per second (ttl 30 s)');
   for (const [label, groups, limit] of [
-    ['одна группа, потолок 10', 1, 10],
-    ['10 тыс. групп, потолок 10', 10_000, 10],
+    ['one group, cap 10', 1, 10],
+    ['10 k groups, cap 10', 10_000, 10],
   ]) {
     for (const callers of [1, 8, 32, 128]) {
       const result = await cycles(url, { callers, groups, perCaller: Math.ceil(8_000 / callers), limit });
       console.log(
-        `${label}; вызывающих ${callers}: ${result.perSecond}/с, p50 ${ms(result.p50)} мс, p99 ${ms(result.p99)} мс, отказов limit ${result.limited}`,
+        `${label}; callers ${callers}: ${result.perSecond}/s, p50 ${ms(result.p50)} ms, p99 ${ms(result.p99)} ms, limit refusals ${result.limited}`,
       );
     }
     await admin.flushall();
   }
 
-  console.log('## 2. захват при N держателях группы (без потолка)');
+  console.log('## 2. acquire with N group holders (no cap)');
   const slots = new GroupConcurrency(admin, { prefix: 'bench' });
   for (const holders of [0, 1_000, 100_000]) {
     await admin.flushall();
@@ -95,11 +95,11 @@ async function main() {
     }
     const slow = await admin.slowlog('get', 1);
     console.log(
-      `держателей ${holders}: p50 ${ms(pct(latencies, 50))} мс, p99 ${ms(pct(latencies, 99))} мс; slowlog ${slow.length}`,
+      `holders ${holders}: p50 ${ms(pct(latencies, 50))} ms, p99 ${ms(pct(latencies, 99))} ms; slowlog ${slow.length}`,
     );
   }
 
-  console.log('## 3. память на группу (1 держатель)');
+  console.log('## 3. memory per group (1 holder)');
   await admin.flushall();
   const before = Number(/used_memory:(\d+)/.exec(await admin.info('memory'))[1]);
   const pipeline = admin.pipeline();
@@ -109,7 +109,7 @@ async function main() {
   }
   await pipeline.exec();
   const after = Number(/used_memory:(\d+)/.exec(await admin.info('memory'))[1]);
-  console.log(`100 тыс. групп: ${Math.round((after - before) / 1024 / 1024)} МБ, ${Math.round((after - before) / 100_000)} байт на группу`);
+  console.log(`100 k groups: ${Math.round((after - before) / 1024 / 1024)} MB, ${Math.round((after - before) / 100_000)} bytes per group`);
   await admin.quit();
 }
 

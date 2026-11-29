@@ -1,9 +1,9 @@
 import { deepFreeze } from '../deep-freeze';
 
 /**
- * Индексы, которые считает инспектор, в порядке KEYS скрипта: первые четыре
- * скрипт читает по месту (`wait` — хвост, `active` — локи, `delayed` — первое
- * очко), поэтому порядок — часть контракта скрипта.
+ * The indexes the inspector counts, in the order of the script's KEYS: the script reads the first four
+ * in place (`wait` — the tail, `active` — locks, `delayed` — the first
+ * score), so the order is part of the script contract.
  */
 export const INSPECT_STATUSES = [
   'wait',

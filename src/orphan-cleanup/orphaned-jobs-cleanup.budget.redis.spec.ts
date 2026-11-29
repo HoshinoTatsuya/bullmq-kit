@@ -7,21 +7,21 @@ import { OrphanedJobsCleanup } from './orphaned-jobs-cleanup';
 import type { CleanupScanner } from './types/cleanup-redis.type';
 
 /**
- * Прогон, оборванный потолком, и следующий за ним: собранные кандидаты не
- * теряются, а узлы обхода не голодают. На НАСТОЯЩЕМ Redis и BullMQ; узлы и
- * порции SCAN — детерминированные двойники поверх настоящего SCAN, чтобы
- * граница порции не зависела от раскладки хэш-таблицы Redis.
+ * A run cut off by a cap and the one after it: collected candidates are not
+ * lost, and walk nodes do not starve. On REAL Redis and BullMQ; the nodes and
+ * SCAN pages are deterministic doubles on top of the real SCAN, so that a
+ * page boundary does not depend on the layout of the Redis hash table.
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
-/** Поля, которые storeJob.lua BullMQ пишет в хэш задачи (кроме `timestamp`). */
+/** Fields storeJob.lua of BullMQ writes into a job hash (besides `timestamp`). */
 const JOB_SHAPE = { name: 'lost', data: '{}', opts: '{}', delay: '0', priority: '0' };
 
 /**
- * Узел обхода: ключи очереди, отобранные `owns`, порциями по `size` в
- * алфавитном порядке; курсор — номер следующей порции. `onScan` — после
- * каждой порции (двигать часы).
+ * A walk node: the queue keys selected by `owns`, in pages of `size` in
+ * alphabetical order; the cursor is the number of the next page. `onScan` — after
+ * each page (to move the clock).
  */
 const node = (
   redis: Redis,
@@ -45,7 +45,7 @@ const node = (
   },
 });
 
-describeRedis('OrphanedJobsCleanup: бюджет прогона [нужен REDIS_TEST_URL]', () => {
+describeRedis('OrphanedJobsCleanup: run budget [needs REDIS_TEST_URL]', () => {
   let redis: Redis;
   let name: string;
   let queue: Queue;
@@ -74,7 +74,7 @@ describeRedis('OrphanedJobsCleanup: бюджет прогона [нужен REDI
   const orphan = async (jobId: string) => {
     await redis.hset(`${prefix()}:${jobId}`, { ...JOB_SHAPE, timestamp: String(Date.now() - 600_000) });
   };
-  /** Двойник живой задачи: хэш старше грейса и id в `completed`. */
+  /** A double of a live job: a hash older than the grace and its id in `completed`. */
   const live = async (jobId: string) => {
     await orphan(jobId);
     await redis.zadd(`${prefix()}:completed`, 1, jobId);
@@ -84,12 +84,12 @@ describeRedis('OrphanedJobsCleanup: бюджет прогона [нужен REDI
     Promise.all(ids.map(async (id) => [id, await redis.exists(`${prefix()}:${id}`)] as const));
 
   /**
-   * Время вышло на границе порций SCAN: курсор уже сохранён за порцией, а её
-   * кандидаты не проверены. Прежде они пропускались до следующего полного
-   * обхода (курсор их перешагнул); теперь переходят в следующий прогон.
+   * Time ran out on a SCAN page boundary: the cursor is already saved past the page, and its
+   * candidates are not checked. Previously they were skipped until the next full
+   * walk (the cursor stepped past them); now they carry over to the next run.
    */
-  it('кандидаты, не проверенные до потолка времени, проверяются следующим прогоном', async () => {
-    // Порция 1: a-live, a-lost-1, a-lost-2; порция 2: b-live, b-lost-1, b-lost-2.
+  it('candidates not checked before the time cap are checked by the next run', async () => {
+    // Page 1: a-live, a-lost-1, a-lost-2; page 2: b-live, b-lost-1, b-lost-2.
     for (const id of ['a-live', 'b-live']) {
       await live(id);
     }
@@ -114,7 +114,7 @@ describeRedis('OrphanedJobsCleanup: бюджет прогона [нужен REDI
     const first = await cleanup.run();
     expect(first).toMatchObject({ truncatedBy: 'time', deleted: 0, scanned: 3 });
 
-    // Между прогонами один кандидат ожил — его удалять нельзя.
+    // Between runs one candidate came alive — it must not be deleted.
     await redis.zadd(`${prefix()}:completed`, 2, 'a-lost-2');
     advance = false;
     const second = await cleanup.run();
@@ -131,11 +131,11 @@ describeRedis('OrphanedJobsCleanup: бюджет прогона [нужен REDI
   });
 
   /**
-   * Потолок оборвал прогон на ВТОРОМ узле: прежде следующий прогон начинал с
-   * первого узла с нуля (его курсор удалён как пройденный), снова упирался в
-   * тот же потолок, и второй узел не дообходился никогда.
+   * The cap cut the run off on the SECOND node: previously the next run started from
+   * the first node at zero (its cursor was removed as finished), hit
+   * the same cap again, and the second node was never walked to the end.
    */
-  it('прогон, оборванный на втором узле, следующим прогоном продолжает его, а не первый с нуля', async () => {
+  it('a run cut off on the second node is continued by the next run instead of the first node from zero', async () => {
     for (const id of ['n1-live-1', 'n1-live-2', 'n1-live-3']) {
       await live(id);
     }
@@ -164,7 +164,7 @@ describeRedis('OrphanedJobsCleanup: бюджет прогона [нужен REDI
     ]);
   });
 
-  it('пройдя все узлы, цикл обхода начинается заново: сирота на первом узле находится снова', async () => {
+  it('after all nodes are walked, the walk cycle starts anew: an orphan on the first node is found again', async () => {
     const n1 = node(redis, (key) => isJob(key) && key.includes(':n1-'), 100);
     const n2 = node(redis, (key) => isJob(key) && key.includes(':n2-'), 100);
     const cleanup = new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()], scanClients: [n1, n2] });
@@ -175,11 +175,11 @@ describeRedis('OrphanedJobsCleanup: бюджет прогона [нужен REDI
   });
 
   /**
-   * Класс находки «индекс не своего типа ронял весь снимок инспектора»: в
-   * уборке тот же WRONGTYPE на снимке индексов ронял весь прогон, и очереди
-   * после сломанной не убирались никогда.
+   * The class of the finding "an index of the wrong type failed the whole inspector snapshot": in
+   * the cleanup the same WRONGTYPE on the index snapshot failed the whole run, and queues
+   * after the broken one were never cleaned.
    */
-  it('индекс не своего типа — очередь не убирается и названа в отчёте, следующие убираются', async () => {
+  it('an index of the wrong type — the queue is not cleaned and is named in the report, the following ones are cleaned', async () => {
     const broken = `${prefix()}-broken`;
     const version = await redis.hget(`${prefix()}:meta`, 'version');
     try {

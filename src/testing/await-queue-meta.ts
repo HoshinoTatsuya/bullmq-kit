@@ -1,13 +1,13 @@
 import type Redis from 'ioredis';
 
 /**
- * Дождаться, пока очередь BullMQ запишет `meta.version`.
+ * Wait until a BullMQ queue writes `meta.version`.
  *
- * Конструктор `Queue` пишет meta АСИНХРОННО после `waitUntilReady()` и не даёт
- * этого дождаться: тест, читавший meta сразу после готовности, гонялся с
- * записью и падал на `null` (флак на прогоне публикации 15.11). Ожидание —
- * ограниченное число обращений к Redis, без часов; запись не появилась —
- * отказ с причиной.
+ * The `Queue` constructor writes meta ASYNCHRONOUSLY after `waitUntilReady()` and offers no way
+ * to wait for it: a test that read meta right after readiness raced with the
+ * write and failed on `null` (a flake on the publish run of 15.11). The wait is
+ * a bounded number of Redis calls, without clocks; if the write did not appear —
+ * a refusal with a reason.
  */
 export async function awaitQueueMeta(redis: Redis, queuePrefix: string): Promise<string> {
   for (let attempt = 0; attempt < 200; attempt += 1) {
@@ -16,5 +16,5 @@ export async function awaitQueueMeta(redis: Redis, queuePrefix: string): Promise
       return version;
     }
   }
-  throw new Error(`очередь ${queuePrefix} не записала meta.version за 200 обращений к Redis`);
+  throw new Error(`queue ${queuePrefix} did not write meta.version within 200 Redis calls`);
 }

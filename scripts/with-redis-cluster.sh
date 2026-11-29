@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Поднимает Redis Cluster из трёх мастеров, отдаёт адреса в
-# REDIS_CLUSTER_TEST_NODES (`хост:порт,…`) и запускает переданную команду.
-# Адреса уже заданы — ничего не поднимает. Есть redis-server (CI: `apk add
-# redis`) — узлы процессами; нет — в ОДНОМ контейнере docker: узлы видят друг
-# друга по 127.0.0.1, а клиент с хоста — по тем же портам (announce-ip
-# 127.0.0.1, порты проброшены один в один). Всё снимается при любом исходе.
+# Starts a Redis Cluster of three masters, passes the addresses in
+# REDIS_CLUSTER_TEST_NODES (`host:port,…`) and runs the given command.
+# If the addresses are already set, it starts nothing. If redis-server is available (CI: `apk add
+# redis`) — nodes as processes; otherwise — in ONE docker container: the nodes see each
+# other via 127.0.0.1, and a client on the host via the same ports (announce-ip
+# 127.0.0.1, ports mapped one to one). Everything is torn down on any outcome.
 set -euo pipefail
 if [[ -n "${REDIS_CLUSTER_TEST_NODES:-}" ]]; then
   exec "$@"
@@ -57,7 +57,7 @@ for _ in 1 2 3 4 5; do
   fi
 done
 if [[ -z "${started}" ]]; then
-  echo "Redis Cluster не поднялся: порты заняты или нет docker/redis-server" >&2
+  echo "Redis Cluster did not start: ports are taken or there is no docker/redis-server" >&2
   exit 1
 fi
 
@@ -82,5 +82,5 @@ for _ in $(seq 1 100); do
   if cli -p "${BASE}" cluster info | grep -q "cluster_state:ok"; then break; fi
   sleep 0.2
 done
-cli -p "${BASE}" cluster info | grep -q "cluster_state:ok" || { echo "кластер не собрался" >&2; exit 1; }
+cli -p "${BASE}" cluster info | grep -q "cluster_state:ok" || { echo "the cluster did not form" >&2; exit 1; }
 REDIS_CLUSTER_TEST_NODES="$(echo ${NODES} | tr ' ' ',')" "$@"

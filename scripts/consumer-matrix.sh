@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Матрица потребителей: собранный пакет (npm pack) ставится в одноразовые
-# проекты с разными мажорами клиентов (ioredis 5/6, BullMQ 5/6, без BullMQ) и
-# TypeScript (5.9, 6.0, 7). Установка — npm БЕЗ --legacy-peer-deps: npm строг
-# к peerDependencies, и узкий peer пакета даёт ERESOLVE у каждого потребителя
-# новой версии клиента (так ломалась 0.6.0 на ioredis 6). В каждом проекте:
-# tsc над кодом, который передаёт НАСТОЯЩИЕ клиенты в API пакета (структурные
-# порты обязаны принять их типы), проверка «ни один экспорт не стал any», и
-# рантайм каждого входа пакета тем условием exports, которое выбирает
-# потребитель (require для CJS, import для ESM).
+# Consumer matrix: the built package (npm pack) is installed into throwaway
+# projects with different client majors (ioredis 5/6, BullMQ 5/6, without BullMQ) and
+# TypeScript (5.9, 6.0, 7). Installation is npm WITHOUT --legacy-peer-deps: npm is strict
+# about peerDependencies, and a narrow peer of the package gives ERESOLVE to every consumer of a
+# new client version (that is how 0.6.0 broke on ioredis 6). In each project:
+# tsc over code that passes REAL clients into the package API (the structural
+# ports must accept their types), a check that "no export became any", and the
+# runtime of every package entry point under the exports condition the
+# consumer picks (require for CJS, import for ESM).
 #
-# Запуск: scripts/consumer-matrix.sh (через run-serial, как и тесты).
-# Каталоги — из mkdtemp, удаляются в конце.
+# Run: scripts/consumer-matrix.sh (through run-serial, like the tests).
+# Directories come from mkdtemp and are removed at the end.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bullmq-kit-consumers-XXXXXX")"
@@ -24,14 +24,14 @@ trap cleanup EXIT
 (cd "${ROOT}" && pnpm build >/dev/null && npm pack --silent --pack-destination "${WORK}" >/dev/null)
 TARBALL="$(ls "${WORK}"/hoshinotatsuya-bullmq-kit-*.tgz)"
 
-# Код потребителя: настоящие Redis/Cluster ioredis и Worker/Queue/Job BullMQ — в API пакета.
+# Consumer code: real ioredis Redis/Cluster and BullMQ Worker/Queue/Job passed into the package API.
 CONSUMER_REDIS_TS="import { Cluster, Redis } from 'ioredis';
 import { FairShare, GroupConcurrency, GroupRateLimit, type GroupConcurrencyRedis, type SlotSubscriber } from '@hoshinotatsuya/bullmq-kit';
 import { BULLMQ_SUPPORTED_VERSIONS, OrphanedJobsCleanup, unsupportedBullmqVersion, type CleanupRedis } from '@hoshinotatsuya/bullmq-kit/orphan-cleanup';
 import { QueueInspector, toPrometheus, type QueueHealth } from '@hoshinotatsuya/bullmq-kit/inspect';
 
-// skipLibCheck прячет ошибки в декларациях пакета, а нерезолвящийся импорт в них
-// молча становится any. Утверждение ниже не компилируется, если хоть один экспорт стал any.
+// skipLibCheck hides errors in the package declarations, and an unresolvable import in them
+// silently becomes any. The assertion below does not compile if any export became any.
 type IsAny<T> = 0 extends 1 & T ? true : false;
 type NotAny<T> = IsAny<T> extends true ? never : true;
 export const typed: [
@@ -68,8 +68,8 @@ export const delayed = (token: string) =>
 export const retried = (entry: Job<DeadLetterEntry>) => retryDeadLetter(entry, queue);
 "
 
-# Рантайм: каждый вход грузится, уборка строится над ленивым клиентом (без Redis),
-# а гейт версии принимает последнюю BullMQ своего мажора.
+# Runtime: every entry point loads, the cleanup is built over a lazy client (without Redis),
+# and the version gate accepts the latest BullMQ of its major.
 RUNTIME_BODY='
   const { Redis } = ioredis;
   const redis = new Redis({ lazyConnect: true });
@@ -125,7 +125,7 @@ JSON
 JSON
   printf '%s' "${CONSUMER_REDIS_TS}" >"${dir}/src/redis-consumer.ts"
   if [[ -n "${bullmq}" ]]; then
-    # ESM с nodenext требует расширение в относительном импорте.
+    # ESM with nodenext requires an extension in a relative import.
     if [[ "${type}" == "module" ]]; then
       printf '%s' "${CONSUMER_BULLMQ_TS}" | sed "s#'./redis-consumer'#'./redis-consumer.js'#" >"${dir}/src/bullmq-consumer.ts"
     else
@@ -133,18 +133,18 @@ JSON
     fi
   fi
   if ! (cd "${dir}" && npm install --no-audit --no-fund --loglevel=error >"${dir}/install.log" 2>&1); then
-    echo "${label}: установка npm (без --legacy-peer-deps) — КРАСНАЯ"; grep -E 'ERESOLVE|peer|error' "${dir}/install.log" | head -6
+    echo "${label}: npm install (without --legacy-peer-deps) — RED"; grep -E 'ERESOLVE|peer|error' "${dir}/install.log" | head -6
     failures=$((failures + 1)); return
   fi
   local installed
   installed="$(cd "${dir}" && node -p 'const v = (n) => { try { return require(n + "/package.json").version } catch { return "—" } }; ["ioredis " + v("ioredis"), "bullmq " + v("bullmq"), "typescript " + v("typescript")].join(", ")')"
-  echo "${label}: установлено ${installed}"
+  echo "${label}: installed ${installed}"
   if (cd "${dir}" && node_modules/.bin/tsc -p tsconfig.json >"${dir}/tsc.log" 2>&1); then
-    echo "${label}: tsc — зелёный"
+    echo "${label}: tsc — green"
   else
-    echo "${label}: tsc — КРАСНЫЙ"; head -8 "${dir}/tsc.log"; failures=$((failures + 1))
+    echo "${label}: tsc — RED"; head -8 "${dir}/tsc.log"; failures=$((failures + 1))
   fi
-  # Без BullMQ вход /bullmq не грузится (bullmq — необязательный peer); остальные обязаны.
+  # Without BullMQ the /bullmq entry point does not load (bullmq is an optional peer); the others must.
   local runtime kit_esm="null" kit_cjs="null"
   if [[ -n "${bullmq}" ]]; then
     kit_esm="await import('@hoshinotatsuya/bullmq-kit/bullmq')"
@@ -156,9 +156,9 @@ JSON
     runtime="const ioredis = require('ioredis'); const root = require('@hoshinotatsuya/bullmq-kit'); const kit = ${kit_cjs}; const orphan = require('@hoshinotatsuya/bullmq-kit/orphan-cleanup'); const inspect = require('@hoshinotatsuya/bullmq-kit/inspect'); ${RUNTIME_BODY}"
   fi
   if (cd "${dir}" && node --input-type="${type}" -e "${runtime}" >"${dir}/runtime.log" 2>&1); then
-    echo "${label}: рантайм входов — зелёный"
+    echo "${label}: entry point runtime — green"
   else
-    echo "${label}: рантайм входов — КРАСНЫЙ"; head -5 "${dir}/runtime.log"; failures=$((failures + 1))
+    echo "${label}: entry point runtime — RED"; head -5 "${dir}/runtime.log"; failures=$((failures + 1))
   fi
 }
 
@@ -171,7 +171,7 @@ run_case oldest commonjs node16 node16 5.11.1 5.72.0 5.9.3 24.0.15
 run_case without-bullmq module nodenext nodenext 6.0.0 "" 7.0.2 26.6.6
 
 if [[ "${failures}" -gt 0 ]]; then
-  echo "матрица потребителей: красных ${failures}"
+  echo "consumer matrix: ${failures} red"
   exit 1
 fi
-echo "матрица потребителей: все зелёные"
+echo "consumer matrix: all green"

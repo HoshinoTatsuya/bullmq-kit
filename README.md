@@ -3,7 +3,7 @@
 [![npm](https://img.shields.io/npm/v/@hoshinotatsuya/bullmq-kit.svg)](https://www.npmjs.com/package/@hoshinotatsuya/bullmq-kit)
 [![CI](https://github.com/HoshinoTatsuya/bullmq-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/HoshinoTatsuya/bullmq-kit/actions/workflows/ci.yml)
 
-[Русская версия](./README.ru.md) · [Changelog](./CHANGELOG.md)
+[Russian version](./README.ru.md) · [Changelog](./CHANGELOG.md)
 
 Redis building blocks for BullMQ workers, each one written against a failure seen in real operation:
 
@@ -333,7 +333,7 @@ createServer((_request, response) => {
 - **Orphan cleanup cost** is orphans × length of the status lists (`LPOS` walks a list fully for an absent id): about 1 ms per orphan per 100 k list items, during which Redis serves others more slowly. `maxListScan`, `maxListWorkPerBatch` and `maxJobsPerRun` bound it; numbers in [`bench/`](./bench).
 - **The dead-letter copy is best effort:** it is made by an event in the worker process; a process that dies between the failure and the copy does not make it.
 - **Not provided:** a wrapper over the whole BullMQ API, a scheduler of repeatable jobs (BullMQ has job schedulers), slot holders without a deadline, preemption in `FairShare`.
-- **Messages:** error messages, log lines and Prometheus `HELP` texts are in Russian. Programmatic fields (`outcome`, `reason`, report fields, error classes) are stable; do not parse message texts.
+- **Messages:** error messages, log lines and Prometheus `HELP` texts are in English. Programmatic fields (`outcome`, `reason`, report fields, error classes) are stable; do not parse message texts.
 
 ## Failure behavior
 

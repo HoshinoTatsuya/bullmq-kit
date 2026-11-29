@@ -1,7 +1,7 @@
 import { deepFreeze } from '../deep-freeze';
 import type { INSPECT_STATUSES } from './inspect-statuses.constant';
 
-/** Тип Redis каждого индекса `INSPECT_STATUSES` (в том же порядке): ключ другого типа не читается. */
+/** The Redis type of each `INSPECT_STATUSES` index (in the same order): a key of another type is not read. */
 export const INSPECT_STATUS_TYPES: Readonly<Record<(typeof INSPECT_STATUSES)[number], 'list' | 'zset'>> = {
   wait: 'list',
   active: 'list',

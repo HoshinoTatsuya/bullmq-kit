@@ -3,15 +3,15 @@ import { join } from 'node:path';
 import * as ts from 'typescript';
 
 /**
- * Структурные порты пакета против НАСТОЯЩИХ типов клиента: ioredis 5 и 6,
- * BullMQ 5 и 6 (псевдонимы в devDependencies). Порт описан своим интерфейсом,
- * и рантайм с новой мажорной версией клиента обычно работает, а компиляция
- * потребителя — нет: в ioredis 6 у `zrange` аргумент `stop` перестал принимать
- * число, и `new OrphanedJobsCleanup(redis)` давал TS2345 при работающем коде.
+ * The package's structural ports against the REAL client types: ioredis 5 and 6,
+ * BullMQ 5 and 6 (aliases in devDependencies). A port is described by its own interface,
+ * and the runtime with a new major version of the client usually works, while the consumer's
+ * compilation does not: in ioredis 6 the `stop` argument of `zrange` stopped accepting
+ * a number, and `new OrphanedJobsCleanup(redis)` gave TS2345 with working code.
  *
- * Код потребителя компилируется программой TypeScript в памяти: модуль
- * `consumer.ts` рядом с исходниками пакета, импорты пакета — из `src`,
- * клиентов — по имени пакета (так их разрешает потребитель).
+ * The consumer code is compiled by an in-memory TypeScript program: the module
+ * `consumer.ts` next to the package sources, package imports from `src`,
+ * clients by package name (that is how a consumer resolves them).
  */
 const ROOT = join(__dirname, '..');
 
@@ -59,7 +59,7 @@ export const delayed = (token: string) =>
 export const retried = (entry: Job<DeadLetterEntry>) => retryDeadLetter(entry, queue);
 `;
 
-/** Ошибки компиляции кода потребителя — текстом, с позицией. */
+/** Compilation errors of the consumer code — as text, with the position. */
 const diagnosticsFor = (ioredis: string, bullmq: string): string[] => {
   const fileName = join(ROOT, 'src', `consumer-${`${ioredis}-${bullmq}`.replace(/[^a-z0-9-]/gi, '-')}.ts`);
   const options: ts.CompilerOptions = {
@@ -97,28 +97,28 @@ const diagnosticsFor = (ioredis: string, bullmq: string): string[] => {
   });
 };
 
-describe('код потребителя компилируется с каждой поддерживаемой парой клиентов', () => {
+describe('consumer code compiles with each supported pair of clients', () => {
   it.each([
     ['ioredis', 'bullmq'],
     ['ioredis', 'bullmq-5'],
     ['ioredis-5', 'bullmq-6-oldest'],
     ['ioredis-5', 'bullmq-oldest'],
   ] as const)(
-    '%s + %s: ошибок нет',
+    '%s + %s: no errors',
     (ioredis, bullmq) => {
       expect(diagnosticsFor(ioredis, bullmq)).toEqual([]);
     },
     60_000,
   );
 
-  it('прогон идёт против заявленной ioredis (IOREDIS_UNDER_TEST), а не той же последней', () => {
+  it('the run goes against the declared ioredis (IOREDIS_UNDER_TEST), not the same latest one', () => {
     const { version } = require('ioredis/package.json') as { version: string };
     expect(Number(version.split('.')[0])).toBe(process.env.IOREDIS_UNDER_TEST === 'ioredis-5' ? 5 : 6);
   });
 
-  it('проверка не холостая: несовместимый порт даёт ошибку', () => {
-    // Тот же код с заведомо чужим «клиентом» обязан не компилироваться: иначе
-    // зелёные случаи выше означали бы, что импорты разрешились в any.
+  it('the check is not idle: an incompatible port gives an error', () => {
+    // The same code with a deliberately foreign "client" must not compile: otherwise
+    // the green cases above would mean that the imports resolved to any.
     const broken = consumer('node:events', 'bullmq');
     expect(broken).toContain("from 'node:events'");
     expect(diagnosticsFor('node:events', 'bullmq').length).toBeGreaterThan(0);

@@ -2,11 +2,11 @@ import type { DeadLetterEntry } from './dead-letter-entry.type';
 import type { RetryTargetQueue } from './retry-target-queue.type';
 
 /**
- * Повторить задачу из очереди мёртвых в её исходной очереди. Исходная задача
- * ещё лежит в failed — её `retry()` (тот же id, история попыток); удалена
- * политикой хранения — добавляется заново с тем же id и безопасными opts.
- * Добавить заново, пока исходная лежит в failed, нельзя: BullMQ вернул бы
- * существующую задачу и ничего не поставил. Копия в очереди мёртвых снимается.
+ * Retry a job from the dead-letter queue in its original queue. If the original job
+ * is still in failed — its `retry()` (the same id, the attempt history); if it was removed
+ * by the retention policy — it is added anew with the same id and safe opts.
+ * Adding it anew while the original is in failed is not possible: BullMQ would return
+ * the existing job and enqueue nothing. The copy in the dead-letter queue is removed.
  */
 export async function retryDeadLetter(
   entry: { readonly data: DeadLetterEntry; remove(): Promise<void> },
@@ -14,7 +14,7 @@ export async function retryDeadLetter(
 ): Promise<'retried' | 'readded'> {
   if (entry.data.queue !== target.name) {
     throw new Error(
-      `retryDeadLetter: задача из очереди «${entry.data.queue}», а повтор — в «${target.name}»`,
+      `retryDeadLetter: the job is from queue "${entry.data.queue}", but the retry targets "${target.name}"`,
     );
   }
   const original = await target.getJob(entry.data.jobId);
@@ -24,7 +24,7 @@ export async function retryDeadLetter(
     outcome = 'retried';
   } else if (original !== undefined) {
     throw new Error(
-      `retryDeadLetter: задача ${entry.data.jobId} в «${target.name}» есть и не в failed — повтор задвоил бы её`,
+      `retryDeadLetter: job ${entry.data.jobId} exists in "${target.name}" and is not in failed — a retry would duplicate it`,
     );
   } else {
     await target.add(entry.data.name, entry.data.data, { ...entry.data.opts, jobId: entry.data.jobId });

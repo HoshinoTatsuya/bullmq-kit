@@ -1,20 +1,20 @@
-# Библиотека — самостоятельный пакет (свой репозиторий). pnpm 11+ не запускает
-# install-скрипты зависимостей без явного решения.
+# The library is a standalone package (its own repository). pnpm 11+ does not run
+# dependency install scripts without an explicit decision.
 packages:
   - '.'
 engineStrict: true
 minimumReleaseAgeExclude:
-  # Инструменты разработки того же автора ставятся сразу после их публикации.
+  # Development tools by the same author are installed right after they are published.
   - '@hoshinotatsuya/arch-gates'
   - '@hoshinotatsuya/jest-groups'
   - '@hoshinotatsuya/node-guard'
-  # Последняя BullMQ (devDependency, набор `test:latest`) моложе суток на момент
-  # подъёма; исключение — ровно на эту версию, не на пакет.
+  # The latest BullMQ (a devDependency, the `test:latest` suite) was less than a day old at the time
+  # of the bump; the exception is for exactly this version, not for the package.
   - bullmq@6.7.7
 allowBuilds:
-  # Нативный наблюдатель файлов jest-haste-map (jest 30.5+, режим --watch). Готовые бинарники — в
-  # необязательных пакетах @parcel/watcher-<платформа>; install-скрипт собирает из исходников только
-  # при npm_config_build_from_source=true, то есть без него ничего не теряется.
+  # The native file watcher of jest-haste-map (jest 30.5+, --watch mode). Prebuilt binaries are in
+  # the optional packages @parcel/watcher-<platform>; the install script builds from source only
+  # with npm_config_build_from_source=true, so nothing is lost without it.
   '@parcel/watcher': false
-  # Необязательный нативный ускоритель msgpackr (его тянет bullmq); JS-fallback работает.
+  # An optional native accelerator of msgpackr (pulled in by bullmq); the JS fallback works.
   msgpackr-extract: false

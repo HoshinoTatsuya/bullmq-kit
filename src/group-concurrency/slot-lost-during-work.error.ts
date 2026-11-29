@@ -1,14 +1,14 @@
 import { SlotLostError } from './slot-lost.error';
 
 /**
- * Работа `withSlot` вернула значение, но слот был потерян во время неё: в
- * группу уже могли пройти другие, то есть потолок мог быть превышен, пока
- * работа доделывала своё. Прежде вызов отвечал `acquired` — тихий успех,
- * неотличимый от работы под слотом.
+ * The `withSlot` work returned a value, but the slot was lost during it: others
+ * may already have entered the group, that is, the cap may have been exceeded while the
+ * work was finishing. Previously the call answered `acquired` — a silent success,
+ * indistinguishable from work under the slot.
  *
- * Подкласс `SlotLostError`: обработчик потери ловит оба случая одной
- * проверкой. Значение работы не теряется — `value`; исходная потеря, которую
- * видел сигнал работы, — `cause`.
+ * A subclass of `SlotLostError`: a loss handler catches both cases with one
+ * check. The work's value is not lost — `value`; the original loss that the
+ * work's signal saw is `cause`.
  */
 export class SlotLostDuringWorkError extends SlotLostError {
   public readonly value: unknown;
@@ -17,7 +17,7 @@ export class SlotLostDuringWorkError extends SlotLostError {
     super(
       lost.group,
       lost.holder,
-      `${lost.reason}; работа доработала после потери и вернула значение (value)`,
+      `${lost.reason}; the work finished after the loss and returned a value (value)`,
       {
         cause: lost,
       },

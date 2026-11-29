@@ -7,21 +7,21 @@ import { DELAY_ON_LIMIT_DEFAULTS } from './delay-on-limit.constant';
 import type { DelayableJob, DelayOnLimitOptions } from './delay-on-limit-options.type';
 
 /**
- * Захват слота в процессоре Worker BullMQ: при `limit` задача уходит в delayed
- * — не в failed и без траты попытки (`moveToDelayed` + `DelayedError`: Worker
- * признаёт эту ошибку штатной и попыток не считает).
+ * Slot acquisition in a BullMQ Worker processor: on `limit` the job goes to delayed
+ * — not to failed and without spending an attempt (`moveToDelayed` + `DelayedError`: the Worker
+ * treats this error as expected and does not count attempts).
  *
- * Задержка — экспоненциальная от `minDelayMs` по числу уже сделанных отсрочек
- * этой задачи (`attemptsStarted − attemptsMade − 1`), с потолком `maxDelayMs` и
- * подсказкой `retryAfterMs`. Подсказка — ХУДШИЙ случай («освободится, если
- * все держатели перестанут продлевать»): с продлением (`withSlot`) она почти
- * всегда равна полному сроку слота, а слоты освобождаются раньше. Прежде
- * задержка равнялась подсказке, и каждая упёршаяся задача ждала ~срок слота
- * (замер: подсказка p50 30 с при фактическом ожидании p50 0.56 с).
+ * The delay is exponential from `minDelayMs` by the number of postponements this job
+ * has already had (`attemptsStarted − attemptsMade − 1`), capped by `maxDelayMs` and
+ * by the `retryAfterMs` hint. The hint is the WORST case ("frees up if
+ * all holders stop extending"): with extension (`withSlot`) it is almost
+ * always the full slot TTL, while slots free up earlier. Previously
+ * the delay equalled the hint, and every job that hit the cap waited ~the slot TTL
+ * (measured: hint p50 30 s with an actual wait p50 of 0.56 s).
  *
- * Каждая отсрочка — новый старт задачи: `attemptsStarted` растёт, и
- * `maxStartedAttempts` Worker'а считает отсрочки наравне со стартами. Ставьте его
- * с запасом на них или не ставьте.
+ * Every postponement is a new job start: `attemptsStarted` grows, and the
+ * Worker's `maxStartedAttempts` counts postponements on a par with starts. Set it
+ * with headroom for them or do not set it.
  *
  * ```ts
  * new Worker(name, async (job, token) => {
@@ -30,12 +30,12 @@ import type { DelayableJob, DelayOnLimitOptions } from './delay-on-limit-options
  * });
  * ```
  *
- * `token` — второй аргумент процессора: по нему BullMQ проверяет, что задачу
- * всё ещё держит этот воркер. Отказ `moveToDelayed` (лок потерян) пробрасывается
- * как есть — это не отказ потолка.
+ * `token` is the processor's second argument: BullMQ uses it to check that the job
+ * is still held by this worker. A `moveToDelayed` refusal (lock lost) is rethrown
+ * as is — it is not a cap refusal.
  *
- * Принимает любой захват с подсказкой: `acquireDetailed`, `reserveDetailed`,
- * `acquireMany`. Возвращает исход успеха (`acquired` или `held`).
+ * Accepts any acquire with a hint: `acquireDetailed`, `reserveDetailed`,
+ * `acquireMany`. Returns the success outcome (`acquired` or `held`).
  */
 export async function acquireOrDelay(
   job: DelayableJob,
@@ -44,16 +44,16 @@ export async function acquireOrDelay(
   options: DelayOnLimitOptions = {},
 ): Promise<AcquireOutcome> {
   if (typeof token !== 'string' || token === '') {
-    // Без токена BullMQ подставит '0' и moveToDelayed пройдёт без проверки лока:
-    // задачу, которую уже взял другой воркер, этот отложил бы повторно.
-    throw new Error('acquireOrDelay: token пуст — передайте второй аргумент процессора Worker');
+    // Without a token BullMQ substitutes '0' and moveToDelayed passes without a lock check:
+    // a job already taken by another worker would be postponed again by this one.
+    throw new Error('acquireOrDelay: token is empty — pass the second argument of the Worker processor');
   }
   const delay = delayResolver(options);
-  // Та же зажимка и добавка, но с показателем, при котором экспонента не меньше подсказки.
+  // The same clamp and jitter, but with an exponent at which the exponential is no less than the hint.
   const exactDelay = (hint: number) => delay(hint, DELAY_ON_LIMIT_DEFAULTS.MAX_BACKOFF_EXPONENT);
   const maxWait = options.maxTotalWaitMs;
   if (maxWait !== undefined && (!Number.isInteger(maxWait) || maxWait <= 0)) {
-    throw new Error(`maxTotalWaitMs — целое больше нуля, получено ${maxWait}`);
+    throw new Error(`maxTotalWaitMs must be an integer greater than zero, got ${maxWait}`);
   }
   const result = await acquire();
   if (result.outcome !== ACQUIRE_OUTCOME.limit) {
@@ -62,17 +62,19 @@ export async function acquireOrDelay(
   const now = (options.now ?? Date.now)();
   if (maxWait !== undefined) {
     if (job.timestamp === undefined) {
-      // «Не знаем, сколько ждёт» — не повод ждать вечно и не повод падать молча.
-      throw new Error('maxTotalWaitMs задан, а у задачи нет timestamp — суммарное ожидание не посчитать');
+      // "We do not know how long it has waited" is no reason to wait forever and no reason to fail silently.
+      throw new Error(
+        'maxTotalWaitMs is set, but the job has no timestamp — the total wait cannot be computed',
+      );
     }
     if (now - job.timestamp >= maxWait) {
       throw new UnrecoverableError(
-        `слот не освободился за ${maxWait} мс с создания задачи — потолок ожидания (maxTotalWaitMs)`,
+        `the slot did not free up within ${maxWait} ms of the job's creation — the wait cap (maxTotalWaitMs)`,
       );
     }
   }
   const delaysSoFar = Math.max(0, (job.attemptsStarted ?? 1) - (job.attemptsMade ?? 0) - 1);
-  // Точная подсказка (темп) — ждать ровно её: экспонента разбудила бы раньше, чем токен появится.
+  // An exact hint (rate) — wait exactly that long: the exponential would wake up before the token appears.
   const wait =
     result.exact === true && result.retryAfterMs !== null
       ? exactDelay(result.retryAfterMs)
@@ -82,12 +84,12 @@ export async function acquireOrDelay(
 }
 
 /**
- * Задержка `n`-й отсрочки: `minDelayMs · 2ⁿ`, не больше потолка — меньшего из
- * `maxDelayMs` и подсказки (или задержки закрытой группы), не меньше
- * `minDelayMs`; плюс добавка `[0, max(jitterMs, задержка · jitterFraction))` — разброс растёт
- * с задержкой, иначе задачи одной волны просыпались бы толпой. Настройки
- * проверяются ДО захвата: неверная настройка, обнаруженная после, оставила бы
- * задачу в active с исключением вместо delayed.
+ * Delay of the `n`-th postponement: `minDelayMs · 2ⁿ`, no more than the cap — the lesser of
+ * `maxDelayMs` and the hint (or the closed-group delay), no less than
+ * `minDelayMs`; plus jitter `[0, max(jitterMs, delay · jitterFraction))` — the spread grows
+ * with the delay, otherwise the jobs of one wave would wake up in a crowd. The options
+ * are checked BEFORE the acquire: an invalid option discovered afterwards would leave the
+ * job in active with an exception instead of in delayed.
  */
 export function delayResolver(
   options: DelayOnLimitOptions = {},
@@ -101,10 +103,10 @@ export function delayResolver(
   const jitter = nonNegativeInteger('jitterMs', options.jitterMs ?? DELAY_ON_LIMIT_DEFAULTS.JITTER_MS);
   const fraction = options.jitterFraction ?? DELAY_ON_LIMIT_DEFAULTS.JITTER_FRACTION;
   if (!(fraction >= 0 && fraction <= 1)) {
-    throw new Error(`jitterFraction — число от 0 до 1, получено ${fraction}`);
+    throw new Error(`jitterFraction must be a number from 0 to 1, got ${fraction}`);
   }
   if (min > max) {
-    throw new Error(`minDelayMs (${min}) больше maxDelayMs (${max})`);
+    throw new Error(`minDelayMs (${min}) is greater than maxDelayMs (${max})`);
   }
   const random = options.random ?? Math.random;
   return (retryAfterMs, delaysSoFar = 0) => {
@@ -119,7 +121,7 @@ export function delayResolver(
 
 function nonNegativeInteger(name: string, value: number): number {
   if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`${name} — целое ≥ 0, получено ${value}`);
+    throw new Error(`${name} must be an integer ≥ 0, got ${value}`);
   }
   return value;
 }

@@ -1,18 +1,18 @@
 /**
- * Входы пакета. `bullmq` — НЕОБЯЗАТЕЛЬНЫЙ peer: проект, которому нужен только
- * `GroupConcurrency`, ставит один ioredis, и корневой вход обязан грузиться без
- * bullmq. Поэтому `acquireOrDelay` живёт во входе `@hoshinotatsuya/bullmq-kit/bullmq`,
- * а не реэкспортируется из корня. Без Redis: подменяется сам модуль `bullmq` —
- * его загрузка бросает, и видно, какой вход его тянет.
+ * Package entry points. `bullmq` is an OPTIONAL peer: a project that only needs
+ * `GroupConcurrency` installs only ioredis, and the root entry point must load without
+ * bullmq. That is why `acquireOrDelay` lives in the entry point `@hoshinotatsuya/bullmq-kit/bullmq`
+ * and is not re-exported from the root. Without Redis: the `bullmq` module itself is replaced —
+ * loading it throws, and it is visible which entry point pulls it in.
  */
-describe('входы пакета', () => {
+describe('package entry points', () => {
   const forbidBullmq = () => {
     jest.doMock('bullmq', () => {
-      throw new Error('bullmq загружен');
+      throw new Error('bullmq loaded');
     });
   };
 
-  it('корневой вход грузится без bullmq и acquireOrDelay не отдаёт', () => {
+  it('the root entry point loads without bullmq and does not expose acquireOrDelay', () => {
     jest.isolateModules(() => {
       forbidBullmq();
       const root = require('./index') as Record<string, unknown>;
@@ -21,12 +21,12 @@ describe('входы пакета', () => {
     });
   });
 
-  // Контроль подмены: вход /bullmq bullmq действительно грузит, то есть
-  // зелёный тест выше — не следствие того, что подмена не сработала.
-  it('вход /bullmq грузит bullmq', () => {
+  // Control of the substitution: the /bullmq entry point really loads bullmq, that is,
+  // the green test above is not a consequence of the substitution not working.
+  it('the /bullmq entry point loads bullmq', () => {
     jest.isolateModules(() => {
       forbidBullmq();
-      expect(() => require('./bullmq')).toThrow('bullmq загружен');
+      expect(() => require('./bullmq')).toThrow('bullmq loaded');
     });
   });
 });

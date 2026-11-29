@@ -1,8 +1,8 @@
-/** Настройки темпа групп. */
+/** Group rate options. */
 export interface GroupRateLimitOptions {
   /**
-   * Префикс ключей ведер: `<prefix>:<группа>`. Свой у каждой системы. В Redis
-   * Cluster ключ одного вызова — один, хэш-тег не обязателен.
+   * Bucket key prefix: `<prefix>:<group>`. Each system has its own. In Redis
+   * Cluster one call uses one key, a hash tag is not required.
    */
   readonly prefix: string;
 }

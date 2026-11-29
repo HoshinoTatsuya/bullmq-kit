@@ -1,7 +1,7 @@
 /**
- * Общее начало скриптов пула: время сервера, снятие просроченных держателей и
- * ожидающих, кодирование члена `<длина группы>:<группа><держатель>` (длина —
- * чтобы группа с `:` не сливалась с держателем) и срок ключа по последнему.
+ * The shared beginning of the pool scripts: server time, removal of expired holders and
+ * waiters, encoding of the member `<group length>:<group><holder>` (the length —
+ * so that a group with `:` does not merge with the holder) and the key TTL by the last one.
  */
 export const FAIR_SHARE_PRELUDE = `
 local t = redis.call('TIME')

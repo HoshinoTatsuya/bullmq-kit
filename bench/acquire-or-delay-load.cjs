@@ -1,15 +1,15 @@
 'use strict';
 /**
- * Пропускная способность группы под потолком через `acquireOrDelay` на
- * настоящем BullMQ. Запуск:
- * `pnpm build && scripts/with-redis.sh node bench/acquire-or-delay-load.cjs [dist] [задач] [потолок] [работа мс] [ttl мс]`.
- * `dist` — каталог сборки пакета (по умолчанию `../dist`): так одна и та же
- * нагрузка гоняется против двух версий.
+ * Throughput of a group under a cap through `acquireOrDelay` on
+ * real BullMQ. Run:
+ * `pnpm build && scripts/with-redis.sh node bench/acquire-or-delay-load.cjs [dist] [jobs] [cap] [work ms] [ttl ms]`.
+ * `dist` is the package build directory (`../dist` by default): this way the same
+ * load is run against two versions.
  *
- * Меряется то, что видит владелец очереди: за сколько выполнены все задачи,
- * сколько каждая ждала (finishedOn − timestamp), сколько отсрочек и скриптов
- * Redis на это ушло. Работа короткая, срок слота длинный — ровно то, при чём
- * подсказка `retryAfterMs` (худший случай) почти равна сроку слота.
+ * What is measured is what the queue owner sees: how long it took to complete all jobs,
+ * how long each one waited (finishedOn − timestamp), how many postponements and Redis scripts
+ * it took. The work is short, the slot TTL is long — exactly the case where the
+ * `retryAfterMs` hint (the worst case) is almost equal to the slot TTL.
  */
 const { randomUUID } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
@@ -77,7 +77,7 @@ const pct = (values, p) => {
   const waits = completed.map((job) => job.finishedOn - job.timestamp - workMs);
   const delays = completed.reduce((sum, job) => sum + Math.max(0, (job.attemptsStarted ?? 1) - 1), 0);
   const stats = await redis.info('commandstats');
-  // EVAL — скрипты потолка групп, EVALSHA — скрипты самой BullMQ (отсрочки, переходы).
+  // EVAL — the group cap scripts, EVALSHA — BullMQ's own scripts (postponements, transitions).
   const evals = Number(/cmdstat_eval:calls=(\d+)/.exec(stats)?.[1] ?? 0);
   const evalshas = Number(/cmdstat_evalsha:calls=(\d+)/.exec(stats)?.[1] ?? 0);
   console.log(

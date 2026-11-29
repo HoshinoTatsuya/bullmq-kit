@@ -1,7 +1,7 @@
-/** Настройки общего пула со справедливой долей. */
+/** Options of the shared pool with a fair share. */
 export interface FairShareOptions {
-  /** Префикс ключей: `<prefix>:<пул>` и служебные `<prefix>~w:<пул>`, `<prefix>~x:<пул>`. */
+  /** Key prefix: `<prefix>:<pool>` and the internal `<prefix>~w:<pool>`, `<prefix>~x:<pool>`. */
   readonly prefix: string;
-  /** Redis Cluster: префикс обязан нести хэш-тег (три ключа одного скрипта). По умолчанию — по клиенту. */
+  /** Redis Cluster: the prefix must carry a hash tag (three keys of one script). By default taken from the client. */
   readonly cluster?: boolean;
 }

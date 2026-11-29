@@ -1,16 +1,16 @@
 'use strict';
 /**
- * Проба: что BullMQ пишет в `<prefix>:meta` и когда. Запуск:
- * `scripts/with-redis.sh node bench/meta-probe.cjs`. Отвечает на вопрос гейта
- * версии уборки: по какому полю узнать версию BullMQ, создавшую очередь, и
- * есть ли оно у очереди, в которую только добавляли задачи.
+ * Probe: what BullMQ writes to `<prefix>:meta` and when. Run:
+ * `scripts/with-redis.sh node bench/meta-probe.cjs`. Answers the question of the cleanup
+ * version gate: which field tells the BullMQ version that created the queue, and
+ * whether a queue that only had jobs added to it has that field.
  */
 const Redis = require('ioredis');
 const { Queue, Worker } = require('bullmq');
 
 async function main() {
   setTimeout(() => {
-    console.error('проба не уложилась в 60 с');
+    console.error('the probe did not finish within 60 s');
     process.exit(2);
   }, 60_000).unref();
   const url = process.env.REDIS_TEST_URL;
@@ -18,9 +18,9 @@ async function main() {
   await connection.flushall();
   const queue = new Queue('probe', { connection });
   await queue.waitUntilReady();
-  console.log('после new Queue:', await connection.hgetall('bull:probe:meta'));
+  console.log('after new Queue:', await connection.hgetall('bull:probe:meta'));
   await queue.add('job', { a: 1 });
-  console.log('после add:', await connection.hgetall('bull:probe:meta'));
+  console.log('after add:', await connection.hgetall('bull:probe:meta'));
   const workerConnection = new Redis(url, { maxRetriesPerRequest: null });
   const worker = new Worker('probe', async () => 'ok', {
     connection: workerConnection,
@@ -29,11 +29,11 @@ async function main() {
   const done = new Promise((resolve) => worker.on('completed', resolve));
   void worker.run();
   await done;
-  console.log('после обработки:', await connection.hgetall('bull:probe:meta'));
+  console.log('after processing:', await connection.hgetall('bull:probe:meta'));
   await worker.close();
   await queue.close();
   const pkg = require('bullmq/package.json');
-  console.log('версия пакета:', pkg.version);
+  console.log('package version:', pkg.version);
   await workerConnection.quit();
   await connection.quit();
 }

@@ -1,17 +1,17 @@
-/** Итог выключения Worker. */
+/** Worker shutdown result. */
 export interface ShutdownReport {
-  /** Все начатые задачи завершились до дедлайна. */
+  /** All started jobs finished before the deadline. */
   readonly drained: boolean;
   /**
-   * id задач, прерванных дедлайном: их сигнал прерван, Worker закрыт без
-   * ожидания. Лок такой задачи истечёт, и её заберёт другой воркер (stalled) —
-   * работа будет сделана повторно, поэтому список и отдаётся.
+   * ids of jobs aborted by the deadline: their signal was aborted, the Worker was closed without
+   * waiting. The lock of such a job expires, and another worker picks it up (stalled) —
+   * the work will be done again, which is why the list is returned.
    */
   readonly interrupted: readonly string[];
   /**
-   * id задач, которые Worker взял уже после начала выключения (BullMQ не
-   * отменяет начатого блокирующего ожидания): не выполнялись, отданы обратно в
-   * очередь нетронутыми, попытка не потрачена.
+   * ids of jobs the Worker took after the shutdown began (BullMQ does not
+   * cancel a blocking wait already in progress): they were not run, they were handed back to the
+   * queue untouched, no attempt was spent.
    */
   readonly handedBack: readonly string[];
   readonly durationMs: number;

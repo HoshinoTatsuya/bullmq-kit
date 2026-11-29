@@ -1,76 +1,76 @@
 import type { CLEANUP_STOP_REASON } from '../constants/orphan-verdict.constant';
 
-/** Очередь, не убранная из-за версии BullMQ, вложенной очереди или нечитаемого meta. */
+/** A queue not cleaned because of the BullMQ version, a nested queue or an unreadable meta. */
 export interface UnsupportedQueue {
   readonly prefix: string;
-  /** Значение `meta.version`, `null` — поля нет или meta не читается. */
+  /** The `meta.version` value; `null` — no field or meta is unreadable. */
   readonly version: string | null;
   readonly reason: string;
 }
 
-/** Почему не удалили хэш, найденный кандидатом в сироты. */
+/** Why a hash found as an orphan candidate was not deleted. */
 export interface CleanupKept {
-  /** Задача оказалась в индексе к моменту удаления (переехала во время прогона). */
+  /** The job turned out to be in an index by the time of deletion (moved during the run). */
   readonly alive: number;
-  /** Вне индексов, но с живым `:lock`: задачу держит воркер. */
+  /** Outside the indexes, but with a live `:lock`: a worker holds the job. */
   readonly locked: number;
-  /** Моложе грейса. */
+  /** Younger than the grace. */
   readonly young: number;
-  /** `timestamp` не число. */
+  /** `timestamp` is not a number. */
   readonly unknownAge: number;
-  /** Ключ исчез или не хэш. */
+  /** The key disappeared or is not a hash. */
   readonly notHash: number;
-  /** Индекс неожиданного типа или список длиннее `maxListScan`. */
+  /** An index of an unexpected type or a list longer than `maxListScan`. */
   readonly unverifiable: number;
   /**
-   * Хэш без `timestamp`: по умолчанию не удаляется никогда (так выглядит и
-   * служебный хэш незнакомой версии BullMQ); с `deleteUntimestamped` —
-   * удаляется на повторном наблюдении не раньше грейса.
+   * A hash without `timestamp`: by default never deleted (an internal hash of an
+   * unfamiliar BullMQ version looks the same); with `deleteUntimestamped` it is
+   * deleted on a repeated observation no earlier than the grace.
    */
   readonly untimestamped: number;
-  /** Хэш с `timestamp`, но без полей задачи (`BULLMQ_KEYS.JOB_SHAPE_FIELDS`): не хэш задачи. */
+  /** A hash with `timestamp` but without job fields (`BULLMQ_KEYS.JOB_SHAPE_FIELDS`): not a job hash. */
   readonly notJob: number;
-  /** Ключ другой очереди BullMQ, чей префикс вложен в префикс убираемой. */
+  /** A key of another BullMQ queue whose prefix is nested in the prefix of the cleaned one. */
   readonly nested: number;
-  /** Ошибка команды проверки или незнакомый ответ: «не смогли проверить» — не удаляли. */
+  /** A check command error or an unfamiliar reply: "could not check" — not deleted. */
   readonly errors: number;
 }
 
 export interface CleanupReport {
-  /** Проверено хэшей задач. */
+  /** Job hashes checked. */
   readonly scanned: number;
-  /** Ключей, которые вернул SCAN (хэши задач и их хвосты) — к потолку `maxScannedKeysPerRun`. */
+  /** Keys returned by SCAN (job hashes and their tails) — counted against `maxScannedKeysPerRun`. */
   readonly scannedKeys: number;
-  /** Удалено хэшей (вместе с хвостами). В dryRun — 0. */
+  /** Hashes deleted (together with tails). 0 in dryRun. */
   readonly deleted: number;
   readonly durationMs: number;
-  /** Доля сирот (`orphans / scanned`) выше порога — повод искать причину рассинхрона. */
+  /** The share of orphans (`orphans / scanned`) is above the threshold — a reason to look for the cause of the desync. */
   readonly highOrphanShare: boolean;
-  /** Найдено сирот: удалено, а в dryRun — удалили бы. */
+  /** Orphans found: deleted, or in dryRun — would be deleted. */
   readonly orphans: number;
-  /** Ключи сирот — выборка до `reportKeysLimit`, а не весь список. */
+  /** Orphan keys — a sample up to `reportKeysLimit`, not the whole list. */
   readonly orphanKeys: readonly string[];
   /**
-   * Ключи по причинам «не удалили» — выборка до `reportKeysLimit` на причину.
-   * Вместе с `dryRun` — режим отчёта для первого включения на незнакомой
-   * инсталляции: что удалилось бы (`orphanKeys`) и что и почему осталось.
+   * Keys by "not deleted" reason — a sample up to `reportKeysLimit` per reason.
+   * Together with `dryRun` this is a report mode for the first enable on an unfamiliar
+   * installation: what would be deleted (`orphanKeys`) and what stayed and why.
    */
   readonly keptKeys: { readonly [K in keyof CleanupKept]: readonly string[] };
   readonly dryRun: boolean;
   readonly kept: CleanupKept;
-  /** Обход остановлен потолком, и не всё просмотрено; `null` — дошёл до конца. */
+  /** The walk was stopped by a cap and not everything was looked at; `null` — it reached the end. */
   readonly truncatedBy: (typeof CLEANUP_STOP_REASON)[keyof typeof CLEANUP_STOP_REASON] | null;
   /**
-   * Индексы `<prefix>:<status>` больше потолка снимка: sorted set — его задачи
-   * проверены поштучно; список — очередь в этом прогоне не убиралась.
+   * `<prefix>:<status>` indexes above the snapshot cap: sorted set — its jobs
+   * were checked one by one; list — the queue was not cleaned in this run.
    */
   readonly unsnapshottedIndexes: readonly string[];
   /**
-   * Очереди, не убранные целиком: `meta.version` вне проверенного диапазона,
-   * нет или не разбирается, meta не читается, внутри пространства — другая
-   * очередь BullMQ. Пустой список — все очереди убирались.
+   * Queues not cleaned entirely: `meta.version` outside the tested range,
+   * missing or unparsable, meta unreadable, another BullMQ queue inside the
+   * key space. An empty list means all queues were cleaned.
    */
   readonly unsupportedQueues: readonly UnsupportedQueue[];
-  /** Лок прогона занят другим прогоном — уборка не делалась. */
+  /** The run lock is held by another run — no cleanup was done. */
   readonly lockedOut: boolean;
 }

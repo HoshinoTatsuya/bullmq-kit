@@ -1,11 +1,11 @@
 import { type AsyncHook, createHook } from 'node:async_hooks';
 
 /**
- * Учёт ресурсов цикла событий (таймеры, сокеты, серверы), созданных между
- * `start()` и `stop()`, с местом создания. Живость — у самого объекта, а не по
- * событию destroy: таймер жив, пока не сработал, не снят и `hasRef()`; хэндл —
- * пока `hasRef()` (у закрытого он `false`). Ресурс с `unref()` процесс не
- * держит и не в счёт.
+ * Tracking of event loop resources (timers, sockets, servers) created between
+ * `start()` and `stop()`, with the creation site. Liveness is a property of the object itself, not of the
+ * destroy event: a timer is alive until it fired, was cleared, and while `hasRef()`; a handle —
+ * while `hasRef()` (it is `false` for a closed one). A resource with `unref()` does not hold the process
+ * and does not count.
  */
 export class HandleTracker {
   private readonly _tracked = new Map<
@@ -39,7 +39,7 @@ export class HandleTracker {
     this._hook.disable();
   }
 
-  /** Живые ресурсы, держащие процесс: тип и место создания. */
+  /** Live resources holding the process: type and creation site. */
   public alive(): { type: string; stack: string }[] {
     return [...this._tracked.values()]
       .filter(({ resource }) => resource._destroyed !== true && resource.hasRef?.() === true)

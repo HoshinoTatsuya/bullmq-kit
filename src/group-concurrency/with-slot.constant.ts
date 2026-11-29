@@ -1,28 +1,28 @@
 import { deepFreeze } from '../deep-freeze';
 
-/** Ритм и запас удержания слота в `withSlot`. */
+/** Rhythm and margin of slot holding in `withSlot`. */
 export const WITH_SLOT = {
-  /** Доля срока слота между продлениями: три попытки продлить, пока слот жив. */
+  /** The fraction of the slot TTL between extensions: three attempts to extend while the slot is alive. */
   HEARTBEAT_FRACTION: 3,
   /**
-   * Запас до истечения срока, с которым работа прерывается: `ttlMs / 10`.
-   * Срок в Redis отсчитан от ИСПОЛНЕНИЯ продления, а оно не раньше его
-   * отправки, поэтому «отправка последнего подтверждённого + ttl» — самый
-   * ранний момент, когда слот может достаться другому. Запас покрывает
-   * опоздание таймера при занятом цикле событий.
+   * The margin before the TTL expires at which the work is aborted: `ttlMs / 10`.
+   * The TTL in Redis is counted from the EXECUTION of the extension, which is no earlier than its
+   * sending, so "sending of the last confirmed one + ttl" is the
+   * earliest moment the slot can go to someone else. The margin covers
+   * timer lateness when the event loop is busy.
    */
   LOSS_MARGIN_FRACTION: 10,
   /**
-   * Потолок `ttlMs`: предел таймера Node (2^31 − 1 мс, ~24.8 сут). Больший срок
-   * Node молча заменяет на 1 мс (TimeoutOverflowWarning) — продление шло бы
-   * непрерывно, а дедлайн потери срабатывал бы сразу.
+   * Cap on `ttlMs`: the Node timer limit (2^31 − 1 ms, ~24.8 days). Node silently replaces
+   * a larger value with 1 ms (TimeoutOverflowWarning) — extensions would run
+   * continuously, and the loss deadline would fire right away.
    */
   MAX_TTL_MS: 2_147_483_647,
-  /** Страховочная перепроверка ожидающего слот, мс (`acquireWaiting`, `pollMs`). */
+  /** Safety re-check of a slot waiter, ms (`acquireWaiting`, `pollMs`). */
   WAIT_POLL_MS: 1_000,
   /**
-   * Регистрация ожидающего живёт столько перепроверок: умерший ожидающий
-   * снимается из очереди через три пропущенные, а не держит её вечно.
+   * A waiter registration lives this many re-checks: a dead waiter
+   * is removed from the queue after three missed ones instead of holding it forever.
    */
   WAITER_TTL_POLLS: 3,
 } as const;

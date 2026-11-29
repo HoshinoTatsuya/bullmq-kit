@@ -1,15 +1,15 @@
-/** Захват слота пула группой. */
+/** Acquiring a pool slot by a group. */
 export interface FairSlot {
-  /** Потолок пула (целое > 0): общий на все группы. */
+  /** Pool cap (an integer > 0): shared by all groups. */
   readonly poolLimit: number;
-  /** Срок слота, мс — время возврата после смерти держателя, как у `GroupConcurrency`. */
+  /** Slot TTL, ms — the time for the slot to come back after the holder dies, as in `GroupConcurrency`. */
   readonly ttlMs: number;
-  /** Вес группы (число > 0, по умолчанию 1): доля — `потолок · вес / Σ весов активных`. */
+  /** Group weight (a number > 0, 1 by default): the share is `cap · weight / Σ weights of active`. */
   readonly weight?: number;
   /**
-   * Сколько группа считается ждущей после отказа, мс (по умолчанию 60 000).
-   * Не меньше интервала повтора её задач (`maxDelayMs` у `acquireOrDelay`):
-   * иначе между повторами она «пропадает», и крупная группа занимает пул целиком.
+   * How long the group counts as waiting after a refusal, ms (60 000 by default).
+   * No less than the retry interval of its jobs (`maxDelayMs` of `acquireOrDelay`):
+   * otherwise it "disappears" between retries, and a large group takes the whole pool.
    */
   readonly waitTtlMs?: number;
 }

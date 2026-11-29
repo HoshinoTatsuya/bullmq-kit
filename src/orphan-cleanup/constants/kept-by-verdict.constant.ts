@@ -3,9 +3,9 @@ import type { CleanupKept } from '../types/cleanup-report.type';
 import { ORPHAN_VERDICT as V } from './orphan-verdict.constant';
 
 /**
- * Причина «не удалили» по ответу скрипта проверки — один словарь и для счёта
- * (`kept`), и для выборки ключей (`keptKeys`). Ответ вне словаря — `errors`:
- * «не смогли определить» не значит ни «удалено», ни «жива».
+ * The "not deleted" reason by the check script reply — one vocabulary both for the count
+ * (`kept`) and for the key sample (`keptKeys`). A reply outside the vocabulary is `errors`:
+ * "could not determine" means neither "deleted" nor "alive".
  */
 export const KEPT_BY_VERDICT: Readonly<Record<number, keyof CleanupKept>> = {
   [V.alive]: 'alive',

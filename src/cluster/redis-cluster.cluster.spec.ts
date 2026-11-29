@@ -10,17 +10,17 @@ import { QueueInspector } from '../inspect/queue-inspector';
 import { OrphanedJobsCleanup } from '../orphan-cleanup/orphaned-jobs-cleanup';
 
 /**
- * Обещание кластерной работы — прогоном на НАСТОЯЩЕМ Redis Cluster из трёх
- * мастеров (`scripts/with-redis-cluster.sh`): ключи одного скрипта в одном слоте
- * (хэш-тег префикса), ключи, собранные внутри скриптов, — в том же слоте,
- * обход SCAN по каждому мастеру, публикация из скрипта доходит подписчику на
- * другом узле. Без REDIS_CLUSTER_TEST_NODES набор пропускается, и
- * jest-assert-no-skipped валит прогон.
+ * The promise of cluster operation is backed by a run on a REAL Redis Cluster of three
+ * masters (`scripts/with-redis-cluster.sh`): the keys of one script are in one slot
+ * (the prefix hash tag), the keys built inside scripts are in the same slot,
+ * SCAN walks each master, a publish from a script reaches a subscriber on
+ * another node. Without REDIS_CLUSTER_TEST_NODES the suite is skipped, and
+ * jest-assert-no-skipped fails the run.
  */
 const nodes = process.env.REDIS_CLUSTER_TEST_NODES;
 const describeCluster = nodes ? describe : describe.skip;
 
-describeCluster('Redis Cluster [нужен REDIS_CLUSTER_TEST_NODES]', () => {
+describeCluster('Redis Cluster [needs REDIS_CLUSTER_TEST_NODES]', () => {
   let cluster: Cluster;
   const startupNodes = () =>
     (nodes as string).split(',').map((node) => {
@@ -31,25 +31,25 @@ describeCluster('Redis Cluster [нужен REDIS_CLUSTER_TEST_NODES]', () => {
   beforeAll(async () => {
     cluster = new Cluster(startupNodes(), { redisOptions: { maxRetriesPerRequest: null } });
     await cluster.ping();
-    // Соединение с узлом клиент кластера открывает лениво — при первой команде в его слот.
-    // Открыть все здесь: иначе общий клиент файла открывал бы сокеты внутри тестов, и они
-    // (закрываемые в afterAll) засчитывались бы тестам как оставленные.
+    // A cluster client opens the connection to a node lazily — on the first command to its slot.
+    // Open them all here: otherwise the file's shared client would open sockets inside tests, and they
+    // (closed in afterAll) would be counted against the tests as left behind.
     await Promise.all(cluster.nodes('all').map((node) => node.ping()));
   });
   afterAll(async () => {
     await cluster.quit();
   });
 
-  it('фикстура — действительно кластер из трёх мастеров', async () => {
+  it('the fixture really is a cluster of three masters', async () => {
     expect(cluster.nodes('master')).toHaveLength(3);
     const info = String(await cluster.cluster('INFO'));
     expect(info).toContain('cluster_state:ok');
-    // Контроль: ключи разных слотов в одном скрипте кластер действительно отвергает —
-    // зелёные тесты ниже не потому, что всё легло на один узел.
+    // Control: the cluster really rejects keys of different slots in one script —
+    // the tests below are not green because everything landed on one node.
     await expect(cluster.eval('return 1', 2, 'slot-a', 'slot-b')).rejects.toThrow('CROSSSLOT');
   });
 
-  it('GroupConcurrency с хэш-тегом: acquireMany по трём группам, withSlot, держатели — без CROSSSLOT', async () => {
+  it('GroupConcurrency with a hash tag: acquireMany over three groups, withSlot, holders — without CROSSSLOT', async () => {
     const slots = new GroupConcurrency(cluster, { prefix: `{gc-${randomUUID()}}:slots` });
     const groups = ['project', 'tenant', 'ip'].map((group) => ({ group, limit: 1 }));
     expect((await slots.acquireMany('a', groups, 60_000)).outcome).toBe('acquired');
@@ -63,8 +63,8 @@ describeCluster('Redis Cluster [нужен REDIS_CLUSTER_TEST_NODES]', () => {
     expect(result).toEqual({ outcome: 'acquired', value: 1 });
   });
 
-  it('без хэш-тега на клиенте кластера — отказ в конструкторе; тег в keyPrefix клиента засчитывается', async () => {
-    expect(() => new GroupConcurrency(cluster, { prefix: 'plain:slots' })).toThrow('хэш-тега');
+  it('without a hash tag on a cluster client — refused in the constructor; a tag in the client keyPrefix counts', async () => {
+    expect(() => new GroupConcurrency(cluster, { prefix: 'plain:slots' })).toThrow('hash tag');
     const prefixed = new Cluster(startupNodes(), {
       keyPrefix: `{kp-${randomUUID()}}:`,
       redisOptions: { maxRetriesPerRequest: null },
@@ -79,7 +79,7 @@ describeCluster('Redis Cluster [нужен REDIS_CLUSTER_TEST_NODES]', () => {
     }
   });
 
-  it('acquireWaiting: публикация из скрипта release доходит до подписчика на кластере', async () => {
+  it('acquireWaiting: a publish from the release script reaches the subscriber on the cluster', async () => {
     const subscriber = cluster.duplicate();
     try {
       const slots = new GroupConcurrency(cluster, { prefix: `{gw-${randomUUID()}}:slots`, subscriber });
@@ -94,26 +94,26 @@ describeCluster('Redis Cluster [нужен REDIS_CLUSTER_TEST_NODES]', () => {
     }
   }, 30_000);
 
-  it('FairShare и GroupRateLimit на кластере', async () => {
+  it('FairShare and GroupRateLimit on the cluster', async () => {
     const pool = new FairShare(cluster, { prefix: `{fs-${randomUUID()}}` });
     expect((await pool.acquire('p', 'A', 'h', { poolLimit: 1, ttlMs: 60_000 })).outcome).toBe('acquired');
     expect((await pool.acquire('p', 'B', 'h', { poolLimit: 1, ttlMs: 60_000 })).outcome).toBe('limit');
-    expect(() => new FairShare(cluster, { prefix: 'fs' })).toThrow('хэш-тега');
+    expect(() => new FairShare(cluster, { prefix: 'fs' })).toThrow('hash tag');
     const rate = new GroupRateLimit(cluster, { prefix: `rl-${randomUUID()}` });
     expect((await rate.take('t', { limit: 1, intervalMs: 60_000 })).outcome).toBe('acquired');
     expect((await rate.take('t', { limit: 1, intervalMs: 60_000 })).outcome).toBe('limit');
   });
 
   /**
-   * Очередь BullMQ на кластере (префикс с хэш-тегом — требование самой BullMQ):
-   * уборка обходит каждый мастер, а проверка и удаление идут одним скриптом с
-   * ключами `de:`/`dn:`/`<P>:meta`, собранными внутри, — в слоте тега.
+   * A BullMQ queue on the cluster (a prefix with a hash tag is BullMQ's own requirement):
+   * the cleanup walks each master, and checking and deletion go in one script with
+   * the keys `de:`/`dn:`/`<P>:meta` built inside — in the tag's slot.
    */
-  it('уборка и инспектор: очередь BullMQ с хэш-тегом, обход по мастерам функцией', async () => {
+  it('cleanup and inspector: a BullMQ queue with a hash tag, walking the masters by a function', async () => {
     const name = `q-${randomUUID()}`;
     const bullPrefix = `{bull-${randomUUID()}}`;
-    // Экземпляр, а не параметры: у bullmq своя копия ioredis, и её типы не совпадают с нашими;
-    // BullMQ узнаёт клиента по методам (connect/disconnect/duplicate), так что на деле он годится.
+    // An instance, not parameters: bullmq has its own copy of ioredis, and its types do not match ours;
+    // BullMQ recognises the client by its methods (connect/disconnect/duplicate), so in practice it fits.
     const queue = new Queue(name, { connection: cluster as never, prefix: bullPrefix });
     const prefix = `${bullPrefix}:${name}`;
     try {

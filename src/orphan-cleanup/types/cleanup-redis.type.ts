@@ -1,11 +1,11 @@
-/** Часть пайплайна ioredis, которая нужна уборке. `evalsha` — если есть, скрипты идут по SHA. */
+/** The part of an ioredis pipeline the cleanup needs. `evalsha` — if present, scripts go by SHA. */
 export interface CleanupPipeline {
   eval(script: string, numKeys: number, ...args: (string | number)[]): CleanupPipeline;
   evalsha?(sha: string, numKeys: number, ...args: (string | number)[]): CleanupPipeline;
   exec(): Promise<Array<[Error | null, unknown]> | null>;
 }
 
-/** Клиент, которым обходится пространство ключей (в кластере — узел). */
+/** The client used to walk the key space (in a cluster — a node). */
 export interface CleanupScanner {
   scan(
     cursor: string,
@@ -19,16 +19,16 @@ export interface CleanupScanner {
 export interface CleanupRedis extends CleanupScanner {
   lrange(key: string, start: number, stop: number): Promise<string[]>;
   /**
-   * `stop` — строкой: в ioredis 6 у `zrange` он числа не принимает (`string | Buffer`),
-   * в ioredis 5 — принимает и строку, и число. Числовой `stop` в порте давал
-   * TS2345 у каждого потребителя на ioredis 6 при работающем рантайме.
+   * `stop` is a string: in ioredis 6 `zrange` does not accept a number for it (`string | Buffer`),
+   * in ioredis 5 it accepts both a string and a number. A numeric `stop` in the port gave
+   * TS2345 to every consumer on ioredis 6 while the runtime worked.
    */
   zrange(key: string, start: number, stop: string): Promise<string[]>;
   zcard(key: string): Promise<number>;
-  /** Длина списка статуса — для потолка снимка `maxSnapshotListSize` (по умолчанию конечного). */
+  /** Status list length — for the snapshot cap `maxSnapshotListSize` (finite by default). */
   llen?(key: string): Promise<number>;
   eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
-  /** Если есть — скрипты идут по SHA (текст скрипта не шлётся на каждый вызов), NOSCRIPT — повтор через eval. */
+  /** If present, scripts go by SHA (the script text is not sent on every call); NOSCRIPT means a retry via eval. */
   evalsha?(sha: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
   pipeline(): CleanupPipeline;
 }

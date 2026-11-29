@@ -9,14 +9,14 @@ import type { QueueHealth } from './queue-health.type';
 import type { QueueInspectorOptions } from './queue-inspector-options.type';
 
 /**
- * Инспектор очередей BullMQ: зависшие active (лок истёк), возраст ждущих,
- * просрочка отложенных, рост failed, сироты — отчётом и метриками вместо
- * разглядывания Redis глазами. Только чтение (сироты — уборкой в dryRun).
+ * BullMQ queue inspector: stuck active jobs (lock expired), the age of waiting ones,
+ * the overdue of delayed ones, failed growth, orphans — as a report and metrics instead of
+ * eyeballing Redis. Read-only (orphans via the cleanup in dryRun).
  *
- * Снимок очереди — один скрипт: значения согласованы между собой и с временем
- * сервера Redis. Прирост failed — между снимками ЭТОГО экземпляра (память
- * процесса): в метриках его лучше брать из счётчика `counts.failed` средствами
- * хранилища метрик, а `failedIncrease` — для журнала и алерта «на этом тике».
+ * A queue snapshot is one script: the values are consistent with each other and with the Redis
+ * server time. The failed increase is between snapshots of THIS instance (process
+ * memory): in metrics it is better taken from the `counts.failed` counter by means of the
+ * metrics store, while `failedIncrease` is for the log and an "on this tick" alert.
  */
 export class QueueInspector {
   private readonly _previousFailed = new Map<string, number>();
@@ -31,15 +31,17 @@ export class QueueInspector {
       _options.queuePrefixes.length === 0 ||
       _options.queuePrefixes.some((prefix) => prefix.trim() === '')
     ) {
-      throw new Error('QueueInspector: список префиксов очередей пуст или содержит пустой префикс');
+      throw new Error('QueueInspector: the queue prefix list is empty or contains an empty prefix');
     }
     if (clientKeyPrefix(_redis) !== '') {
-      // Хэши задач и локи скрипт собирает сам — keyPrefix их не получит.
-      throw new Error('QueueInspector: у клиента keyPrefix — ключи, собранные в скрипте, его не получат');
+      // The script builds job hashes and locks itself — keyPrefix is not applied to them.
+      throw new Error('QueueInspector: the client has keyPrefix — keys built in the script do not get it');
     }
     this._maxActive = _options.maxActiveScan ?? 1_000;
     if (!Number.isInteger(this._maxActive) || this._maxActive <= 0) {
-      throw new Error(`QueueInspector: maxActiveScan — целое больше нуля, получено ${this._maxActive}`);
+      throw new Error(
+        `QueueInspector: maxActiveScan must be an integer greater than zero, got ${this._maxActive}`,
+      );
     }
     if (_options.orphans !== undefined && _options.orphans !== false) {
       const extra: Omit<OrphanedJobsCleanupOptions, 'queuePrefixes' | 'dryRun'> =
@@ -78,7 +80,7 @@ export class QueueInspector {
       !Number.isInteger(unexpectedCount) ||
       values.length < fixed + unexpectedCount
     ) {
-      throw new Error(`QueueInspector: неожиданный ответ скрипта снимка: ${String(reply)}`);
+      throw new Error(`QueueInspector: unexpected reply from the snapshot script: ${String(reply)}`);
     }
     const now = Number(values[0]);
     const counts = Object.fromEntries(

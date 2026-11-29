@@ -7,14 +7,14 @@ import { QueueInspector } from './queue-inspector';
 import { toPrometheus } from './to-prometheus';
 
 /**
- * Инспектор на НАСТОЯЩЕМ BullMQ. Состояния, которые трудно получить честно
- * (истёкший лок активной, проспавшая отложенная), кладутся в раскладке BullMQ
- * вручную — рядом с настоящими задачами очереди.
+ * The inspector on REAL BullMQ. States that are hard to get honestly
+ * (an expired lock of an active job, an overslept delayed one) are laid out in the BullMQ layout
+ * by hand — next to the queue's real jobs.
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
-describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
+describeRedis('QueueInspector [needs REDIS_TEST_URL]', () => {
   let redis: Redis;
   let name: string;
   let queue: Queue;
@@ -33,7 +33,7 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
       connection: { host: hostname, port: Number(port), maxRetriesPerRequest: null },
     });
     await queue.waitUntilReady();
-    // Запись meta асинхронна — см. awaitQueueMeta.
+    // The meta write is asynchronous — see awaitQueueMeta.
     await awaitQueueMeta(redis, prefix());
   });
   afterEach(async () => {
@@ -41,12 +41,12 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
     await queue.close();
   });
 
-  it('счёт индексов, возраст старой ждущей, просрочка отложенной, активные без лока, прирост failed, сироты', async () => {
+  it('index counts, age of the oldest waiting job, delayed overdue, active without a lock, failed increase, orphans', async () => {
     const hour = 3_600_000;
     await queue.add('old', {}, { jobId: 'old', timestamp: Date.now() - hour });
     await queue.add('new', {}, { jobId: 'new' });
     await queue.add('later', {}, { jobId: 'later', delay: 600_000 });
-    // Отложенная, которая должна была проснуться минуту назад (очко BullMQ 5: wakeAt * 0x1000).
+    // A delayed job that should have woken up a minute ago (BullMQ 5 score: wakeAt * 0x1000).
     await redis.hset(`${prefix()}:overdue`, {
       name: 'n',
       data: '{}',
@@ -54,7 +54,7 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
       timestamp: String(Date.now()),
     });
     await redis.zadd(`${prefix()}:delayed`, (Date.now() - 60_000) * 0x1000, 'overdue');
-    // Активная без лока (лок истёк) и активная с живым локом.
+    // An active job without a lock (the lock expired) and an active job with a live lock.
     for (const id of ['stuck', 'held']) {
       await redis.hset(`${prefix()}:${id}`, {
         name: 'n',
@@ -94,17 +94,17 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
     expect(text).toContain(`bullmq_queue_jobs{queue="${prefix()}",state="failed"} 2`);
     expect(text).toContain(`bullmq_queue_stuck_active{queue="${prefix()}"} 1`);
     expect(text).toContain(`bullmq_queue_orphans{queue="${prefix()}"} 1`);
-    // Сирота не удалена: инспектор только читает.
+    // The orphan is not deleted: the inspector only reads.
     await expect(redis.exists(`${prefix()}:lost`)).resolves.toBe(1);
   });
 
   /**
-   * Пауза очереди: BullMQ 5 переносила `wait` в список `paused`, BullMQ 6
-   * оставляет задачи в `wait`. По одному счёту индексов приостановленная очередь
-   * на 6 неотличима от очереди без воркеров (растёт `oldestWaitAgeMs`), поэтому
-   * признак паузы — отдельным полем, из `meta` (его пишут обе версии).
+   * Queue pause: BullMQ 5 moved `wait` to the `paused` list, BullMQ 6
+   * leaves jobs in `wait`. By the index counts alone a paused queue
+   * on 6 is indistinguishable from a queue without workers (`oldestWaitAgeMs` grows), so
+   * the pause flag is a separate field, from `meta` (both versions write it).
    */
-  it('пауза: признак из meta на любой BullMQ; ждущие — в wait (6) или paused (5)', async () => {
+  it('pause: the flag from meta on any BullMQ; waiting jobs are in wait (6) or paused (5)', async () => {
     const major = Number(
       (
         require(`${process.env.BULLMQ_UNDER_TEST ?? 'bullmq'}/package.json`) as { version: string }
@@ -128,11 +128,11 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
   });
 
   /**
-   * BullMQ 5 при паузе переносит ждущих в список `paused` (RENAME wait paused)
-   * и туда же кладёт новые: возраст, читаемый только из `wait`, на паузе
-   * пропадал (`null`) ровно тогда, когда ждущие копятся.
+   * BullMQ 5 on pause moves waiting jobs to the `paused` list (RENAME wait paused)
+   * and puts new ones there too: the age, read only from `wait`, disappeared
+   * (`null`) on pause exactly when waiting jobs accumulate.
    */
-  it('возраст старой ждущей виден и на паузе (BullMQ 5 держит ждущих в paused)', async () => {
+  it('the age of the oldest waiting job is visible on pause too (BullMQ 5 keeps waiting jobs in paused)', async () => {
     const hour = 3_600_000;
     await queue.add('old', {}, { jobId: 'old', timestamp: Date.now() - hour });
     await queue.pause();
@@ -145,11 +145,11 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
   });
 
   /**
-   * Воркер берёт задачу `RPOPLPUSH wait active` — новая встаёт в ГОЛОВУ active,
-   * самая старая — в хвосте. Просмотр с головы при active длиннее
-   * `maxActiveScan` смотрел только свежие задачи, а зависшие старые — нет.
+   * A worker takes a job with `RPOPLPUSH wait active` — a new one goes to the HEAD of active,
+   * the oldest is at the tail. Scanning from the head with active longer than
+   * `maxActiveScan` looked only at fresh jobs, not at the stuck old ones.
    */
-  it('зависшие active ищутся с хвоста: самые старые попадают в просмотр первыми', async () => {
+  it('stuck active jobs are searched from the tail: the oldest get into the scan first', async () => {
     for (const id of ['old-stuck', 'new-1', 'new-2']) {
       await redis.hset(`${prefix()}:${id}`, {
         name: 'n',
@@ -170,11 +170,11 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
   });
 
   /**
-   * Индекс чужого типа (чужая запись в пространстве очереди, ручная правка)
-   * ронял весь снимок WRONGTYPE — и метрики ВСЕХ очередей инспектора, а не
-   * одной. Теперь такой ключ назван в отчёте, а снимок собран по остальным.
+   * An index of a foreign type (a foreign write in the queue key space, a manual edit)
+   * failed the whole snapshot with WRONGTYPE — and the metrics of ALL the inspector's queues, not
+   * one. Now such a key is named in the report, and the snapshot is collected from the rest.
    */
-  it('индекс не своего типа — в unexpectedTypes, снимок и соседние очереди не падают', async () => {
+  it('an index of the wrong type goes to unexpectedTypes, the snapshot and neighbouring queues do not fail', async () => {
     const broken = `${prefix()}-broken`;
     try {
       await redis.set(`${broken}:wait`, 'x');
@@ -197,7 +197,7 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
     }
   });
 
-  it('пустая очередь: неизвестное — null и не выводится в метрики, счёты — нули', async () => {
+  it('an empty queue: unknown values are null and not emitted in metrics, counts are zeros', async () => {
     const [health] = await new QueueInspector(redis, { queuePrefixes: [prefix()] }).inspect();
     expect(health).toMatchObject({ oldestWaitAgeMs: null, delayedOverdueMs: null, orphans: null });
     const text = toPrometheus([health as NonNullable<typeof health>]);
@@ -205,7 +205,7 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
     expect(text).toContain(`bullmq_queue_jobs{queue="${prefix()}",state="wait"} 0`);
   });
 
-  it('метка queue экранируется по формату экспозиции', () => {
+  it('the queue label is escaped per the exposition format', () => {
     const text = toPrometheus([
       {
         prefix: 'a"b\\c',
@@ -231,8 +231,8 @@ describeRedis('QueueInspector [нужен REDIS_TEST_URL]', () => {
     expect(text).toContain('queue="a\\"b\\\\c"');
   });
 
-  it('пустой список очередей и неверный потолок — отказ', () => {
-    expect(() => new QueueInspector(redis, { queuePrefixes: [] })).toThrow('пуст');
+  it('an empty queue list and an invalid cap are refused', () => {
+    expect(() => new QueueInspector(redis, { queuePrefixes: [] })).toThrow('empty');
     expect(() => new QueueInspector(redis, { queuePrefixes: ['x'], maxActiveScan: 0 })).toThrow(
       'maxActiveScan',
     );

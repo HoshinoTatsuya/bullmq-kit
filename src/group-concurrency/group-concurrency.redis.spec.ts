@@ -7,14 +7,14 @@ import { SlotLostError } from './slot-lost.error';
 import { SlotLostDuringWorkError } from './slot-lost-during-work.error';
 
 /**
- * На НАСТОЯЩЕМ Redis: атомарность, срок слота и время сервера проверяются
- * только против него. Адрес — REDIS_TEST_URL (`pnpm test` поднимает redis в
- * docker); без адреса набор пропускается, и jest-assert-no-skipped валит прогон.
+ * On REAL Redis: atomicity, the slot TTL and server time can be checked
+ * only against it. The address is REDIS_TEST_URL (`pnpm test` starts redis in
+ * docker); without an address the suite is skipped, and jest-assert-no-skipped fails the run.
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
-describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
+describeRedis('GroupConcurrency on Redis [needs REDIS_TEST_URL]', () => {
   let redis: Redis;
   let prefix: string;
   let slots: GroupConcurrency;
@@ -31,7 +31,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     slots = new GroupConcurrency(redis, { prefix });
   });
 
-  it('потолок: три держателя заняли слоты, четвёртый — отказ', async () => {
+  it('cap: three holders took slots, the fourth is refused', async () => {
     expect([
       await slots.acquire('p1', 'a', slot),
       await slots.acquire('p1', 'b', slot),
@@ -41,7 +41,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(await slots.count('p1')).toBe(3);
   });
 
-  it('повторный захват тем же держателем слот не тратит', async () => {
+  it('a repeated acquire by the same holder does not spend a slot', async () => {
     await slots.acquire('p1', 'a', slot);
     await slots.acquire('p1', 'b', slot);
     expect(await slots.acquire('p1', 'a', slot)).toBe('held');
@@ -50,9 +50,9 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(await slots.acquire('p1', 'd', slot)).toBe('limit');
   });
 
-  it('снятие идемпотентно: тройное снятие одной задачи не отдаёт чужие слоты', async () => {
-    // Замеренный дефект счётчика: три DECR одной задачи при потолке 3 оставляли
-    // работать две чужие задачи без слотов, и пролезали ещё три — 5 вместо 3.
+  it('release is idempotent: releasing one job three times does not give away other slots', async () => {
+    // The measured counter defect: three DECRs of one job with a cap of 3 left
+    // two other jobs working without slots, and three more got in — 5 instead of 3.
     for (const holder of ['a', 'b', 'c']) {
       await slots.acquire('p1', holder, slot);
     }
@@ -68,12 +68,12 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
   });
 
   /**
-   * Резерв держит слот на подготовку и короче рабочего срока: продли он уже
-   * занятый слот, идущая работа осталась бы со сроком резерва и потеряла бы
-   * слот посреди прогона (например, планировщик на каждом обходе резервирует
-   * и активный проект).
+   * A reservation holds a slot for preparation and is shorter than the working TTL: if it extended an already
+   * held slot, the work in progress would be left with the reservation TTL and would lose the
+   * slot in the middle of the run (for example, a scheduler reserves on every pass
+   * the active project too).
    */
-  it('резерв занятый слот не трогает, свободный — занимает по потолку', async () => {
+  it('a reservation does not touch a held slot, and takes a free one within the cap', async () => {
     await slots.acquire('p1', 'a', { limit: 2, ttlMs: 60_000 });
 
     expect(await slots.reserve('p1', 'a', { limit: 2, ttlMs: 1_000 })).toBe('held');
@@ -85,14 +85,14 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(await slots.count('p1')).toBe(2);
   });
 
-  it('продление после снятия слот НЕ занимает: иначе мимо потолка', async () => {
+  it('an extension after a release does NOT take the slot: otherwise it would bypass the cap', async () => {
     await slots.acquire('p1', 'a', slot);
     await slots.release('p1', 'a');
     expect(await slots.heartbeat('p1', 'a', slot.ttlMs)).toBe(false);
     expect(await slots.count('p1')).toBe(0);
   });
 
-  it('продление живого слота сдвигает его срок', async () => {
+  it('extending a live slot moves its TTL', async () => {
     await slots.acquire('p1', 'a', { limit: 3, ttlMs: 1_000 });
     const before = Number(await redis.zscore(`${prefix}:p1`, 'a'));
     expect(await slots.heartbeat('p1', 'a', 600_000)).toBe(true);
@@ -100,9 +100,9 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(after - before).toBeGreaterThanOrEqual(599_000);
   });
 
-  it('упавший держатель освобождает слот по сроку, живой — остаётся', async () => {
-    // Долгий держатель держит ключ живым: иначе ключ истёк бы целиком по
-    // своему сроку и скрыл бы, что просроченный держатель не снимается.
+  it('a crashed holder frees its slot by TTL, a live one stays', async () => {
+    // A long holder keeps the key alive: otherwise the key would expire entirely by
+    // its TTL and hide that an expired holder is not removed.
     await slots.acquire('p1', 'long', { limit: 2, ttlMs: 60_000 });
     await slots.acquire('p1', 'crashed', { limit: 2, ttlMs: 1 });
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -111,7 +111,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(await slots.acquire('p1', 'c', { limit: 2, ttlMs: 60_000 })).toBe('limit');
   });
 
-  it('захват атомарен: 25 одновременных при потолке 3 — ровно 3 слота', async () => {
+  it('acquire is atomic: 25 concurrent with a cap of 3 give exactly 3 slots', async () => {
     const outcomes = await Promise.all(
       Array.from({ length: 25 }, (_, index) => slots.acquire('p1', `h${index}`, slot)),
     );
@@ -119,7 +119,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(await slots.count('p1')).toBe(3);
   });
 
-  it('группы независимы; ключ группы со сроком и исчезает, когда держателей нет', async () => {
+  it('groups are independent; the group key has a TTL and disappears when there are no holders', async () => {
     await slots.acquire('p1', 'a', { limit: 1, ttlMs: 60_000 });
     expect(await slots.acquire('p2', 'a', { limit: 1, ttlMs: 60_000 })).toBe('acquired');
     const pttl = await redis.pttl(`${prefix}:p1`);
@@ -129,7 +129,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(await redis.exists(`${prefix}:p1`)).toBe(0);
   });
 
-  it('потолок 0 закрывает группу, Infinity — без потолка', async () => {
+  it('cap 0 closes the group, Infinity means no cap', async () => {
     expect(await slots.acquire('closed', 'a', { limit: 0, ttlMs: 60_000 })).toBe('limit');
     const open = await Promise.all(
       Array.from({ length: 10 }, (_, index) =>
@@ -141,12 +141,12 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
   });
 
   /**
-   * Подсказка — срок того держателя, чьё истечение действительно открывает
-   * слот: при потолке ниже числа держателей ждать надо не первого, а N-го.
-   * Три держателя на 10/20/30 с: потолок 3 ждёт первого, 2 — второго, 1 —
-   * третьего. Фикстура различает все три ответа (разные сроки).
+   * The hint is the TTL of the holder whose expiry really opens a
+   * slot: with a cap below the number of holders you have to wait for the N-th one, not the first.
+   * Three holders at 10/20/30 s: cap 3 waits for the first, 2 for the second, 1 for the
+   * third. The fixture distinguishes all three answers (different TTLs).
    */
-  it('limit отдаёт срок освобождения: N-й держатель при потолке ниже числа держателей', async () => {
+  it('limit returns the time to free up: the N-th holder with a cap below the number of holders', async () => {
     await slots.acquire('p1', 'a', { limit: 3, ttlMs: 10_000 });
     await slots.acquire('p1', 'b', { limit: 3, ttlMs: 20_000 });
     await slots.acquire('p1', 'c', { limit: 3, ttlMs: 30_000 });
@@ -164,18 +164,18 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect((await slots.reserveDetailed('p1', 'd', { limit: 2, ttlMs: 1_000 })).retryAfterMs).toBeGreaterThan(
       19_000,
     );
-    // Отказ слот не занял.
+    // The refusal did not take a slot.
     expect(await slots.count('p1')).toBe(3);
   });
 
   /**
-   * Индекс держателя в подсказке на ВСЕХ сочетаниях: 0..4 держателей со
-   * сроками 10/20/30/40 с и потолки 1..5. Отказ — ровно когда держателей не
-   * меньше потолка, и подсказка — срок держателя `ZCARD − limit` (считая с
-   * нуля). Ошибка индекса на единицу дала бы либо чужой срок, либо выход за
-   * множество (отказ скрипта) — оба видны здесь, в отличие от точечных случаев.
+   * The holder index in the hint over ALL combinations: 0..4 holders with
+   * TTLs of 10/20/30/40 s and caps 1..5. A refusal happens exactly when there are no fewer holders
+   * than the cap, and the hint is the TTL of holder `ZCARD − limit` (counting from
+   * zero). An off-by-one index error would give either someone else's TTL or going past the
+   * set (a script failure) — both are visible here, unlike in point cases.
    */
-  it('подсказка на всех сочетаниях числа держателей и потолка — срок держателя ZCARD − limit', async () => {
+  it('the hint over all combinations of holder count and cap is the TTL of holder ZCARD − limit', async () => {
     for (let held = 0; held <= 4; held++) {
       const group = `sweep-${held}`;
       for (let index = 0; index < held; index++) {
@@ -200,18 +200,18 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     }
   });
 
-  it('подсказки нет при acquired/held и у закрытой группы', async () => {
+  it('no hint on acquired/held and for a closed group', async () => {
     expect(await slots.acquireDetailed('p1', 'a', slot)).toEqual({ outcome: 'acquired', retryAfterMs: null });
     expect(await slots.acquireDetailed('p1', 'a', slot)).toEqual({ outcome: 'held', retryAfterMs: null });
     expect(await slots.reserveDetailed('p1', 'a', slot)).toEqual({ outcome: 'held', retryAfterMs: null });
-    // Закрытая группа с держателем: по сроку слот не откроется — подсказка null, а не срок держателя.
+    // A closed group with a holder: the slot will not open by TTL — the hint is null, not the holder's TTL.
     expect(await slots.acquireDetailed('p1', 'b', { limit: 0, ttlMs: 1_000 })).toEqual({
       outcome: 'limit',
       retryAfterMs: null,
     });
   });
 
-  it('holders: живые держатели по возрастанию срока, просроченные сняты', async () => {
+  it('holders: live holders by ascending TTL, expired ones removed', async () => {
     await slots.acquire('p1', 'late', { limit: 5, ttlMs: 60_000 });
     await slots.acquire('p1', 'early', { limit: 5, ttlMs: 30_000 });
     await slots.acquire('p1', 'gone', { limit: 5, ttlMs: 1 });
@@ -226,7 +226,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(await slots.holders('empty')).toEqual([]);
   });
 
-  it('clear снимает всех держателей группы и не трогает соседнюю', async () => {
+  it('clear removes all holders of the group and does not touch the neighbouring one', async () => {
     await slots.acquire('p1', 'a', { limit: 2, ttlMs: 60_000 });
     await slots.acquire('p1', 'b', { limit: 2, ttlMs: 60_000 });
     await slots.acquire('p2', 'a', { limit: 2, ttlMs: 60_000 });
@@ -239,7 +239,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(await slots.clear('p1')).toBe(0);
   });
 
-  it('acquireMany: занимает во всех группах; отказ одной не меняет НИЧЕГО', async () => {
+  it('acquireMany: takes slots in all groups; a refusal of one changes NOTHING', async () => {
     await slots.acquire('tenant', 'x', { limit: 1, ttlMs: 60_000 });
     await slots.acquire('ip', 'a', { limit: 2, ttlMs: 5_000 });
     const ipDeadline = Number(await redis.zscore(`${prefix}:ip`, 'a'));
@@ -257,7 +257,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(blocked.outcome).toBe('limit');
     expect(blocked.blockedBy).toEqual(['tenant']);
     expect(blocked.retryAfterMs).toBeGreaterThan(59_000);
-    // Свободная группа не получила держателя, уже занятый слот не продлён.
+    // The free group did not get a holder, the already held slot was not extended.
     expect(await redis.exists(`${prefix}:project`)).toBe(0);
     expect(Number(await redis.zscore(`${prefix}:ip`, 'a'))).toBe(ipDeadline);
 
@@ -290,7 +290,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     ).toBe('held');
   });
 
-  it('acquireMany: подсказка — максимум по упёршимся группам, закрытая — null', async () => {
+  it('acquireMany: the hint is the maximum over the groups that hit the cap, a closed one gives null', async () => {
     await slots.acquire('g1', 'x', { limit: 1, ttlMs: 10_000 });
     await slots.acquire('g2', 'y', { limit: 1, ttlMs: 40_000 });
 
@@ -317,7 +317,7 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(closed).toEqual({ outcome: 'limit', retryAfterMs: null, blockedBy: ['g1', 'g3'] });
   });
 
-  it('acquireMany атомарен: 20 одновременных при потолках 3 и 5 — по 3 держателя в обеих', async () => {
+  it('acquireMany is atomic: 20 concurrent with caps 3 and 5 — 3 holders in both', async () => {
     const groups = [
       { group: 'narrow', limit: 3 },
       { group: 'wide', limit: 5 },
@@ -327,12 +327,12 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     );
     expect(results.filter(({ outcome }) => outcome === 'acquired')).toHaveLength(3);
     expect(await slots.count('narrow')).toBe(3);
-    // Отказавшие не оставили слотов в широкой группе: частичный захват дал бы 5.
+    // The refused ones left no slots in the wide group: a partial acquire would give 5.
     expect(await slots.count('wide')).toBe(3);
   });
 
-  it('acquireMany: пустой список и повтор группы — отказ до Redis', async () => {
-    await expect(slots.acquireMany('a', [], 1_000)).rejects.toThrow('пуст');
+  it('acquireMany: an empty list and a repeated group are refused before Redis', async () => {
+    await expect(slots.acquireMany('a', [], 1_000)).rejects.toThrow('empty');
     await expect(
       slots.acquireMany(
         'a',
@@ -342,12 +342,12 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
         ],
         1_000,
       ),
-    ).rejects.toThrow('повторяется');
+    ).rejects.toThrow('repeated');
     await expect(slots.acquireMany('a', [{ group: 'g', limit: -1 }], 1_000)).rejects.toThrow('limit');
     expect(await redis.keys(`${prefix}:*`)).toEqual([]);
   });
 
-  it('onOutcome получает группу и исход каждого захвата', async () => {
+  it('onOutcome receives the group and the outcome of every acquire', async () => {
     const seen: string[] = [];
     const observed = new GroupConcurrency(redis, {
       prefix,
@@ -370,17 +370,17 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect(seen).toEqual(['p1=acquired', 'p1=held', 'p1=limit', 'p1=limit', 'p2=acquired']);
   });
 
-  it('падающий хук не превращает занятый слот в исключение', async () => {
+  it('a failing hook does not turn an acquired slot into an exception', async () => {
     const throwing = new GroupConcurrency(redis, {
       prefix,
       onOutcome: () => {
-        throw new Error('метрики недоступны');
+        throw new Error('metrics unavailable');
       },
     });
     const rejecting = new GroupConcurrency(redis, {
       prefix,
       onOutcome: async () => {
-        throw new Error('метрики недоступны');
+        throw new Error('metrics unavailable');
       },
     });
     expect(await throwing.acquire('p1', 'a', slot)).toBe('acquired');
@@ -388,10 +388,10 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     expect((await slots.holders('p1')).map(({ holder }) => holder).sort()).toEqual(['a', 'b']);
   });
 
-  describe('0.4.0: withSlot, хэш-тег, срок ключей acquireMany', () => {
+  describe('0.4.0: withSlot, hash tag, acquireMany key TTL', () => {
     const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-    it('работа дольше срока слота: слот продлевается и держится всю работу, снимается после', async () => {
+    it('work longer than the slot TTL: the slot is extended and held for the whole work, released afterwards', async () => {
       const short = { limit: 1, ttlMs: 300 };
       const during: number[] = [];
       const result = await slots.withSlot('p1', 'a', short, async () => {
@@ -399,19 +399,19 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
           await sleep(300);
           during.push(await slots.count('p1'));
         }
-        return 'готово';
+        return 'done';
       });
-      expect(result).toEqual({ outcome: 'acquired', value: 'готово' });
-      // Без продления слот истёк бы на 300 мс, и второй держатель прошёл бы.
+      expect(result).toEqual({ outcome: 'acquired', value: 'done' });
+      // Without extension the slot would expire at 300 ms, and a second holder would get in.
       expect(during).toEqual([1, 1, 1]);
       expect(await slots.acquire('p1', 'b', short)).toBe('acquired');
       expect(await slots.holders('p1')).toEqual([expect.objectContaining({ holder: 'b' })]);
     });
 
-    it('слот снят во время работы — сигнал работы прерван SlotLostError', async () => {
+    it('slot removed during the work — the work signal is aborted with SlotLostError', async () => {
       const short = { limit: 1, ttlMs: 300 };
       let reason: unknown;
-      // 0.9.0: работа заметила потерю и вернулась — вызов всё равно отказывает.
+      // 0.9.0: the work noticed the loss and returned — the call still rejects.
       await expect(
         slots.withSlot('p1', 'a', short, async (signal) => {
           await slots.clear('p1');
@@ -424,82 +424,82 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
       expect(reason).toBeInstanceOf(SlotLostError);
     });
 
-    it('0.9.0: работа, глухая к сигналу, доработала после потери слота — отказ SlotLostDuringWorkError со значением, а не acquired', async () => {
+    it('0.9.0: work deaf to the signal finished after losing the slot — rejected with SlotLostDuringWorkError carrying the value, not acquired', async () => {
       const short = { limit: 1, ttlMs: 300 };
       let abortedInside: unknown;
       const settled = await slots
         .withSlot('p1', 'a', short, async (signal) => {
           await slots.clear('p1');
-          // Работа не может прервать начатый вызов: сигнал не слушает.
+          // The work cannot abort a call in progress: it does not listen to the signal.
           await sleep(400);
           abortedInside = signal.reason;
-          return 'готово';
+          return 'done';
         })
         .then(
           (result) => ({ resolved: result }),
           (rejected: unknown) => ({ rejected }),
         );
-      // Контроль фикстуры: потеря действительно случилась во время работы.
+      // Fixture control: the loss really happened during the work.
       expect(abortedInside).toBeInstanceOf(SlotLostError);
       expect(settled).not.toHaveProperty('resolved');
       const { rejected } = settled as { rejected: unknown };
       expect(rejected).toBeInstanceOf(SlotLostDuringWorkError);
       expect(rejected).toBeInstanceOf(SlotLostError);
-      expect(rejected).toMatchObject({ group: 'p1', holder: 'a', value: 'готово' });
+      expect(rejected).toMatchObject({ group: 'p1', holder: 'a', value: 'done' });
       expect((rejected as Error).cause).toBe(abortedInside);
     });
 
-    it('0.9.0: слот жив всю работу — исход acquired, а не отказ (контроль к тесту потери)', async () => {
+    it('0.9.0: the slot is alive during the whole work — outcome acquired, not a rejection (control for the loss test)', async () => {
       const short = { limit: 1, ttlMs: 300 };
       await expect(
         slots.withSlot('p1', 'a', short, async () => {
           await sleep(400);
-          return 'готово';
+          return 'done';
         }),
-      ).resolves.toEqual({ outcome: 'acquired', value: 'готово' });
+      ).resolves.toEqual({ outcome: 'acquired', value: 'done' });
     });
 
-    it('потолок занят — работа не начинается, ответ limit с подсказкой', async () => {
+    it('cap reached — the work does not start, the answer is limit with a hint', async () => {
       await slots.acquire('p1', 'x', { limit: 1, ttlMs: 60_000 });
-      const work = jest.fn(async () => 'нет');
+      const work = jest.fn(async () => 'no');
       const result = await slots.withSlot('p1', 'a', { limit: 1, ttlMs: 60_000 }, work);
       expect(result).toMatchObject({ outcome: 'limit' });
       expect(work).not.toHaveBeenCalled();
     });
 
-    it('работа бросила — слот всё равно снят, исключение наружу', async () => {
+    it('the work threw — the slot is still released, the exception propagates', async () => {
       await expect(
         slots.withSlot('p1', 'a', { limit: 1, ttlMs: 60_000 }, async () => {
-          throw new Error('упало');
+          throw new Error('failed');
         }),
-      ).rejects.toThrow('упало');
+      ).rejects.toThrow('failed');
       expect(await slots.count('p1')).toBe(0);
     });
 
-    it('исход held: withSlot продлевает чужой захват того же держателя, но не снимает его', async () => {
+    it('outcome held: withSlot extends an earlier acquire by the same holder but does not release it', async () => {
       await slots.acquire('p1', 'a', { limit: 1, ttlMs: 60_000 });
-      const result = await slots.withSlot('p1', 'a', { limit: 1, ttlMs: 60_000 }, async () => 'внутри');
-      expect(result).toEqual({ outcome: 'held', value: 'внутри' });
-      // Слот остался за прежним захватом: снять его — дело того, кто занял.
+      const result = await slots.withSlot('p1', 'a', { limit: 1, ttlMs: 60_000 }, async () => 'inside');
+      expect(result).toEqual({ outcome: 'held', value: 'inside' });
+      // The slot stayed with the earlier acquire: releasing it is up to whoever took it.
       expect((await slots.holders('p1')).map(({ holder }) => holder)).toEqual(['a']);
       expect(await slots.acquire('p1', 'b', { limit: 1, ttlMs: 60_000 })).toBe('limit');
     });
 
-    it('ttlMs больше предела таймера Node — отказ до Redis (иначе продление шло бы раз в 1 мс)', async () => {
+    it('ttlMs above the Node timer limit is refused before Redis (otherwise extensions would run every 1 ms)', async () => {
       await expect(slots.acquire('p1', 'a', { limit: 1, ttlMs: 2 ** 31 })).rejects.toThrow('ttlMs');
       await expect(slots.acquire('p1', 'a', { limit: 1, ttlMs: 2 ** 31 - 1 })).resolves.toBe('acquired');
     });
 
-    it('Redis Cluster: префикс без хэш-тега — отказ в конструкторе (явно и по клиенту)', () => {
-      expect(() => new GroupConcurrency(redis, { prefix: 'app:slots', cluster: true })).toThrow('хэш-тега');
+    it('Redis Cluster: a prefix without a hash tag is refused in the constructor (explicitly and by the client)', () => {
+      expect(() => new GroupConcurrency(redis, { prefix: 'app:slots', cluster: true })).toThrow('hash tag');
       expect(() => new GroupConcurrency(redis, { prefix: '{app}:slots', cluster: true })).not.toThrow();
       const clusterLike = Object.assign(Object.create(redis) as Redis, { isCluster: true });
-      expect(() => new GroupConcurrency(clusterLike, { prefix: 'app:slots' })).toThrow('хэш-тега');
-      // Контроль: обычный клиент без настройки — без требования тега.
+      expect(() => new GroupConcurrency(clusterLike, { prefix: 'app:slots' })).toThrow('hash tag');
+      // Control: a plain client without the option — no tag requirement.
       expect(() => new GroupConcurrency(redis, { prefix: 'app:slots' })).not.toThrow();
     });
 
-    it('acquireMany: ключи групп со сроком — пространство ключей из внешнего ввода не копится', async () => {
+    it('acquireMany: group keys have a TTL — the key space from external input does not accumulate', async () => {
       await slots.acquireMany(
         'a',
         [
@@ -516,10 +516,10 @@ describeRedis('GroupConcurrency на Redis [нужен REDIS_TEST_URL]', () => {
     });
   });
 
-  it('пустые и неверные аргументы — отказ до обращения к Redis', async () => {
-    await expect(slots.acquire('', 'a', slot)).rejects.toThrow('группа пуста');
-    await expect(slots.acquire('  ', 'a', slot)).rejects.toThrow('группа пуста');
-    await expect(slots.acquire('p1', ' ', slot)).rejects.toThrow('держатель пуст');
+  it('empty and invalid arguments are refused before calling Redis', async () => {
+    await expect(slots.acquire('', 'a', slot)).rejects.toThrow('the group is empty');
+    await expect(slots.acquire('  ', 'a', slot)).rejects.toThrow('the group is empty');
+    await expect(slots.acquire('p1', ' ', slot)).rejects.toThrow('the holder is empty');
     await expect(slots.acquire('p1', 'a', { limit: 3, ttlMs: 0 })).rejects.toThrow('ttlMs');
     await expect(slots.acquire('p1', 'a', { limit: -1, ttlMs: 1_000 })).rejects.toThrow('limit');
     await expect(slots.acquire('p1', 'a', { limit: 1.5, ttlMs: 1_000 })).rejects.toThrow('limit');

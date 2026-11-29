@@ -1,4 +1,4 @@
-/** Исходная очередь для повтора из очереди мёртвых. */
+/** The original queue for a retry from the dead-letter queue. */
 export interface RetryTargetQueue {
   readonly name: string;
   getJob(

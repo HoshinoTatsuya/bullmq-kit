@@ -1,7 +1,7 @@
 /**
- * Спеки на настоящем Redis Cluster (`scripts/with-redis-cluster.sh`): хэш-теги,
- * скрипты с несколькими ключами, обход по мастерам, публикации между узлами.
- * Запуск — `pnpm run test:cluster` (через jest-groups, как и основной набор).
+ * Specs on a real Redis Cluster (`scripts/with-redis-cluster.sh`): hash tags,
+ * scripts with several keys, walking the masters, publishes between nodes.
+ * Run with `pnpm run test:cluster` (through jest-groups, like the main suite).
  */
 const base = require('./jest.config.js');
 

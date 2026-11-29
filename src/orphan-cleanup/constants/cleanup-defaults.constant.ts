@@ -1,85 +1,85 @@
 import { deepFreeze } from '../../deep-freeze';
 
-/** Значения по умолчанию уборки — проверены на проде. */
+/** Cleanup defaults, verified in production. */
 export const CLEANUP_DEFAULTS = {
-  /** Потолок проверенных хэшей за прогон: защита от долгого скана раздутого Redis. */
+  /** Cap on checked hashes per run: protection against a long scan of a bloated Redis. */
   MAX_JOBS_PER_RUN: 5_000,
   SCAN_COUNT: 500,
-  /** Батч проверок: Redis однопоточный, батч даёт ему «продохнуть» между exec. */
+  /** Check batch: Redis is single-threaded, a batch lets it "breathe" between exec calls. */
   BATCH_SIZE: 100,
-  /** Страница снимка списков и индексов. */
+  /** Page of the list and index snapshot. */
   SNAPSHOT_PAGE: 10_000,
-  /** Доля удалённых от проверенных, выше которой стоит искать причину рассинхрона. */
+  /** Share of deleted among checked above which the cause of the desync is worth looking for. */
   HIGH_ORPHAN_SHARE: 0.1,
   /**
-   * Потолок ключей, которые вернул SCAN за прогон (хэши задач И их хвосты
-   * `:logs`, `:lock`...). Потолок хэшей не ограничивает обход, где хвостов во
-   * много раз больше, чем задач.
+   * Cap on keys returned by SCAN per run (job hashes AND their tails
+   * `:logs`, `:lock`...). The hash cap does not bound a walk where tails outnumber
+   * jobs many times over.
    */
   MAX_SCANNED_KEYS_PER_RUN: 200_000,
   /**
-   * Потолок длительности прогона. SCAN с MATCH по Redis на десятки миллионов
-   * ключей обходит ВСЕ ключи, а совпадений возвращает мало: потолок хэшей не
-   * наступает, и прогон длится минутами. Проверяется между батчами.
+   * Cap on run duration. SCAN with MATCH over a Redis with tens of millions of
+   * keys walks ALL keys and returns few matches: the hash cap is never
+   * reached, and the run lasts minutes. Checked between batches.
    */
   MAX_RUN_MS: 60_000,
   /**
-   * Потолок хэшей без `timestamp`, ждущих повторного наблюдения (память
-   * процесса). Сверх потолка новые не запоминаются — их удаление откладывается,
-   * то есть ошибка в безопасную сторону.
+   * Cap on hashes without `timestamp` waiting for a repeated observation (process
+   * memory). Above the cap new ones are not remembered — their deletion is postponed,
+   * that is, an error on the safe side.
    */
   MAX_UNTIMESTAMPED_TRACKED: 100_000,
   /**
-   * Потолок размера sorted set'а, который читается в снимок целиком. Больший
-   * индекс (`completed` без removeOnComplete — миллионы id) в память не грузится:
-   * его задачи проверяются поштучно ZSCORE в скрипте удаления (O(1) на id).
-   * Списки (wait/active/paused) читаются всегда: поштучная проверка списка —
-   * LPOS, O(N) на id, и без снимка каждая задача огромного списка стала бы
-   * кандидатом ценой O(N) — память O(N) дешевле процессора O(N²) однопоточного Redis.
-   * Задачи огромного sorted set'а LPOS не платят: в скрипте sorted set'ы
-   * проверяются раньше списков.
+   * Cap on the size of a sorted set that is read into the snapshot whole. A larger
+   * index (`completed` without removeOnComplete — millions of ids) is not loaded into memory:
+   * its jobs are checked one by one by ZSCORE in the delete script (O(1) per id).
+   * Lists (wait/active/paused) are always read: the per-job check of a list is
+   * LPOS, O(N) per id, and without a snapshot every job of a huge list would become a
+   * candidate at the price of O(N) — O(N) memory is cheaper than O(N²) CPU of a single-threaded Redis.
+   * Jobs of a huge sorted set do not pay for LPOS: in the script sorted sets
+   * are checked before lists.
    */
   MAX_SNAPSHOT_ZSET_SIZE: 100_000,
   /**
-   * Потолок элементов списка индекса (wait/active/paused), которые LPOS
-   * просматривает на один кандидат (с 0.9.0 — конечный; прежде Infinity).
-   * Сирота в очереди со списком длиннее потолка остаётся (`kept.unverifiable`)
-   * до тех пор, пока список не сократится.
+   * Cap on the elements of an index list (wait/active/paused) that LPOS
+   * looks through per candidate (finite since 0.9.0; Infinity before).
+   * An orphan in a queue with a list longer than the cap stays (`kept.unverifiable`)
+   * until the list shrinks.
    *
-   * Миллион — из замера `bench/orphan-cleanup.cjs` (Redis 7.4, README «Предел»):
-   * пайплайн удаления и так ограничен `MAX_LIST_WORK_PER_BATCH`, и при `wait` до
-   * миллиона p99 соседнего PING одинаков с потолком и без (8–14 мс в трёх повторах), а все
-   * сироты удаляются. Не делит ничто лишь ОДИН скрипт: на `wait` в 3 млн (снимок
-   * разрешён явно) без потолка p50/p99/max PING — 27.6/31.2/51.4 мс, с потолком
-   * миллион — 7.7/9.5/16.0 мс. Потолок ниже (100 тыс.) снижал p99 при `wait` в
-   * миллион лишь до ~5 мс, но оставлял неубранными ВСЕ сироты очереди с
-   * отставанием больше 100 тыс. — цена не стоит выигрыша.
+   * A million comes from the `bench/orphan-cleanup.cjs` measurement (Redis 7.4, the limits section of README.ru.md):
+   * the delete pipeline is bounded by `MAX_LIST_WORK_PER_BATCH` anyway, and with `wait` up to
+   * a million the neighbour PING p99 is the same with and without the cap (8–14 ms in three repeats), and all
+   * orphans are deleted. Only ONE script is not split by anything: on a `wait` of 3 M (snapshot
+   * allowed explicitly) without the cap PING p50/p99/max is 27.6/31.2/51.4 ms, with a cap of
+   * a million — 7.7/9.5/16.0 ms. A lower cap (100 k) brought p99 with a `wait` of
+   * a million down only to ~5 ms, but left ALL orphans of a queue with a backlog
+   * above 100 k uncleaned — the price is not worth the gain.
    */
   MAX_LIST_SCAN: 1_000_000,
   /**
-   * Грейс по полю `timestamp` хэша: хэш моложе НЕ удаляется ни при каких
-   * условиях. Закрывает производителей, создающих хэш и индекс не одним
-   * скриптом (не BullMQ-реализации, ручные вставки).
+   * Grace by the hash `timestamp` field: a younger hash is NOT deleted under any
+   * conditions. Covers producers that create the hash and the index not in one
+   * script (non-BullMQ implementations, manual inserts).
    */
   GRACE_MS: 60_000,
   /**
-   * Потолок длины списка статуса (wait/active/paused), который читается в
-   * снимок. Длиннее — очередь в этом прогоне не убирается
-   * (`unsnapshottedIndexes`). Миллион id — десятки МБ памяти процесса; без
-   * потолка ночной батч на десять миллионов задач занимал бы сотни.
+   * Cap on the length of a status list (wait/active/paused) that is read into the
+   * snapshot. If longer, the queue is not cleaned in this run
+   * (`unsnapshottedIndexes`). A million ids is tens of MB of process memory; without
+   * the cap a nightly batch of ten million jobs would take hundreds.
    */
   MAX_SNAPSHOT_LIST_SIZE: 1_000_000,
   /**
-   * Потолок проходов LPOS на один пайплайн удаления: батч кандидатов
-   * уменьшается так, чтобы «кандидатов × длина списков» не превышала его.
-   * Пайплайн Redis исполняет подряд, не отвлекаясь на другие клиенты: 100
-   * кандидатов при `wait` на миллион — 1.5 с, когда Redis не отвечает никому
-   * (замер LPOS: 15 мс на миллион элементов). Миллион — ~15 мс на пайплайн.
+   * Cap on LPOS passes per delete pipeline: the candidate batch
+   * shrinks so that "candidates × list length" does not exceed it.
+   * Redis executes a pipeline sequentially without attending to other clients: 100
+   * candidates with a `wait` of a million take 1.5 s during which Redis answers nobody
+   * (LPOS measurement: 15 ms per million elements). A million is ~15 ms per pipeline.
    */
   MAX_LIST_WORK_PER_BATCH: 1_000_000,
-  /** Сколько ключей сирот отдаётся в отчёте (выборка, не весь список). */
+  /** How many orphan keys are returned in the report (a sample, not the whole list). */
   REPORT_KEYS_LIMIT: 100,
-  /** Запас срока лока прогона сверх `maxRunMs`: последний батч дорабатывает после проверки времени. */
+  /** Run lock TTL margin above `maxRunMs`: the last batch finishes after the time check. */
   RUN_LOCK_MARGIN_MS: 30_000,
 } as const;
 

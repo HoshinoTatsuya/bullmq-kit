@@ -4,21 +4,21 @@ import type { FailedJob } from './failed-job.type';
 import type { FailedJobEmitter } from './failed-job-emitter.type';
 
 /**
- * Очередь мёртвых: задача, провалившаяся ОКОНЧАТЕЛЬНО (попытки кончились или
- * `UnrecoverableError`), копируется в отдельную очередь с причиной, стеком и
- * исходными данными. Иначе failed копится и удаляется политикой хранения
- * (`removeOnFail`) вместе с причиной — разбирать нечего.
+ * Dead-letter queue: a job that failed FINALLY (attempts ran out or
+ * `UnrecoverableError`) is copied to a separate queue with the reason, the stack and
+ * the original data. Otherwise failed accumulates and is removed by the retention policy
+ * (`removeOnFail`) together with the reason — nothing left to investigate.
  *
- * Окончательность — по состоянию задачи (`failed`), а не по событию: событие
- * `failed` Worker шлёт на КАЖДУЮ проваленную попытку, и повторяемая задача
- * оказалась бы в очереди мёртвых живой. id копии детерминирован (очередь, id,
- * момент провала): повторная доставка события не плодит копий.
+ * Finality is judged by the job state (`failed`), not by the event: the Worker emits the
+ * `failed` event on EVERY failed attempt, and a job that is being retried
+ * would end up in the dead-letter queue while alive. The copy id is deterministic (queue, id,
+ * failure time): a repeated delivery of the event does not multiply copies.
  *
- * Копия — по событию процесса: процесс, упавший между провалом и копией,
- * копию не сделает. Это помощник разбора, а не гарантия доставки.
+ * The copy is made on a process event: a process that crashed between the failure and the copy
+ * does not make the copy. This is an investigation helper, not a delivery guarantee.
  *
- * Возвращает отписку. Отказ записи — в `onError` (иначе — молча: событие
- * Worker'а не место для исключения, оно уронило бы процесс).
+ * Returns an unsubscribe function. A write failure goes to `onError` (otherwise it is silent: a Worker
+ * event is no place for an exception, it would crash the process).
  */
 export function attachDeadLetter(
   worker: FailedJobEmitter,

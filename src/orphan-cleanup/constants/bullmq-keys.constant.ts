@@ -1,60 +1,60 @@
 import { deepFreeze } from '../../deep-freeze';
 
 /**
- * Раскладка ключей очереди BullMQ 5: `<prefix>:<queue>:<суффикс>`.
+ * The BullMQ 5 queue key layout: `<prefix>:<queue>:<suffix>`.
  *
- * `waiting-children` — индекс родителей flow-задач. Без него в списке хэш
- * родителя, ждущего детей, считался бы сиротой и удалялся.
+ * `waiting-children` is the index of flow job parents. Without it in the list the hash of a
+ * parent waiting for its children would be considered an orphan and deleted.
  */
 export const BULLMQ_KEYS = {
   ZSET_STATUSES: ['prioritized', 'delayed', 'failed', 'completed', 'waiting-children'],
   LIST_STATUSES: ['wait', 'active', 'paused'],
   /**
-   * Индексы-множества: `stalled` — задачи active, заподозренные в зависании.
-   * В снимок не входит (задача в нём и так в active), но поштучная проверка
-   * перед удалением смотрит и его: проверка дешёвая (SISMEMBER), а лишний
-   * рубеж здесь — в пользу «жива».
+   * Set indexes: `stalled` — active jobs suspected of being stuck.
+   * It is not part of the snapshot (a job in it is in active anyway), but the per-job check
+   * before deletion looks at it too: the check is cheap (SISMEMBER), and an extra
+   * barrier here is in favour of "alive".
    */
   SET_STATUSES: ['stalled'],
   /**
-   * Пер-задачные ключи, удаляемые ВМЕСТЕ с хэшем сироты, — ровно то, что
-   * удаляет сам BullMQ при удалении задачи (removeJobKeys.lua). `:lock` здесь
-   * НЕТ и быть не должно: лок значит, что воркер, возможно, ещё держит задачу,
-   * и удалённый лок отдал бы её второму воркеру. Лок истечёт сам.
+   * Per-job keys deleted TOGETHER with the orphan hash — exactly what
+   * BullMQ itself deletes when removing a job (removeJobKeys.lua). `:lock` is
+   * NOT here and must not be: a lock means a worker may still hold the job,
+   * and a deleted lock would hand it to a second worker. The lock expires by itself.
    */
   AUX_SUFFIXES_DELETED_WITH_JOB: ['logs', 'dependencies', 'processed', 'failed', 'unsuccessful'],
-  /** Поле хэша задачи с временем создания (мс), его пишет storeJob.lua в том же HMSET, что создаёт хэш. */
+  /** The job hash field with the creation time (ms); storeJob.lua writes it in the same HMSET that creates the hash. */
   JOB_TIMESTAMP_FIELD: 'timestamp',
   /**
-   * Поля, которые storeJob.lua пишет тем же HMSET, что создаёт хэш задачи
-   * (вместе с `timestamp`). Положительная форма: хэш с `timestamp`, но без
-   * них — не хэш задачи (чужой ключ, служебный хэш будущей версии), и уборка
-   * его не трогает. Отрицательной формы («не служебный суффикс») мало: она
-   * пропускает всё, чего нет в списке.
+   * Fields storeJob.lua writes in the same HMSET that creates the job hash
+   * (together with `timestamp`). Positive shape: a hash with `timestamp` but without
+   * them is not a job hash (a foreign key, an internal hash of a future version), and the cleanup
+   * does not touch it. A negative shape ("not an internal suffix") is not enough: it
+   * lets through everything that is not in the list.
    */
   JOB_SHAPE_FIELDS: ['name', 'opts'],
-  /** `<jobKey>:lock` — лок воркера, держащего задачу; живой лок — задача жива. */
+  /** `<jobKey>:lock` — the lock of the worker holding the job; a live lock means the job is alive. */
   JOB_LOCK_SUFFIX: 'lock',
   /**
-   * Признаки очереди BullMQ по её префиксу `P`: хэш `P:meta` с одним из полей
-   * (`version` пишет `new Queue`, `opts.maxLenEvents` — каждый скрипт добавления
-   * задачи) или строка-счётчик `P:id` (INCR в каждом скрипте добавления).
-   * Префикс BullMQ может содержать `:`, а имя очереди — нет, поэтому очередь
-   * `x` с префиксом `bull:jobs` живёт внутри пространства очереди `bull:jobs`.
+   * Markers of a BullMQ queue by its prefix `P`: a hash `P:meta` with one of the fields
+   * (`version` is written by `new Queue`, `opts.maxLenEvents` by every job add
+   * script) or a counter string `P:id` (INCR in every add script).
+   * A BullMQ prefix may contain `:`, a queue name may not, so a queue
+   * `x` with prefix `bull:jobs` lives inside the key space of the queue `bull:jobs`.
    */
   NESTED_QUEUE_META_SUFFIX: 'meta',
-  /** Поле `meta`, которое ставит `Queue.pause()` и снимает `resume()` (BullMQ 5 и 6). */
+  /** The `meta` field that `Queue.pause()` sets and `resume()` removes (BullMQ 5 and 6). */
   QUEUE_PAUSED_FIELD: 'paused',
   NESTED_QUEUE_META_FIELDS: ['version', 'opts.maxLenEvents'],
   NESTED_QUEUE_ID_SUFFIX: 'id',
-  /** Поле хэша задачи с id дедупликации. */
+  /** The job hash field with the deduplication id. */
   JOB_DEDUPLICATION_ID_FIELD: 'deid',
-  /** `<prefix>:de:<id>` — строка с id ТЕКУЩЕЙ задачи дедупликации. */
+  /** `<prefix>:de:<id>` — a string with the id of the CURRENT deduplication job. */
   DEDUPLICATION_KEY_PREFIX: 'de:',
-  /** `<prefix>:dn:<id>` — хэш отложенной «следующей» задачи; поле `jid` — id, который она получит. */
+  /** `<prefix>:dn:<id>` — the hash of the deferred "next" job; field `jid` is the id it will get. */
   DEDUPLICATION_NEXT_KEY_PREFIX: 'dn:',
   DEDUPLICATION_NEXT_JOB_ID_FIELD: 'jid',
-  /** Служебные ключи очереди — не хэши задач. Массив, а не Set: замороженный Set всё равно принимал бы `add`. */
+  /** Internal queue keys, not job hashes. An array, not a Set: a frozen Set would still accept `add`. */
   INTERNAL: [
     'events',
     'id',
@@ -77,35 +77,35 @@ export const BULLMQ_KEYS = {
     'paused',
   ],
   /**
-   * Пер-задачные служебные ключи `<jobId>:lock`, `<jobId>:logs` и родня.
-   * Опаснее всех `:lock` — он держит АКТИВНУЮ задачу: удалив его, мы отдаём
-   * её второму воркеру. Признак «в суффиксе есть двоеточие» не годится: jobId
-   * вида `<uuid>::<projectId>` содержит двоеточия, и уборка отключилась бы молча.
-   * `unprocessed`, `dependencies-count`, `processed-count` BullMQ 5 и 6 не
-   * создают (проверено по их Lua) — они здесь только затем, чтобы такой ключ
-   * не сочли хэшем задачи; удалять их вместе с сиротой незачем (см. спеку
-   * против removeJobKeys.lua).
+   * Per-job internal keys `<jobId>:lock`, `<jobId>:logs` and kin.
+   * The most dangerous is `:lock` — it holds an ACTIVE job: deleting it hands
+   * the job to a second worker. The sign "the suffix contains a colon" will not do: a jobId
+   * like `<uuid>::<projectId>` contains colons, and the cleanup would silently switch off.
+   * `unprocessed`, `dependencies-count`, `processed-count` are not created by BullMQ 5 and 6
+   * (checked against their Lua) — they are here only so that such a key
+   * is not taken for a job hash; there is no reason to delete them together with an orphan (see the spec
+   * against removeJobKeys.lua).
    */
   PER_JOB_AUX_SUFFIX:
     /:(lock|logs|dependencies|processed|unprocessed|unsuccessful|failed|dependencies-count|processed-count|de)$/,
   /**
-   * Префиксы вложенных служебных пространств: `repeat:*`, `metrics:*`, `de:*`,
-   * `dn:*`. `dn:<deduplicationId>` — ХЭШ отложенной «последней» задачи
-   * дедупликации (`keepLastIfActive`, storeDeduplicatedNextJob.lua): в индексах
-   * статусов его нет до завершения активной, и без префикса здесь уборка
-   * удаляла его как сироту — задача молча не выполнялась (проба 13.11.2026 на
+   * Prefixes of nested internal key spaces: `repeat:*`, `metrics:*`, `de:*`,
+   * `dn:*`. `dn:<deduplicationId>` is the HASH of the deferred "last" deduplication
+   * job (`keepLastIfActive`, storeDeduplicatedNextJob.lua): it is not in the status
+   * indexes until the active one finishes, and without the prefix here the cleanup
+   * deleted it as an orphan — the job silently never ran (probe of 13.11.2026 on
    * BullMQ 5.81.3).
    */
   NESTED_INTERNAL_PREFIX: /^(repeat|metrics|de|dn|limiter):/,
   /**
-   * Пустой сегмент сразу после префикса очереди (`<P>::…`) — ни задача, ни ключ
-   * очереди. Так BullMQ 6 отделяет relay: `<prefix>::relay:{<ns>}:…`, среди них
-   * хэши узлов и удержанных сообщений без `timestamp`. При префиксе relay,
-   * равном префиксу очереди (`bull:orders`), они лежат ВНУТРИ её пространства,
-   * и `deleteUntimestamped` удалял их по второму наблюдению (проба на BullMQ
-   * 6.7.7: `:node`, `:layout`, `:<topic>:ret`). Id задачи с ведущим `:` BullMQ
-   * формально пропускает (`:a:b`), но такая задача лишь не убирается — ошибка в
-   * безопасную сторону.
+   * An empty segment right after the queue prefix (`<P>::…`) is neither a job nor a queue
+   * key. That is how BullMQ 6 separates relay: `<prefix>::relay:{<ns>}:…`, among them
+   * node hashes and held messages without `timestamp`. With a relay prefix
+   * equal to the queue prefix (`bull:orders`) they lie INSIDE its key space,
+   * and `deleteUntimestamped` deleted them on the second observation (probe on BullMQ
+   * 6.7.7: `:node`, `:layout`, `:<topic>:ret`). BullMQ formally allows a job id with a leading `:`
+   * (`:a:b`), but such a job is merely not cleaned up — an error on the
+   * safe side.
    */
   EMPTY_SEGMENT_PREFIX: ':',
 } as const;

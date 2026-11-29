@@ -3,13 +3,13 @@ import { createServer } from 'node:net';
 import { HandleTracker } from './handle-tracker';
 
 /**
- * Гейт «тест не оставляет ресурсов» (no-lingering-handles.setup.ts) зелен и
- * тогда, когда учёт не видит НИЧЕГО. Здесь — что он видит запрещённое (таймер
- * и сервер, держащие процесс) и не видит разрешённого (снятый, сработавший,
- * `unref()`, закрытый).
+ * The "a test leaves no resources" gate (no-lingering-handles.setup.ts) is green
+ * even when the tracking sees NOTHING. Here we check that it sees what is forbidden (a timer
+ * and a server holding the process) and does not see what is allowed (cleared, fired,
+ * `unref()`, closed).
  */
 describe('HandleTracker', () => {
-  it('живой таймер с ref — виден с местом создания; снятый, сработавший и unref — нет', async () => {
+  it('a live timer with ref is visible with the creation site; cleared, fired and unref ones are not', async () => {
     const tracker = new HandleTracker();
     tracker.start();
     const held = setTimeout(() => undefined, 60_000);
@@ -28,7 +28,7 @@ describe('HandleTracker', () => {
     expect(tracker.alive()).toEqual([]);
   });
 
-  it('слушающий сервер — виден, закрытый — нет; созданное после stop — не в учёте', async () => {
+  it('a listening server is visible, a closed one is not; what was created after stop is not tracked', async () => {
     const tracker = new HandleTracker();
     tracker.start();
     const server = createServer();
@@ -41,8 +41,8 @@ describe('HandleTracker', () => {
       clearTimeout(late);
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    // Колбэк close приходит раньше, чем libuv закрыл хэндл (он ещё «закрывается»
-    // и держит ref) — закрытие видно со следующего оборота цикла. Гейт поэтому ждёт.
+    // The close callback comes before libuv has closed the handle (it is still "closing"
+    // and holds a ref) — the closing is visible from the next loop turn. That is why the gate waits.
     await new Promise((resolve) => setTimeout(resolve, 1));
     expect(tracker.alive()).toEqual([]);
   });

@@ -1,4 +1,4 @@
-/** Провалившаяся задача BullMQ — ровно то, что нужно очереди мёртвых (структурно). */
+/** A failed BullMQ job — exactly what the dead-letter queue needs (structurally). */
 export interface FailedJob {
   readonly id?: string | undefined;
   readonly name: string;

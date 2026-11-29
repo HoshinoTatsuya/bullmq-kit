@@ -2,10 +2,10 @@ import type { ShutdownableWorker } from './shutdownable-worker.type';
 import { WorkerShutdown } from './worker-shutdown';
 
 /**
- * Настройки выключения проверяются ДО первого шага: больше 2^31 − 1 мс Node
- * молча заменяет на 1 мс (TimeoutOverflowWarning), NaN — тоже на 1 мс, и
- * «дедлайн в месяц» прерывал бы задачи сразу. Отказ не отравляет `close`:
- * повтор с верными настройками выключает.
+ * Shutdown options are checked BEFORE the first step: Node silently replaces more than 2^31 − 1 ms
+ * with 1 ms (TimeoutOverflowWarning), NaN with 1 ms too, and
+ * "a deadline in a month" would abort jobs right away. A refusal does not poison `close`:
+ * a retry with valid options shuts down.
  */
 const TIMER_LIMIT = 2_147_483_647;
 
@@ -22,7 +22,7 @@ const fakeWorker = () => {
   return { worker, calls };
 };
 
-describe('WorkerShutdown.close: настройки', () => {
+describe('WorkerShutdown.close: options', () => {
   it.each([
     ['deadlineMs', { deadlineMs: TIMER_LIMIT + 1 }],
     ['deadlineMs', { deadlineMs: Number.NaN }],
@@ -33,14 +33,14 @@ describe('WorkerShutdown.close: настройки', () => {
     ['handBackDelayMs', { deadlineMs: 1_000, handBackDelayMs: TIMER_LIMIT + 1 }],
     ['handBackDelayMs', { deadlineMs: 1_000, handBackDelayMs: Number.NaN }],
     ['handBackDelayMs', { deadlineMs: 1_000, handBackDelayMs: -1 }],
-  ])('%s вне [0, 2^31 − 1] (%o) — отказ до паузы Worker', async (field, options) => {
+  ])('%s outside [0, 2^31 − 1] (%o) — refused before pausing the Worker', async (field, options) => {
     const { worker, calls } = fakeWorker();
     const shutdown = new WorkerShutdown().attach(worker);
     await expect(shutdown.close(options)).rejects.toThrow(field);
     expect(calls).toEqual([]);
   });
 
-  it('граница 2^31 − 1 принимается', async () => {
+  it('the boundary 2^31 − 1 is accepted', async () => {
     const { worker, calls } = fakeWorker();
     const shutdown = new WorkerShutdown().attach(worker);
     await expect(
@@ -49,7 +49,7 @@ describe('WorkerShutdown.close: настройки', () => {
     expect(calls).toEqual(['pause', 'close:false']);
   });
 
-  it('отказ по настройкам не отравляет close: повтор с верными выключает', async () => {
+  it('a refusal over options does not poison close: a retry with valid ones shuts down', async () => {
     const { worker, calls } = fakeWorker();
     const shutdown = new WorkerShutdown().attach(worker);
     await expect(shutdown.close({ deadlineMs: TIMER_LIMIT + 1 })).rejects.toThrow('deadlineMs');
@@ -57,7 +57,7 @@ describe('WorkerShutdown.close: настройки', () => {
     expect(calls).toEqual(['pause', 'close:false']);
   });
 
-  it('дедлайн сверх предела таймера не прерывает идущую задачу через 1 мс', async () => {
+  it('a deadline above the timer limit does not abort a running job after 1 ms', async () => {
     const { worker } = fakeWorker();
     const shutdown = new WorkerShutdown().attach(worker);
     let finish: () => void = () => undefined;

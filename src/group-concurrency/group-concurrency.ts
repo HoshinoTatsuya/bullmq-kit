@@ -24,19 +24,19 @@ const OUTCOME_BY_REPLY: Readonly<Record<number, AcquireOutcome>> = {
 type Slot = { readonly limit: number; readonly ttlMs: number };
 
 /**
- * Потолок одновременных задач на группу (арендатор, проект, IP), общий для всех
- * реплик: состояние — в Redis, решения — атомарными скриптами.
+ * A cap on concurrent jobs per group (tenant, project, IP), shared by all
+ * replicas: state lives in Redis, decisions are made by atomic scripts.
  *
- * Группа — МНОЖЕСТВО ДЕРЖАТЕЛЕЙ со сроком (ZSET, очко — дедлайн слота), а не
- * счётчик. Счётчик `INCR`/`DECR` нельзя сделать идемпотентным: снятие
- * приходит из нескольких мест (провал каждой попытки, страховка восстановления,
- * повтор), и лишний `DECR` отдавал чужой слот — замер: при потолке 3 работало 5
- * задач. Здесь снятие — `ZREM` держателя (повтор ничего не меняет), повторный
- * захват тем же держателем слот не тратит, упавший держатель освобождает слот
- * по сроку, а не никогда.
+ * A group is a SET OF HOLDERS with a TTL (ZSET, score — the slot deadline), not a
+ * counter. An `INCR`/`DECR` counter cannot be made idempotent: a release
+ * comes from several places (each attempt's failure, the recovery safety net,
+ * a retry), and an extra `DECR` handed out someone else's slot — measured: with a cap of 3, 5
+ * jobs were running. Here a release is a `ZREM` of the holder (a repeat changes nothing), a repeated
+ * acquire by the same holder does not spend a slot, and a crashed holder frees its slot
+ * by TTL rather than never.
  *
- * Ключ — НОВЫЙ относительно прежних строковых счётчиков: команды множества по
- * строковому ключу отвечают `WRONGTYPE` на каждый вызов сразу после выкатки.
+ * The key is NEW compared to the old string counters: set commands on a
+ * string key answer `WRONGTYPE` on every call right after a rollout.
  */
 export class GroupConcurrency {
   private readonly _waiters: SlotWaiters | undefined;
@@ -47,45 +47,45 @@ export class GroupConcurrency {
   ) {
     this._waiters = _options.subscriber === undefined ? undefined : new SlotWaiters(_options.subscriber);
     if (_options.prefix.trim() === '') {
-      throw new Error('prefix пуст: ключи групп совпали бы с чужими');
+      throw new Error('prefix is empty: group keys would collide with others');
     }
-    // Клиент Redis Cluster (ioredis Cluster несёт isCluster) или явная
-    // настройка: без хэш-тега ключи групп одного `acquireMany` лягут в разные
-    // слоты, и `CROSSSLOT` всплыл бы только на первом вызове в проде.
+    // A Redis Cluster client (an ioredis Cluster carries isCluster) or an explicit
+    // setting: without a hash tag the group keys of one `acquireMany` land in different
+    // slots, and `CROSSSLOT` would surface only on the first call in production.
     const cluster = _options.cluster ?? (_redis as { isCluster?: unknown }).isCluster === true;
-    // Тег считается по ключу целиком: `keyPrefix` клиента ioredis стоит перед префиксом.
+    // The tag is computed over the whole key: the ioredis client `keyPrefix` comes before the prefix.
     if (cluster && redisHashTag(`${clientKeyPrefix(_redis)}${_options.prefix}`) === null) {
       throw new Error(
-        `prefix «${_options.prefix}» без хэш-тега {…}: в Redis Cluster ключи групп acquireMany лягут в разные ` +
-          'слоты (CROSSSLOT). Цена тега — все группы на одном шарде.',
+        `prefix "${_options.prefix}" has no hash tag {…}: in Redis Cluster the group keys of acquireMany land in different ` +
+          'slots (CROSSSLOT). The price of the tag is all groups on one shard.',
       );
     }
   }
 
   /**
-   * Работа в слоте: занять (`acquireDetailed`), выполнять, продлевая слот каждые
-   * `ttlMs / 3`, снять в `finally`. Срок слота больше не надо подгонять под
-   * длительность работы: «час с запасом» превращался в час возврата слота после
-   * смерти воркера, а «впритык» — в лишнего держателя, если работа затянулась.
-   * Здесь `ttlMs` — время возврата слота после смерти процесса, его и задавайте.
+   * Work in a slot: acquire (`acquireDetailed`), run while extending the slot every
+   * `ttlMs / 3`, release in `finally`. The slot TTL no longer has to be fitted to the
+   * duration of the work: "an hour to be safe" turned into an hour for the slot to come back after
+   * a worker died, and "just enough" into an extra holder if the work ran long.
+   * Here `ttlMs` is the time for the slot to come back after the process dies; set exactly that.
    *
-   * Слот потерян во время работы — сигнал работы прерывается `SlotLostError`;
-   * работа обязана его слушать. Вызов при потере ОТКАЗЫВАЕТ, даже если работа
-   * вернула значение: `SlotLostDuringWorkError` (подкласс `SlotLostError`,
-   * значение — в `value`). Исход `acquired` означает «вся работа шла под слотом». Потерей считается: продление ответило «слота
-   * нет», ИЛИ продление не подтверждено `ttlMs − ttlMs/10` с отправки последнего
-   * подтверждённого (в том числе когда Redis не отвечает вовсе: замёрзшая сеть,
-   * клиент с `maxRetriesPerRequest: null`). Потолок занят — работа не
-   * начинается, ответ `limit` с подсказкой.
+   * If the slot is lost during the work, the work's signal is aborted with `SlotLostError`;
+   * the work must listen to it. On a loss the call REJECTS even if the work
+   * returned a value: `SlotLostDuringWorkError` (a subclass of `SlotLostError`,
+   * the value is in `value`). The `acquired` outcome means "all of the work ran under the slot". A loss is: an extension answered "no
+   * slot", OR an extension was not confirmed within `ttlMs − ttlMs/10` of sending the last
+   * confirmed one (including when Redis does not answer at all: a frozen network,
+   * a client with `maxRetriesPerRequest: null`). If the cap is reached, the work does not
+   * start; the answer is `limit` with a hint.
    *
-   * Исход `held` — слот уже держал этот держатель (прежний захват, ещё живой
-   * повтор той же задачи): `withSlot` его продлевает, но НЕ снимает — снимет
-   * тот, кто занял, или он истечёт по сроку. Снятие здесь отдало бы чужой слот.
-   * Снятие в `finally` ограничено сроком слота: в недоступный Redis оно не
-   * держит вызывающего дольше, чем слот прожил бы и без него.
+   * The `held` outcome means this holder already held the slot (an earlier acquire, a still-live
+   * retry of the same job): `withSlot` extends it but does NOT release it — the one
+   * who acquired it will release it, or it expires by TTL. Releasing here would give away someone else's slot.
+   * The release in `finally` is bounded by the slot TTL: against an unavailable Redis it does not
+   * hold the caller longer than the slot would have lived without it.
    *
-   * `wait` — ждать слот (`acquireWaiting`) до `timeoutMs`, а не отвечать `limit`
-   * сразу; требует `subscriber` в настройках.
+   * `wait` — wait for a slot (`acquireWaiting`) up to `timeoutMs` instead of answering `limit`
+   * right away; requires `subscriber` in the options.
    */
   public async withSlot<T>(
     group: string,
@@ -112,9 +112,9 @@ export class GroupConcurrency {
     lease.start();
     try {
       const value = await work(controller.signal);
-      // Работа вернулась, но слот потерян во время неё (работа сигнал не слушала
-      // или не могла прервать начатый вызов): в группу уже могли пройти другие.
-      // Отвечать `acquired` значило бы тихий успех — неотличимый от работы под слотом.
+      // The work returned, but the slot was lost during it (the work did not listen to the signal
+      // or could not abort a call already in progress): others may already have entered the group.
+      // Answering `acquired` would be a silent success, indistinguishable from work under the slot.
       if (controller.signal.aborted) {
         throw new SlotLostDuringWorkError(controller.signal.reason as SlotLostError, value);
       }
@@ -128,40 +128,40 @@ export class GroupConcurrency {
   }
 
   /**
-   * Занять слот группы держателем на `ttlMs`. `limit` — целое ≥ 0 или
-   * `Infinity` (без потолка; держатели всё равно записываются — их читает
-   * `count`). 0 — группа закрыта: отказ любому новому держателю.
+   * Acquire a group slot for a holder for `ttlMs`. `limit` is an integer ≥ 0 or
+   * `Infinity` (no cap; holders are still recorded — `count` reads
+   * them). 0 means the group is closed: any new holder is refused.
    */
   public async acquire(group: string, holder: string, slot: Slot): Promise<AcquireOutcome> {
     return (await this.acquireDetailed(group, holder, slot)).outcome;
   }
 
-  /** Как `acquire`, плюс подсказка `retryAfterMs` при `limit` — когда слот освободится по сроку. */
+  /** Like `acquire`, plus a `retryAfterMs` hint on `limit` — when a slot frees up by TTL. */
   public async acquireDetailed(group: string, holder: string, slot: Slot): Promise<AcquireResult> {
     return await this._take(GROUP_CONCURRENCY_SCRIPTS.acquire, group, holder, slot);
   }
 
   /**
-   * Зарезервировать слот на подготовку работы: как `acquire`, но слот, который
-   * держатель уже держит, НЕ продлевается (`held`, срок прежний). Резерв
-   * короче рабочего срока: продление им укоротило бы слот идущей работы.
-   * После подготовки слот переводят на рабочий срок обычным `acquire`.
+   * Reserve a slot for preparing the work: like `acquire`, but a slot the
+   * holder already holds is NOT extended (`held`, the TTL stays). The reservation is
+   * shorter than the working TTL: extending with it would shorten the slot of work in progress.
+   * After preparation the slot is moved to the working TTL with a plain `acquire`.
    */
   public async reserve(group: string, holder: string, slot: Slot): Promise<AcquireOutcome> {
     return (await this.reserveDetailed(group, holder, slot)).outcome;
   }
 
-  /** Как `reserve`, плюс подсказка `retryAfterMs` при `limit`. */
+  /** Like `reserve`, plus a `retryAfterMs` hint on `limit`. */
   public async reserveDetailed(group: string, holder: string, slot: Slot): Promise<AcquireResult> {
     return await this._take(GROUP_CONCURRENCY_SCRIPTS.reserve, group, holder, slot);
   }
 
   /**
-   * Занять слоты держателя в НЕСКОЛЬКИХ группах одним скриптом: всё или ничего
-   * (проект И арендатор И IP). Отказ хоть одной группы не меняет ничего — ни
-   * новых слотов, ни сроков уже занятых. Слоты, которые держатель уже держит,
-   * продлеваются, как у `acquire`. Снимать — `release` по каждой группе.
-   * В Redis Cluster префикс обязан нести хэш-тег (см. `prefix`).
+   * Acquire the holder's slots in SEVERAL groups with one script: all or nothing
+   * (project AND tenant AND IP). A refusal of any one group changes nothing — neither
+   * new slots nor the TTLs of slots already held. Slots the holder already holds
+   * are extended, as with `acquire`. Release with `release` for each group.
+   * In Redis Cluster the prefix must carry a hash tag (see `prefix`).
    */
   public async acquireMany(
     holder: string,
@@ -169,11 +169,11 @@ export class GroupConcurrency {
     ttlMs: number,
   ): Promise<AcquireManyResult> {
     if (groups.length === 0) {
-      throw new Error('acquireMany: список групп пуст');
+      throw new Error('acquireMany: the group list is empty');
     }
     const keys = groups.map(({ group }) => this._key(group));
     if (new Set(keys).size !== keys.length) {
-      throw new Error('acquireMany: группа повторяется — слот в ней считался бы дважды');
+      throw new Error('acquireMany: a group is repeated — its slot would be counted twice');
     }
     const limits = groups.map(({ limit }) => GroupConcurrency._limitArg(limit));
     const reply = await this._redis.eval(
@@ -185,12 +185,12 @@ export class GroupConcurrency {
       ...limits,
     );
     if (!Array.isArray(reply) || reply.length !== 3 || !Array.isArray(reply[2])) {
-      throw new Error(`неожиданный ответ скрипта захвата групп: ${String(reply)}`);
+      throw new Error(`unexpected reply from the group acquire script: ${String(reply)}`);
     }
     const codes = (reply[2] as unknown[]).map((code) => GroupConcurrency._outcome(code));
     if (codes.length !== groups.length) {
       throw new Error(
-        `неожиданный ответ скрипта захвата групп: кодов ${codes.length} на ${groups.length} групп`,
+        `unexpected reply from the group acquire script: ${codes.length} codes for ${groups.length} groups`,
       );
     }
     if (Number(reply[0]) === SCRIPT_REPLY.manyBlocked) {
@@ -216,7 +216,7 @@ export class GroupConcurrency {
     };
   }
 
-  /** Продлить ЖИВОЙ слот держателя. `false` — слота нет (снят или истёк): занимать заново — через `acquire`. */
+  /** Extend the holder's LIVE slot. `false` means there is no slot (released or expired): acquire again via `acquire`. */
   public async heartbeat(group: string, holder: string, ttlMs: number): Promise<boolean> {
     const reply = await this._redis.eval(
       GROUP_CONCURRENCY_SCRIPTS.heartbeat,
@@ -228,7 +228,7 @@ export class GroupConcurrency {
     return Number(reply) === 1;
   }
 
-  /** Снять слот держателя. Идемпотентно: повтор и снятие чужим путём ничего не отдают. `true` — слот был. */
+  /** Release the holder's slot. Idempotent: a repeat or a release by another path gives nothing away. `true` means the slot existed. */
   public async release(group: string, holder: string): Promise<boolean> {
     const reply = await this._redis.eval(
       GROUP_CONCURRENCY_SCRIPTS.releaseNotify,
@@ -243,18 +243,18 @@ export class GroupConcurrency {
   }
 
   /**
-   * Ждать слот, а не опрашивать: ожидающие встают в очередь группы (порядок
-   * прихода), освобождение слота (`release`) будит ПЕРВОГО ожидающего
-   * публикацией в канал группы. Свободный слот достаётся ожидающим по порядку:
-   * держатель занимает его, только если его место в очереди меньше числа
-   * свободных. Слот, освобождённый по сроку (держатель умер) или `clear`,
-   * публикации не даёт — его подхватывает страховочная перепроверка (`pollMs`).
+   * Wait for a slot instead of polling: waiters join the group's queue (in order of
+   * arrival), and freeing a slot (`release`) wakes the FIRST waiter
+   * by publishing to the group's channel. A free slot goes to waiters in order:
+   * a holder takes it only if its place in the queue is less than the number of
+   * free slots. A slot freed by TTL (the holder died) or by `clear`
+   * publishes nothing — it is picked up by the safety re-check (`pollMs`).
    *
-   * Не дождались за `timeoutMs` или отменили (`signal`) — исход `limit` с
-   * подсказкой, ожидающий уходит из очереди. Требует `subscriber` в настройках
-   * (отдельное соединение: в режиме подписки оно других команд не принимает).
-   * Обычный `acquire` очередь не соблюдает: смешивать их в одной группе можно,
-   * но порядок тогда держится только среди ожидающих.
+   * Not obtained within `timeoutMs` or cancelled (`signal`) — the `limit` outcome with
+   * a hint, and the waiter leaves the queue. Requires `subscriber` in the options
+   * (a separate connection: in subscribe mode it accepts no other commands).
+   * A plain `acquire` does not respect the queue: they can be mixed in one group,
+   * but then the order holds only among the waiters.
    */
   public async acquireWaiting(
     group: string,
@@ -265,19 +265,19 @@ export class GroupConcurrency {
     return (await this._acquireWaiting(group, holder, slot, options)).result;
   }
 
-  /** Число живых держателей группы (просроченные снимаются тем же вызовом). */
+  /** Number of live holders of the group (expired ones are removed by the same call). */
   public async count(group: string): Promise<number> {
     return Number(await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.count, 1, this._key(group)));
   }
 
   /**
-   * Живые держатели группы с остатком срока, по возрастанию дедлайна — для
-   * разбора «кто держит слоты». Просроченные снимаются тем же вызовом.
+   * Live holders of the group with their remaining TTL, by ascending deadline — for
+   * figuring out "who holds the slots". Expired ones are removed by the same call.
    */
   public async holders(group: string): Promise<GroupHolder[]> {
     const reply = await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.holders, 1, this._key(group));
     if (!Array.isArray(reply) || reply.length % 2 !== 0) {
-      throw new Error(`неожиданный ответ скрипта держателей: ${String(reply)}`);
+      throw new Error(`unexpected reply from the holders script: ${String(reply)}`);
     }
     const holders: GroupHolder[] = [];
     for (let index = 0; index < reply.length; index += 2) {
@@ -287,10 +287,10 @@ export class GroupConcurrency {
   }
 
   /**
-   * Снять ВСЕХ держателей группы (админ: зависшие слоты после инцидента).
-   * Работающие держатели при этом теряют слоты: их `heartbeat` вернёт `false`,
-   * а в группу пройдут новые — потолок на время их работы превышается.
-   * Ответ — сколько живых держателей было снято.
+   * Remove ALL holders of the group (admin: stuck slots after an incident).
+   * Working holders lose their slots: their `heartbeat` returns `false`,
+   * and new ones enter the group — the cap is exceeded while they work.
+   * The answer is how many live holders were removed.
    */
   public async clear(group: string): Promise<number> {
     return Number(await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.clear, 1, this._key(group)));
@@ -307,7 +307,7 @@ export class GroupConcurrency {
       limitArg,
     );
     if (!Array.isArray(reply) || reply.length !== 2) {
-      throw new Error(`неожиданный ответ скрипта захвата: ${String(reply)}`);
+      throw new Error(`unexpected reply from the acquire script: ${String(reply)}`);
     }
     const outcome = GroupConcurrency._outcome(reply[0]);
     this._notify(group, outcome);
@@ -317,7 +317,7 @@ export class GroupConcurrency {
     };
   }
 
-  /** Хук метрик: его отказ не должен превращать занятый слот в исключение у вызывающего. */
+  /** Metrics hook: its failure must not turn an acquired slot into an exception for the caller. */
   private _notify(group: string, outcome: AcquireOutcome): void {
     const hook = this._options.onOutcome;
     if (hook === undefined) {
@@ -325,8 +325,8 @@ export class GroupConcurrency {
     }
     try {
       const result = hook(group, outcome);
-      // Асинхронный хук: отклонённый промис без обработчика уронил бы процесс
-      // (unhandledRejection), поэтому отказ гасится и здесь.
+      // An async hook: a rejected promise without a handler would crash the process
+      // (unhandledRejection), so the failure is swallowed here too.
       if (
         typeof result === 'object' &&
         result !== null &&
@@ -336,22 +336,22 @@ export class GroupConcurrency {
         (result as PromiseLike<unknown>).then(undefined, () => undefined);
       }
     } catch {
-      // Глотается осознанно: см. GroupConcurrencyOptions.onOutcome.
+      // Swallowed on purpose: see GroupConcurrencyOptions.onOutcome.
     }
   }
 
-  /** Ключ группы. Пустая группа — отказ: пустой id обычно значит «не нашли», а не «группа ''». */
+  /** The group key. An empty group is refused: an empty id usually means "not found", not "group ''". */
   private _key(group: string): string {
     if (group.trim() === '') {
-      throw new Error('группа пуста');
+      throw new Error('the group is empty');
     }
     return `${this._options.prefix}:${group}`;
   }
 
   /**
-   * Очередь ожидающих, сроки их регистрации, канал группы. `~` вместо `:` после
-   * префикса — чтобы ни одна группа не совпала с ними ключом; хэш-тег префикса
-   * кладёт их в слот группы.
+   * The waiter queue, their registration deadlines, the group channel. `~` instead of `:` after
+   * the prefix so that no group collides with them by key; the prefix hash tag
+   * puts them in the group's slot.
    */
   private _queueKey(group: string): string {
     return `${this._options.prefix}~q:${this._key(group).slice(this._options.prefix.length + 1)}`;
@@ -374,20 +374,20 @@ export class GroupConcurrency {
     const waiters = this._waiters;
     if (waiters === undefined) {
       throw new Error(
-        'acquireWaiting: нужен subscriber в настройках (отдельное соединение, redis.duplicate())',
+        'acquireWaiting: subscriber is required in the options (a separate connection, redis.duplicate())',
       );
     }
     if (!Number.isInteger(timeoutMs) || timeoutMs < 0) {
-      throw new Error(`timeoutMs — целое ≥ 0, получено ${timeoutMs}`);
+      throw new Error(`timeoutMs must be an integer ≥ 0, got ${timeoutMs}`);
     }
-    // Больше предела таймера Node — 1 мс (TimeoutOverflowWarning): «редкий опрос» стал бы непрерывным.
+    // Above the Node timer limit it becomes 1 ms (TimeoutOverflowWarning): "rare polling" would become continuous.
     if (!Number.isInteger(pollMs) || pollMs <= 0 || pollMs > WITH_SLOT.MAX_TTL_MS) {
       throw new Error(
-        `pollMs — целое от 1 до ${WITH_SLOT.MAX_TTL_MS} (предел таймера Node), получено ${pollMs}`,
+        `pollMs must be an integer from 1 to ${WITH_SLOT.MAX_TTL_MS} (the Node timer limit), got ${pollMs}`,
       );
     }
     if (signal?.aborted === true) {
-      // Отменено до начала: ни очереди, ни слота — занятый слот вызывающему уже не нужен.
+      // Cancelled before the start: neither queue nor slot — the caller no longer needs an acquired slot.
       this._notify(group, ACQUIRE_OUTCOME.limit);
       return { sentAt: SlotLease.now(), result: { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs: null } };
     }
@@ -409,20 +409,20 @@ export class GroupConcurrency {
     });
     try {
       for (;;) {
-        // Будильник — ДО попытки: публикация между отказом и ожиданием не теряется.
+        // The wake-up comes BEFORE the attempt: a publish between the refusal and the wait is not lost.
         const woken = new Promise<void>((resolve) => {
           wake = resolve;
         });
         const sentAt = SlotLease.now();
         const reply = await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.acquireQueued, 3, ...keys, ...args);
         if (!Array.isArray(reply) || reply.length !== 3) {
-          throw new Error(`неожиданный ответ скрипта захвата с очередью: ${String(reply)}`);
+          throw new Error(`unexpected reply from the queued acquire script: ${String(reply)}`);
         }
         const outcome = GroupConcurrency._outcome(reply[0]);
         const retryAfterMs =
           outcome === ACQUIRE_OUTCOME.limit ? GroupConcurrency._retryAfter(reply[1]) : null;
         const left = timeoutMs - (SlotLease.now() - started);
-        // Чтение заново: отмена может прийти во время попытки.
+        // Read again: the cancellation may arrive during the attempt.
         if (
           outcome !== ACQUIRE_OUTCOME.limit ||
           left <= 0 ||
@@ -435,9 +435,9 @@ export class GroupConcurrency {
           return { sentAt, result: { outcome, retryAfterMs } };
         }
         await GroupConcurrency._nap(Math.min(left, pollMs, retryAfterMs ?? pollMs), woken, signal);
-        // Чтение заново: отмена приходит во время ожидания, а не до него.
+        // Read again: the cancellation arrives during the wait, not before it.
         if ((signal?.aborted as boolean | undefined) === true) {
-          // Отменили во время ожидания — без ещё одной попытки: занятый после отмены слот вызывающему не нужен.
+          // Cancelled during the wait — no further attempt: a slot acquired after the cancellation is not needed by the caller.
           await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.leaveQueue, 2, keys[1], keys[2], name);
           this._notify(group, ACQUIRE_OUTCOME.limit);
           return { sentAt, result: { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs } };
@@ -448,7 +448,7 @@ export class GroupConcurrency {
     }
   }
 
-  /** Ждать будильника, таймера или отмены — что раньше. */
+  /** Wait for a wake-up, a timer or a cancellation — whichever comes first. */
   private static async _nap(
     ms: number,
     woken: Promise<void>,
@@ -479,7 +479,7 @@ export class GroupConcurrency {
   private static _outcome(code: unknown): AcquireOutcome {
     const outcome = OUTCOME_BY_REPLY[Number(code)];
     if (outcome === undefined) {
-      throw new Error(`неожиданный ответ скрипта захвата: ${String(code)}`);
+      throw new Error(`unexpected reply from the acquire script: ${String(code)}`);
     }
     return outcome;
   }
@@ -491,7 +491,7 @@ export class GroupConcurrency {
 
   private static _holder(holder: string): string {
     if (holder.trim() === '') {
-      throw new Error('держатель пуст: все такие захваты считались бы одним слотом');
+      throw new Error('the holder is empty: all such acquires would count as one slot');
     }
     return holder;
   }
@@ -499,7 +499,7 @@ export class GroupConcurrency {
   private static _ttl(ttlMs: number): number {
     if (!Number.isInteger(ttlMs) || ttlMs <= 0 || ttlMs > WITH_SLOT.MAX_TTL_MS) {
       throw new Error(
-        `ttlMs — целое от 1 до ${WITH_SLOT.MAX_TTL_MS} (предел таймера Node), получено ${ttlMs}`,
+        `ttlMs must be an integer from 1 to ${WITH_SLOT.MAX_TTL_MS} (the Node timer limit), got ${ttlMs}`,
       );
     }
     return ttlMs;
@@ -510,7 +510,7 @@ export class GroupConcurrency {
       return -1;
     }
     if (!Number.isInteger(limit) || limit < 0) {
-      throw new Error(`limit — целое ≥ 0 или Infinity, получено ${limit}`);
+      throw new Error(`limit must be an integer ≥ 0 or Infinity, got ${limit}`);
     }
     return limit;
   }

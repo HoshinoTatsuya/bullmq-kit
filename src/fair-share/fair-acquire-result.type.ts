@@ -1,6 +1,6 @@
 import type { AcquireResult } from '../group-concurrency/acquire-result.type';
 
-/** Исход захвата пула: как у `acquire`, плюс доля группы и сколько она держит после ответа. */
+/** A pool acquire outcome: as for `acquire`, plus the group's share and how many it holds after the reply. */
 export interface FairAcquireResult extends AcquireResult {
   readonly share: number;
   readonly held: number;

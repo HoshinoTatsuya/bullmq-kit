@@ -6,10 +6,10 @@ import { GroupConcurrency } from './group-concurrency';
 import { GROUP_CONCURRENCY_SCRIPTS } from './scripts.constant';
 
 /**
- * Ожидание слота вместо опроса — на НАСТОЯЩЕМ Redis: очередь ожидающих,
- * пробуждение ПЕРВОГО публикацией при `release`, страховочная перепроверка.
- * Перепроверка в тестах на пробуждение — минута: если ожидающий получил слот
- * за секунды, разбудила его публикация, а не таймер (без замера часов).
+ * Waiting for a slot instead of polling — on REAL Redis: the waiter queue,
+ * waking the FIRST one by a publish on `release`, the safety re-check.
+ * The re-check in wake-up tests is a minute: if a waiter got the slot
+ * within seconds, a publish woke it, not the timer (without measuring clocks).
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
@@ -17,7 +17,7 @@ const describeRedis = url ? describe : describe.skip;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const MINUTE = 60_000;
 
-describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () => {
+describeRedis('GroupConcurrency.acquireWaiting [needs REDIS_TEST_URL]', () => {
   let redis: Redis;
   let subscriber: Redis;
   let prefix: string;
@@ -36,7 +36,7 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
   beforeEach(() => {
     prefix = `gc-${randomUUID()}`;
     attempts = 0;
-    // Счёт попыток захвата с очередью: каждая — EVAL скрипта acquireQueued.
+    // Count of queued acquire attempts: each one is an EVAL of the acquireQueued script.
     const counted = {
       eval: (script: string, numKeys: number, ...args: (string | number)[]) => {
         if (script === GROUP_CONCURRENCY_SCRIPTS.acquireQueued) {
@@ -56,7 +56,7 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     expect(await queued()).toBe(count);
   };
 
-  it('ожидающие получают слот по порядку прихода, и каждый просыпается один раз — от release, а не от таймера', async () => {
+  it('waiters get the slot in order of arrival, and each wakes up once — from release, not from the timer', async () => {
     expect(await slots.acquire('g', 'X', slot)).toBe('acquired');
     const order: string[] = [];
     const waiting: Array<Promise<void>> = [];
@@ -77,17 +77,17 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     await Promise.all(waiting);
 
     expect(order).toEqual(['W1:acquired', 'W2:acquired', 'W3:acquired']);
-    // Регистрация и одна попытка после пробуждения — на каждого, ни одной лишней.
+    // Registration and one attempt after the wake-up — per waiter, not a single extra one.
     expect(attempts).toBe(6);
     expect(await redis.exists(`${prefix}~q:g`, `${prefix}~qd:g`)).toBe(0);
   }, 20_000);
 
   /**
-   * Освобождаются несколько слотов разом: каждое снятие будит ПЕРВОГО, а он
-   * ещё не успел занять слот — без цепочки (занявший будит следующих по числу
-   * оставшихся свободных) остальные ждали бы страховочной перепроверки.
+   * Several slots free up at once: each release wakes the FIRST waiter, and it
+   * has not yet taken a slot — without the chain (the one that took a slot wakes the next ones by the number of
+   * remaining free slots) the others would wait for the safety re-check.
    */
-  it('несколько слотов освободились разом — просыпается столько ожидающих, сколько свободно, без перепроверки', async () => {
+  it('several slots freed up at once — as many waiters wake up as there are free slots, without the re-check', async () => {
     const wide = { limit: 3, ttlMs: MINUTE };
     for (const holder of ['X1', 'X2', 'X3']) {
       expect(await slots.acquire('g', holder, wide)).toBe('acquired');
@@ -106,11 +106,11 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
 
     expect((await Promise.all(waiting)).sort()).toEqual(['W1:acquired', 'W2:acquired', 'W3:acquired']);
     expect(attempts).toBe(6);
-    // Срок теста — 10 с при перепроверке раз в минуту: успели — значит, всех разбудили публикации.
+    // The test deadline is 10 s with a re-check once a minute: if it made it, publishes woke everyone.
   }, 10_000);
 
-  it('слот свободен, но впереди ожидающий — пришедший позже слот не перехватывает', async () => {
-    // Слот X снимается в обход release — публикации нет, и W1 (перепроверка раз в минуту) о нём не узнает.
+  it('the slot is free, but a waiter is ahead — a later arrival does not grab the slot', async () => {
+    // Slot X is removed bypassing release — no publish, and W1 (re-check once a minute) does not learn about it.
     expect(await slots.acquire('g', 'X', slot)).toBe('acquired');
     const controller = new AbortController();
     const first = slots.acquireWaiting('g', 'W1', slot, {
@@ -120,7 +120,7 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     });
     await untilQueued(1);
     await redis.zrem(`${prefix}:g`, 'X');
-    // Контроль фикстуры: слот действительно свободен.
+    // Fixture control: the slot really is free.
     expect(await slots.count('g')).toBe(0);
 
     const late = await slots.acquireWaiting('g', 'N', slot, { timeoutMs: 200, pollMs: 50 });
@@ -131,7 +131,7 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     expect(await queued()).toBe(0);
   }, 20_000);
 
-  it('не дождался за timeoutMs — limit с подсказкой, из очереди ушёл', async () => {
+  it('not obtained within timeoutMs — limit with a hint, left the queue', async () => {
     await slots.acquire('g', 'X', slot);
     const result = await slots.acquireWaiting('g', 'W', slot, { timeoutMs: 200, pollMs: 50 });
     expect(result.outcome).toBe('limit');
@@ -139,7 +139,7 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     expect(await queued()).toBe(0);
   });
 
-  it('отмена сигналом — limit сразу, из очереди ушёл', async () => {
+  it('cancellation by signal — limit right away, left the queue', async () => {
     await slots.acquire('g', 'X', slot);
     const controller = new AbortController();
     const waiting = slots.acquireWaiting('g', 'W', slot, {
@@ -153,7 +153,7 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     expect(await queued()).toBe(0);
   });
 
-  it('умерший ожидающий (регистрация истекла) не держит очередь', async () => {
+  it('a dead waiter (registration expired) does not hold the queue', async () => {
     await redis.zadd(`${prefix}~q:g`, 1, 'ghost');
     await redis.zadd(`${prefix}~qd:g`, 1, 'ghost');
     const result = await slots.acquireWaiting('g', 'W', slot, { timeoutMs: 0 });
@@ -161,29 +161,29 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     expect(attempts).toBe(1);
   });
 
-  it('слот освободился по сроку (публикации нет) — ожидающий берёт его перепроверкой', async () => {
+  it('the slot freed up by TTL (no publish) — the waiter takes it through the re-check', async () => {
     await slots.acquire('g', 'X', { limit: 1, ttlMs: 300 });
     const result = await slots.acquireWaiting('g', 'W', slot, { timeoutMs: 10_000, pollMs: 100 });
     expect(result.outcome).toBe('acquired');
   });
 
-  it('withSlot с ожиданием: работа начинается, когда держатель отпустил слот', async () => {
+  it('withSlot with waiting: the work starts when the holder releases the slot', async () => {
     await slots.acquire('g', 'X', slot);
     void sleep(100).then(() => slots.release('g', 'X'));
-    const result = await slots.withSlot('g', 'W', slot, async () => 'сделано', {
+    const result = await slots.withSlot('g', 'W', slot, async () => 'done', {
       timeoutMs: MINUTE,
       pollMs: MINUTE,
     });
-    expect(result).toEqual({ outcome: 'acquired', value: 'сделано' });
+    expect(result).toEqual({ outcome: 'acquired', value: 'done' });
     expect(await slots.count('g')).toBe(0);
   }, 20_000);
 
   /**
-   * Голова очереди умерла, не сняв себя (регистрация истекла): release будил
-   * её, а живой следующий ждал страховочной перепроверки. Перепроверка здесь —
-   * минута, ожидание — 3 с: успел — значит, разбудила публикация.
+   * The head of the queue died without removing itself (registration expired): release woke
+   * it, and the live next one waited for the safety re-check. The re-check here is
+   * a minute, the wait is 3 s: if it made it, a publish woke it.
    */
-  it('release будит первого ЖИВОГО ожидающего: умершая голова очереди снимается', async () => {
+  it('release wakes the first LIVE waiter: a dead head of the queue is removed', async () => {
     expect(await slots.acquire('g', 'X', slot)).toBe('acquired');
     const controller = new AbortController();
     const waiting = slots.acquireWaiting('g', 'W1', slot, {
@@ -192,19 +192,19 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
       signal: controller.signal,
     });
     await untilQueued(1);
-    // Умерший пришёл раньше W1 (очко прихода меньше), его регистрация истекла.
+    // The dead one came before W1 (smaller arrival score), its registration expired.
     await redis.zadd(`${prefix}~q:g`, 1, 'ghost');
     await redis.zadd(`${prefix}~qd:g`, 1, 'ghost');
     expect(await redis.zrange(`${prefix}~q:g`, '0', '0')).toEqual(['ghost']);
 
     await slots.release('g', 'X');
 
-    // Перепроверка — минута: за 3 с слот мог прийти только публикацией.
+    // The re-check is a minute: within 3 s the slot could only come through a publish.
     let timer: NodeJS.Timeout | undefined;
     const outcome = await Promise.race([
       waiting.then((result) => result.outcome),
       new Promise<string>((resolve) => {
-        timer = setTimeout(() => resolve('ещё ждёт'), 3_000);
+        timer = setTimeout(() => resolve('still waiting'), 3_000);
       }),
     ]);
     clearTimeout(timer);
@@ -216,22 +216,24 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
   }, 10_000);
 
   /**
-   * Отказ подписки (обрыв соединения подписчика) оставался в кэше подписок
-   * навсегда: каждое следующее ожидание в этой группе получало тот же отказ
-   * без новой попытки подписаться.
+   * A subscription failure (a broken subscriber connection) stayed in the subscription cache
+   * forever: every subsequent wait in this group got the same failure
+   * without a new attempt to subscribe.
    */
-  it('отказ подписки не кэшируется: следующее ожидание подписывается заново', async () => {
+  it('a subscription failure is not cached: the next wait subscribes anew', async () => {
     let failures = 1;
     const flaky = {
       subscribe: (...channels: string[]) =>
-        failures-- > 0 ? Promise.reject(new Error('подписчик отключён')) : subscriber.subscribe(...channels),
+        failures-- > 0
+          ? Promise.reject(new Error('subscriber disconnected'))
+          : subscriber.subscribe(...channels),
       unsubscribe: (...channels: string[]) => subscriber.unsubscribe(...channels),
       on: (event: 'message', listener: (channel: string, message: string) => void) =>
         subscriber.on(event, listener),
     };
     const waiter = new GroupConcurrency(redis, { prefix, subscriber: flaky });
     await expect(waiter.acquireWaiting('g', 'W1', slot, { timeoutMs: 0 })).rejects.toThrow(
-      'подписчик отключён',
+      'subscriber disconnected',
     );
     await expect(waiter.acquireWaiting('g', 'W2', slot, { timeoutMs: 0 })).resolves.toMatchObject({
       outcome: 'acquired',
@@ -239,7 +241,7 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     await waiter.release('g', 'W2');
   });
 
-  it('уже отменённый сигнал — limit без захвата: слот не занимается, Redis не трогается', async () => {
+  it('an already aborted signal — limit without acquiring: no slot is taken, Redis is not touched', async () => {
     const controller = new AbortController();
     controller.abort();
     const result = await slots.acquireWaiting('g', 'W', slot, {
@@ -263,8 +265,8 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     expect(ran).toBe(false);
   });
 
-  /** Больше 2^31 − 1 мс Node молча заменяет на 1 мс: «опрос раз в месяц» стал бы опросом раз в миллисекунду. */
-  it('pollMs сверх предела таймера Node — отказ, а не опрос каждую миллисекунду', async () => {
+  /** Node silently replaces more than 2^31 − 1 ms with 1 ms: "polling once a month" would become polling once a millisecond. */
+  it('pollMs above the Node timer limit is refused instead of polling every millisecond', async () => {
     await slots.acquire('g', 'X', slot);
     await expect(
       slots.acquireWaiting('g', 'W', slot, { timeoutMs: 200, pollMs: 2_147_483_648 }),
@@ -272,7 +274,7 @@ describeRedis('GroupConcurrency.acquireWaiting [нужен REDIS_TEST_URL]', () 
     expect(attempts).toBe(0);
   });
 
-  it('без subscriber — отказ с причиной, а не тихий опрос', async () => {
+  it('without a subscriber — a refusal with a reason, not silent polling', async () => {
     const plain = new GroupConcurrency(redis, { prefix });
     await expect(plain.acquireWaiting('g', 'W', slot, { timeoutMs: 100 })).rejects.toThrow('subscriber');
   });

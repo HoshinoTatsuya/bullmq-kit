@@ -10,15 +10,15 @@ import { OrphanedJobsCleanup } from './orphaned-jobs-cleanup';
 import { unsupportedBullmqVersion } from './unsupported-bullmq-version';
 
 /**
- * На НАСТОЯЩЕМ BullMQ и Redis: раскладку ключей пишет сама библиотека BullMQ,
- * и проверка «эта задача жива» имеет смысл только против неё. Адрес —
- * REDIS_TEST_URL (`pnpm test` поднимает redis в docker); без адреса набор
- * пропускается, и jest-assert-no-skipped валит прогон.
+ * On REAL BullMQ and Redis: the key layout is written by the BullMQ library itself,
+ * and the check "this job is alive" makes sense only against it. The address is
+ * REDIS_TEST_URL (`pnpm test` starts redis in docker); without an address the suite
+ * is skipped, and jest-assert-no-skipped fails the run.
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
-/** Индексы статусов — из словаря пакета, с типом ключа, которым их пишет BullMQ. */
+/** Status indexes — from the package vocabulary, with the key type BullMQ writes them with. */
 const INDEXES: ReadonlyArray<readonly [string, 'zset' | 'list' | 'set']> = [
   ...BULLMQ_KEYS.ZSET_STATUSES.map((status) => [status, 'zset'] as const),
   ...BULLMQ_KEYS.LIST_STATUSES.map((status) => [status, 'list'] as const),
@@ -26,15 +26,15 @@ const INDEXES: ReadonlyArray<readonly [string, 'zset' | 'list' | 'set']> = [
 ];
 
 /**
- * `meta.version`, который пишет BullMQ ЭТОГО прогона: `BULLMQ_UNDER_TEST`
- * подменяет `bullmq` псевдонимом (5.72, 5.81, 6.0, последняя 6).
+ * `meta.version` written by the BullMQ of THIS run: `BULLMQ_UNDER_TEST`
+ * replaces `bullmq` with an alias (5.72, 5.81, 6.0, the latest 6).
  */
 const BULLMQ_META_VERSION = `bullmq:${(require(`${process.env.BULLMQ_UNDER_TEST ?? 'bullmq'}/package.json`) as { version: string }).version}`;
 
-/** Поля, которые storeJob.lua BullMQ пишет в хэш задачи (кроме `timestamp`). */
+/** Fields storeJob.lua of BullMQ writes into a job hash (besides `timestamp`). */
 const JOB_SHAPE = { name: 'lost', data: '{}', opts: '{}', delay: '0', priority: '0' };
 
-describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () => {
+describeRedis('OrphanedJobsCleanup on BullMQ [needs REDIS_TEST_URL]', () => {
   let redis: Redis;
   let name: string;
   let queue: Queue;
@@ -49,15 +49,15 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
   beforeEach(async () => {
     name = `q-${randomUUID()}`;
-    // Параметры, а не экземпляр клиента: у bullmq своя копия ioredis, и типы
-    // экземпляров разных копий несовместимы.
+    // Parameters, not a client instance: bullmq has its own copy of ioredis, and the types
+    // of instances of different copies are incompatible.
     const { hostname, port } = new URL(url as string);
     const connection = { host: hostname, port: Number(port), maxRetriesPerRequest: null };
     queue = new Queue(name, { connection });
     flows = new FlowProducer({ connection });
-    // Очередь пишет `meta.version` — как в проде, где очередь создаёт
-    // приложение: без него уборка очередь не трогает (гейт версии BullMQ).
-    // Запись meta асинхронна — см. awaitQueueMeta.
+    // The queue writes `meta.version` — as in production, where the application creates the
+    // queue: without it the cleanup does not touch the queue (the BullMQ version gate).
+    // The meta write is asynchronous — see awaitQueueMeta.
     await queue.waitUntilReady();
     await awaitQueueMeta(redis, prefix());
   });
@@ -68,11 +68,11 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * Сирота — СТАРЫЙ хэш (старше грейса по умолчанию): настоящая сирота
-   * остаётся после обрыва давно. Свежий хэш держал бы грейс, и тесты на гонки
-   * были бы зелёными не по той причине.
+   * An orphan is an OLD hash (older than the default grace): a real orphan
+   * remains long after a disconnect. A fresh hash would be held by the grace, and race tests
+   * would be green for the wrong reason.
    */
-  /** Ещё одна «очередь» той же версии BullMQ: meta.version копируется у настоящей очереди теста. */
+  /** One more "queue" of the same BullMQ version: meta.version is copied from the test's real queue. */
   const sameVersionAs = async (other: string): Promise<void> => {
     const version = await redis.hget(`${prefix()}:meta`, 'version');
     expect(version).toBe(BULLMQ_META_VERSION);
@@ -87,7 +87,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     });
   };
 
-  it('удаляет хэш без индекса и не трогает свежие задачи (грейс по умолчанию; без грейса — ниже, по каждому индексу)', async () => {
+  it('deletes a hash without an index and does not touch fresh jobs (default grace; without grace — below, per index)', async () => {
     await queue.add('waiting', {}, { jobId: 'w1' });
     await queue.add('delayed', {}, { jobId: 'd1', delay: 60_000 });
     await queue.add('prioritized', {}, { jobId: 'p1', priority: 5 });
@@ -102,8 +102,8 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await orphan('lost1');
     await orphan('lost2');
 
-    // Выборка не выродилась: родитель flow действительно в waiting-children,
-    // а сироты действительно лежат хэшами.
+    // The sample did not degenerate: the flow parent really is in waiting-children,
+    // and the orphans really are hashes.
     await expect(redis.zscore(`${prefix()}:waiting-children`, 'parent1')).resolves.not.toBeNull();
     await expect(redis.type(`${prefix()}:lost1`)).resolves.toBe('hash');
 
@@ -116,7 +116,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     }
   });
 
-  it('jobId с двоеточиями — тоже задача: живая остаётся, сирота удаляется', async () => {
+  it('a jobId with colons is a job too: the live one stays, the orphan is deleted', async () => {
     await queue.add('live', {}, { jobId: `${randomUUID()}::project-7` });
     const lost = `${randomUUID()}::project-8`;
     await orphan(lost);
@@ -126,7 +126,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await expect(redis.exists(`${prefix()}:${lost}`)).resolves.toBe(0);
   });
 
-  it('пер-задачные ключи (:lock, :logs) не трогаются: удалённый :lock отдал бы задачу второму воркеру', async () => {
+  it('per-job keys (:lock, :logs) are not touched: a deleted :lock would hand the job to a second worker', async () => {
     await queue.add('live', {}, { jobId: 'a1' });
     await redis.set(`${prefix()}:a1:lock`, 'token');
     await redis.rpush(`${prefix()}:a1:logs`, 'line');
@@ -138,15 +138,15 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     ).resolves.toBe(3);
   });
 
-  it('живым хэшам TTL НЕ ставится: задача, простоявшая сутки, не теряет тело', async () => {
+  it('NO TTL is set on live hashes: a job that sat for a day does not lose its body', async () => {
     await queue.add('waiting', {}, { jobId: 'w1' });
     await new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()] }).run();
     await expect(redis.pttl(`${prefix()}:w1`)).resolves.toBe(-1);
   });
 
-  it('задача, попавшая в индекс ПОСЛЕ свежего снимка, переживает поштучную проверку', async () => {
-    // Задача появляется в индексе после снимка — в момент сборки пайплайна
-    // удаления, — и держит её только проверка внутри скрипта удаления.
+  it('a job that got into an index AFTER a fresh snapshot survives the per-job check', async () => {
+    // The job appears in the index after the snapshot — at the moment the delete pipeline
+    // is built — and only the check inside the delete script holds it.
     await orphan('mover');
     let injected = false;
     const racing = new Proxy(redis, {
@@ -169,15 +169,15 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * Цена прогона. Прежняя версия слала 7 команд на
-   * КАЖДЫЙ хэш: 1000 задач — ~7000 команд в одном exec, инструментация ioredis
-   * делала спан на команду, и экспортёр OTel ронял очередь («Dropped 4303
-   * spans» на проде), выбивая трейсы всего сервиса. Живые задачи не
-   * должны стоить команд: снимок индексов читает каждый индекс страницами, а
-   * поштучная проверка — только для кандидатов в сироты. Утверждение — про
-   * порядок величины, а не про точное число.
+   * The cost of a run. The old version sent 7 commands for
+   * EVERY hash: 1000 jobs — ~7000 commands in one exec, the ioredis instrumentation
+   * made a span per command, and the OTel exporter dropped its queue ("Dropped 4303
+   * spans" in production), knocking out the traces of the whole service. Live jobs must
+   * not cost commands: the index snapshot reads each index in pages, and the
+   * per-job check is only for orphan candidates. The assertion is about the
+   * order of magnitude, not the exact number.
    */
-  it('число команд не растёт вместе с числом живых задач', async () => {
+  it('the number of commands does not grow with the number of live jobs', async () => {
     await queue.addBulk(
       Array.from({ length: 1000 }, (_, i) => ({
         name: 'n',
@@ -205,7 +205,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
 
     const report = await new OrphanedJobsCleanup(counted, { queuePrefixes: [prefix()] }).run();
 
-    // Контроль: задачи действительно просмотрены, а не пропущены.
+    // Control: the jobs really were looked at, not skipped.
     expect(report.scanned).toBeGreaterThanOrEqual(1000);
     expect(report.deleted).toBe(0);
     expect(pipelines).toBe(0);
@@ -213,12 +213,12 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * Дедупликация с `keepLastIfActive`: пока первая задача активна, вторая с тем
-   * же id ждёт в ХЭШЕ `dn:<id>`, которого нет ни в одном индексе статусов.
-   * Без `dn` среди вложенных служебных пространств уборка удаляла его как
-   * сироту, и последняя задача молча не выполнялась.
+   * Deduplication with `keepLastIfActive`: while the first job is active, the second one with the
+   * same id waits in the HASH `dn:<id>`, which is in none of the status indexes.
+   * Without `dn` among the nested internal key spaces the cleanup deleted it as an
+   * orphan, and the last job silently never ran.
    */
-  it('отложенная задача дедупликации (dn:<id>) не удаляется', async () => {
+  it('a deferred deduplication job (dn:<id>) is not deleted', async () => {
     const { hostname, port } = new URL(url as string);
     const connection = { host: hostname, port: Number(port), maxRetriesPerRequest: null };
     let release: () => void = () => undefined;
@@ -234,7 +234,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       expect(await first.isActive()).toBe(true);
       await queue.add('d', {}, { deduplication: { id: 'dedup-1', keepLastIfActive: true } });
       const next = `${prefix()}:dn:dedup-1`;
-      // Контроль фикстуры: отложенная задача — хэш вне индексов.
+      // Fixture control: the deferred job is a hash outside the indexes.
       expect(await redis.type(next)).toBe('hash');
 
       await new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()] }).run();
@@ -247,12 +247,12 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * Задача в КАЖДОМ индексе статуса со старым `timestamp` и без грейса: держит
-   * её только индекс. Два пути: индекс виден снимку (задача не становится
-   * кандидатом) и индекс появился после снимка (держит проверка в скрипте).
-   * Прежний тест «все состояния» был зелёным из-за грейса: задачи свежие.
+   * A job in EACH status index with an old `timestamp` and no grace: only the
+   * index holds it. Two paths: the index is visible to the snapshot (the job does not become a
+   * candidate) and the index appeared after the snapshot (the check in the script holds it).
+   * The old "all states" test was green because of the grace: the jobs were fresh.
    */
-  describe('задача в каждом индексе статуса — жива и без грейса', () => {
+  describe('a job in each status index is alive even without grace', () => {
     const place = async (key: string, kind: 'zset' | 'list' | 'set', id: string) => {
       if (kind === 'zset') {
         await redis.zadd(key, 1, id);
@@ -263,23 +263,23 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       }
     };
 
-    it('выборка не выродилась: индексов столько, сколько у BullMQ 5', () => {
+    it('the sample did not degenerate: as many indexes as BullMQ 5 has', () => {
       expect(INDEXES).toHaveLength(9);
     });
 
-    it.each(INDEXES)('%s (%s) — в снимке', async (status, kind) => {
+    it.each(INDEXES)('%s (%s) — in the snapshot', async (status, kind) => {
       await orphan('held');
       await orphan('lost');
       await place(`${prefix()}:${status}`, kind, 'held');
       const report = await new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()], graceMs: 0 }).run();
-      // Снимок отсёк задачу до скрипта: кандидатом она не стала (alive — счёт скрипта).
-      // Множество stalled в снимок не входит — его держит только скрипт.
+      // The snapshot ruled the job out before the script: it did not become a candidate (alive is the script's count).
+      // The stalled set is not part of the snapshot — only the script holds it.
       expect(report).toMatchObject({ deleted: 1, kept: { alive: status === 'stalled' ? 1 : 0 } });
       await expect(redis.type(`${prefix()}:held`)).resolves.toBe('hash');
       await expect(redis.exists(`${prefix()}:lost`)).resolves.toBe(0);
     });
 
-    it.each(INDEXES)('%s (%s) — после снимка, держит скрипт', async (status, kind) => {
+    it.each(INDEXES)('%s (%s) — after the snapshot, the script holds it', async (status, kind) => {
       await orphan('held');
       await orphan('lost');
       const racing = new Proxy(redis, {
@@ -300,13 +300,13 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     });
 
     /**
-     * Настоящие задачи во всех состояниях, которые даёт BullMQ, — и сверка
-     * словаря с тем, что BullMQ действительно пишет: каждый ключ очереди
-     * (из `QueueKeys`), в котором лежит id задачи, обязан быть индексом
-     * статуса словаря. Новый индекс в BullMQ или снятый из словаря статус —
-     * красный здесь, а не удалённые живые задачи на проде.
+     * Real jobs in all the states BullMQ produces — and a cross-check of the
+     * vocabulary against what BullMQ really writes: every queue key
+     * (from `QueueKeys`) that holds a job id must be a status index
+     * of the vocabulary. A new index in BullMQ or a status removed from the vocabulary is
+     * red here, not deleted live jobs in production.
      */
-    it('настоящие задачи во всех состояниях живы без грейса, а словарь индексов покрывает все ключи с их id', async () => {
+    it('real jobs in all states are alive without grace, and the index vocabulary covers all keys holding their ids', async () => {
       const { hostname, port } = new URL(url as string);
       const connection = { host: hostname, port: Number(port), maxRetriesPerRequest: null };
       let open: () => void = () => undefined;
@@ -317,7 +317,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
         name,
         async (job) => {
           if (job.name === 'fail') {
-            throw new Error('упала');
+            throw new Error('failed');
           }
           if (job.name === 'hold') {
             await gate;
@@ -352,7 +352,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
         });
         await queue.pause();
         await queue.add('n', {}, { jobId: 'j-paused' });
-        // id не совпадают с именами индексов: хэш `<prefix>:failed` и есть индекс failed.
+        // ids do not match index names: the hash `<prefix>:failed` is the failed index.
         const ids = [
           'done',
           'failed',
@@ -365,7 +365,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
           'paused',
         ].map((state) => `j-${state}`);
 
-        // Ключи очереди, в которых лежит id задачи, — по типу, как их пишет BullMQ.
+        // Queue keys that hold a job id — by type, as BullMQ writes them.
         const holding: string[] = [];
         for (const suffix of Object.keys(new QueueKeys('bull').getKeys(name))) {
           const key = `${prefix()}:${suffix}`;
@@ -382,7 +382,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
             holding.push(suffix);
           }
         }
-        // Контроль фикстуры: состояния действительно разные — ключей с id не меньше семи.
+        // Fixture control: the states really differ — no fewer than seven keys with the id.
         expect(holding.length).toBeGreaterThanOrEqual(7);
         expect(holding.filter((suffix) => !INDEXES.some(([status]) => status === suffix))).toEqual([]);
 
@@ -393,7 +393,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
         for (const id of ids) {
           await expect(redis.type(`${prefix()}:${id}`)).resolves.toBe('hash');
         }
-        // Активная задача доработала после уборки — её хэш был цел.
+        // The active job finished after the cleanup — its hash was intact.
         open();
         await settled('j-active', 'completed');
       } finally {
@@ -403,8 +403,8 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     });
   });
 
-  describe('гейт версии BullMQ', () => {
-    it('очередь незнакомой версии и без версии не убирается и названа; знакомая в том же прогоне — убирается', async () => {
+  describe('BullMQ version gate', () => {
+    it('a queue of an unfamiliar version and without a version is not cleaned and is named; a familiar one in the same run is cleaned', async () => {
       const newer = `${prefix()}-v7`;
       const bare = `${prefix()}-bare`;
       await redis.hset(`${newer}:meta`, 'version', 'bullmq:7.0.0');
@@ -414,11 +414,11 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       try {
         const report = await new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix(), newer, bare] }).run();
         expect(report.unsupportedQueues).toEqual([
-          { prefix: newer, version: 'bullmq:7.0.0', reason: expect.stringContaining('мажор 7') },
+          { prefix: newer, version: 'bullmq:7.0.0', reason: expect.stringContaining('major 7') },
           {
             prefix: bare,
             version: null,
-            reason: expect.stringContaining('версии BullMQ в meta очереди нет'),
+            reason: expect.stringContaining('the queue meta has no BullMQ version'),
           },
         ]);
         await expect(redis.exists(`${prefix()}:lost`)).resolves.toBe(0);
@@ -429,7 +429,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       }
     });
 
-    it('meta не хэш (WRONGTYPE) — эта очередь отказана, следующая за ней в том же прогоне убирается', async () => {
+    it('meta is not a hash (WRONGTYPE) — this queue is refused, the next one in the same run is cleaned', async () => {
       const broken = `${prefix()}-broken`;
       await redis.set(`${broken}:meta`, 'not-a-hash');
       await orphan('lost');
@@ -444,15 +444,15 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       }
     });
 
-    it('версия настоящей очереди этого набора — поддержанная (иначе набор проверял бы отказ, а не уборку)', async () => {
+    it("the version of this suite's real queue is supported (otherwise the suite would test the refusal, not the cleanup)", async () => {
       const version = await redis.hget(`${prefix()}:meta`, 'version');
       expect(unsupportedBullmqVersion(version)).toBeNull();
-      // Прогон против другой BullMQ — действительно против неё, а не против той же последней.
+      // A run against another BullMQ really is against it, not against the same latest one.
       expect(version).toBe(BULLMQ_META_VERSION);
     });
   });
 
-  it('общий бюджет на несколько очередей: потолок — на прогон, а не на каждую очередь', async () => {
+  it('a shared budget across several queues: the cap is per run, not per queue', async () => {
     const second = `${prefix()}-second`;
     await sameVersionAs(second);
     for (let i = 0; i < 2; i++) {
@@ -463,14 +463,14 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       queuePrefixes: [prefix(), second],
       maxJobsPerRun: 3,
     }).run();
-    // Бюджет на очередь дал бы 2 + 2 = 4; общий — ровно 3.
+    // A per-queue budget would give 2 + 2 = 4; a shared one gives exactly 3.
     expect(report.scanned).toBe(3);
     expect(report.deleted).toBe(3);
     expect(report.truncatedBy).toBe('jobs');
     await redis.del(`${second}:lost0`, `${second}:lost1`, `${second}:meta`);
   });
 
-  it('dryRun: отчёт о сиротах, не удалено ничего; доля сирот — по найденным', async () => {
+  it('dryRun: a report of orphans, nothing deleted; the orphan share is by those found', async () => {
     await queue.add('live', {}, { jobId: 'a1' });
     await orphan('lost1');
     await redis.rpush(`${prefix()}:lost1:logs`, 'line');
@@ -486,7 +486,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await expect(redis.exists(`${prefix()}:lost1`)).resolves.toBe(0);
   });
 
-  it('хвосты сироты удаляются вместе с хэшем; сирота под :lock не удаляется; хвосты живой задачи не трогаются', async () => {
+  it('orphan tails are deleted together with the hash; an orphan under :lock is not deleted; tails of a live job are not touched', async () => {
     const key = `${prefix()}:lost1`;
     await orphan('lost1');
     await redis.rpush(`${key}:logs`, 'line');
@@ -494,12 +494,12 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await redis.hset(`${key}:processed`, 'child', '1');
     await redis.hset(`${key}:failed`, 'child', 'boom');
     await redis.zadd(`${key}:unsuccessful`, 1, 'child');
-    // Вторая «сирота» с живым локом: её держит воркер — ни хэш, ни лок не удаляются.
+    // A second "orphan" with a live lock: a worker holds it — neither the hash nor the lock is deleted.
     await orphan('locked1');
     await redis.set(`${prefix()}:locked1:lock`, 'token');
     await queue.add('live', {}, { jobId: 'a1' });
     await redis.rpush(`${prefix()}:a1:logs`, 'line');
-    // Контроль фикстуры: все хвосты на месте до прогона.
+    // Fixture control: all tails are in place before the run.
     await expect(
       redis.exists(
         `${key}:logs`,
@@ -528,7 +528,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await expect(redis.exists(`${prefix()}:a1`, `${prefix()}:a1:logs`)).resolves.toBe(2);
   });
 
-  it('журнал и выборка ключей: строка на каждую сироту, итог одной строкой, в отчёте — не больше потолка', async () => {
+  it('log and key sample: a line per orphan, the summary in one line, no more than the cap in the report', async () => {
     for (const id of ['lost1', 'lost2', 'lost3']) {
       await orphan(id);
     }
@@ -555,10 +555,10 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * Проверка членства и удаление — один скрипт. Задача появляется в индексе
-   * ПОСЛЕ снимка и после того, как уборка решила, что это кандидат, — в момент
-   * сборки пайплайна удаления. По индексу каждого типа: список, sorted set,
-   * множество (`stalled` — только поштучная проверка, в снимке его нет).
+   * The membership check and the deletion are one script. The job appears in the index
+   * AFTER the snapshot and after the cleanup decided it is a candidate — at the moment
+   * the delete pipeline is built. For an index of each type: list, sorted set,
+   * set (`stalled` — only the per-job check, it is not in the snapshot).
    */
   it.each([
     ['wait', (key: string, id: string) => redis.rpush(key, id)],
@@ -566,31 +566,34 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     ['delayed', (key: string, id: string) => redis.zadd(key, 1, id)],
     ['waiting-children', (key: string, id: string) => redis.zadd(key, 1, id)],
     ['stalled', (key: string, id: string) => redis.sadd(key, id)],
-  ])('задача, попавшая в %s между решением и удалением, не удаляется', async (status, inject) => {
-    await orphan('mover');
-    await orphan('lost');
-    const racing = new Proxy(redis, {
-      get(target, property, receiver) {
-        if (property === 'pipeline') {
-          return () => {
-            void inject(`${prefix()}:${status}`, 'mover');
-            return target.pipeline();
-          };
-        }
-        const value = Reflect.get(target, property, receiver);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    });
-    const report = await new OrphanedJobsCleanup(racing, { queuePrefixes: [prefix()] }).run();
-    // Выборка не выродилась: настоящая сирота рядом удалена.
-    expect(report.deleted).toBe(1);
-    expect(report.kept.alive).toBe(1);
-    await expect(redis.type(`${prefix()}:mover`)).resolves.toBe('hash');
-    await expect(redis.exists(`${prefix()}:lost`)).resolves.toBe(0);
-  });
+  ])(
+    'a job that got into %s between the decision and the deletion is not deleted',
+    async (status, inject) => {
+      await orphan('mover');
+      await orphan('lost');
+      const racing = new Proxy(redis, {
+        get(target, property, receiver) {
+          if (property === 'pipeline') {
+            return () => {
+              void inject(`${prefix()}:${status}`, 'mover');
+              return target.pipeline();
+            };
+          }
+          const value = Reflect.get(target, property, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const report = await new OrphanedJobsCleanup(racing, { queuePrefixes: [prefix()] }).run();
+      // The sample did not degenerate: a real orphan next to it was deleted.
+      expect(report.deleted).toBe(1);
+      expect(report.kept.alive).toBe(1);
+      await expect(redis.type(`${prefix()}:mover`)).resolves.toBe('hash');
+      await expect(redis.exists(`${prefix()}:lost`)).resolves.toBe(0);
+    },
+  );
 
-  it('настоящая задача BullMQ, добавленная после снимка, не удаляется и без грейса', async () => {
-    // Грейс выключен: иначе свежую задачу держал бы он, и проверка индексов не проверялась бы.
+  it('a real BullMQ job added after the snapshot is not deleted even without grace', async () => {
+    // Grace is off: otherwise it would hold the fresh job, and the index check would not be tested.
     await orphan('lost');
     let added = false;
     const racing = new Proxy(redis, {
@@ -613,7 +616,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await expect(redis.type(`${prefix()}:fresh`)).resolves.toBe('hash');
   });
 
-  it('индекс неожиданного типа — «не смогли проверить», хэш не удаляется', async () => {
+  it('an index of an unexpected type means "could not check", the hash is not deleted', async () => {
     await orphan('lost');
     await redis.set(`${prefix()}:stalled`, 'not-a-set');
     const report = await new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()] }).run();
@@ -622,7 +625,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await expect(redis.type(`${prefix()}:lost`)).resolves.toBe('hash');
   });
 
-  it('грейс по timestamp: моложе и из будущего — остаются, старше — удаляется, не число — остаётся', async () => {
+  it('grace by timestamp: younger and from the future stay, older is deleted, not a number stays', async () => {
     const now = Date.now();
     await orphan('young', { timestamp: String(now - 50_000) });
     await orphan('future', { timestamp: String(now + 60_000) });
@@ -640,12 +643,12 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * Положительная форма: хэш с `timestamp` удаляется, только если в нём есть и
-   * поля, которые BullMQ пишет тем же HMSET. Фикстура содержит обе формы:
-   * без любого из полей — остаётся, с полями — удаляется.
+   * Positive shape: a hash with `timestamp` is deleted only if it also has the
+   * fields BullMQ writes in the same HMSET. The fixture contains both shapes:
+   * without any of the fields it stays, with the fields it is deleted.
    */
   it.each(['name', 'opts'] as const)(
-    'хэш с timestamp, но без поля %s — не задача, не удаляется',
+    'a hash with timestamp but without the %s field is not a job, not deleted',
     async (field) => {
       const { [field]: _dropped, ...rest } = JOB_SHAPE;
       await redis.hset(`${prefix()}:foreign`, { ...rest, timestamp: String(Date.now() - 600_000) });
@@ -659,11 +662,11 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   );
 
   /**
-   * Хэш без `timestamp` — обычно поздняя запись в удалённую задачу, но так же
-   * выглядит служебный хэш будущей версии BullMQ с незнакомым именем. Удалять
-   * сразу — «не смогли определить = удалили»; удаляется по второму наблюдению.
+   * A hash without `timestamp` is usually a late write into a deleted job, but an
+   * internal hash of a future BullMQ version with an unfamiliar name looks the same. Deleting
+   * right away would mean "could not determine = deleted"; it is deleted on the second observation.
    */
-  describe('хэш без timestamp — только опцией deleteUntimestamped и по повторному наблюдению', () => {
+  describe('a hash without timestamp — only with the deleteUntimestamped option and on a repeated observation', () => {
     const clocked = (
       clock: { now: number },
       extra: { deleteUntimestamped?: boolean } = { deleteUntimestamped: true },
@@ -675,10 +678,10 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
         now: () => clock.now,
       });
 
-    it('по умолчанию не удаляется никогда: и после грейса, и на десятом наблюдении', async () => {
+    it('by default it is never deleted: neither after the grace nor on the tenth observation', async () => {
       await redis.hset(`${prefix()}:late-write`, 'progress', '50');
       const clock = { now: Date.now() };
-      // Настройка не задана — поведение по умолчанию.
+      // The option is not set — the default behaviour.
       const cleanup = clocked(clock, {});
       for (let run = 0; run < 10; run += 1) {
         const report = await cleanup.run();
@@ -688,7 +691,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       await expect(redis.exists(`${prefix()}:late-write`)).resolves.toBe(1);
     });
 
-    it('первый прогон оставляет, второй не раньше грейса — удаляет', async () => {
+    it('the first run keeps it, the second one no earlier than the grace deletes it', async () => {
       await redis.hset(`${prefix()}:late-write`, 'progress', '50');
       const clock = { now: Date.now() };
       const cleanup = clocked(clock);
@@ -707,7 +710,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       await expect(redis.exists(`${prefix()}:late-write`)).resolves.toBe(0);
     });
 
-    it('другой экземпляр уборки (рестарт процесса) начинает наблюдение заново', async () => {
+    it('another cleanup instance (a process restart) starts the observation anew', async () => {
       await redis.hset(`${prefix()}:late-write`, 'progress', '50');
       const clock = { now: Date.now() };
       await clocked(clock).run();
@@ -717,7 +720,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       expect(restarted).toMatchObject({ deleted: 0, kept: { untimestamped: 1 } });
     });
 
-    it('между наблюдениями хэш попал в индекс — «жива», наблюдение забыто', async () => {
+    it('between observations the hash got into an index — "alive", the observation is forgotten', async () => {
       await redis.hset(`${prefix()}:late-write`, 'progress', '50');
       const clock = { now: Date.now() };
       const cleanup = clocked(clock);
@@ -729,20 +732,20 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       expect(second.deleted).toBe(0);
       await redis.zrem(`${prefix()}:completed`, 'late-write');
       clock.now += 120_000;
-      // Снова сирота: наблюдение начинается заново, а не продолжает прежнее.
+      // An orphan again: the observation starts anew instead of continuing the previous one.
       const third = await cleanup.run();
       expect(third).toMatchObject({ deleted: 0, kept: { untimestamped: 1 } });
     });
   });
 
-  it('грейс по умолчанию — минута: хэш тридцатисекундной давности не удаляется', async () => {
+  it('the default grace is a minute: a thirty-second-old hash is not deleted', async () => {
     await orphan('recent', { timestamp: String(Date.now() - 30_000) });
     const report = await new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()] }).run();
     expect(report.kept.young).toBe(1);
     await expect(redis.exists(`${prefix()}:recent`)).resolves.toBe(1);
   });
 
-  it('хэш, чей id ждёт отложенная задача дедупликации (dn:<id>.jid), не удаляется', async () => {
+  it('a hash whose id a deferred deduplication job (dn:<id>.jid) is waiting for is not deleted', async () => {
     await orphan('awaited', { deid: 'd1' });
     await redis.hset(`${prefix()}:dn:d1`, { name: 'n', data: '{}', opts: '{}', jid: 'awaited' });
     await orphan('lost', { deid: 'd2' });
@@ -756,14 +759,14 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await expect(redis.exists(`${prefix()}:lost`)).resolves.toBe(0);
   });
 
-  it('ключ дедупликации, указывающий на удалённую сироту, снимается — id дедупликации снова свободен', async () => {
+  it('a deduplication key pointing at a deleted orphan is removed — the deduplication id is free again', async () => {
     await queue.add('live', {}, { jobId: 'z1' });
     await orphan('x1', { deid: 'd1' });
     await redis.set(`${prefix()}:de:d1`, 'x1');
     await redis.hset(`${prefix()}:dn:d1`, { name: 'n', data: '{}', opts: '{}', jid: 'next' });
     await orphan('y1', { deid: 'd2' });
     await redis.set(`${prefix()}:de:d2`, 'z1');
-    // Контроль фикстуры: пока ключ указывает на сироту, BullMQ дедуплицирует в неё.
+    // Fixture control: while the key points at the orphan, BullMQ deduplicates into it.
     const blocked = await queue.add('n', {}, { deduplication: { id: 'd1' } });
     expect(blocked.id).toBe('x1');
 
@@ -771,14 +774,14 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
 
     expect(report.deleted).toBe(2);
     await expect(redis.exists(`${prefix()}:de:d1`, `${prefix()}:dn:d1`)).resolves.toBe(0);
-    // Чужой ключ дедупликации (указывает на живую задачу) не тронут.
+    // A foreign deduplication key (pointing at a live job) is untouched.
     await expect(redis.get(`${prefix()}:de:d2`)).resolves.toBe('z1');
     const fresh = await queue.add('n', {}, { deduplication: { id: 'd1' } });
     expect(fresh.id).not.toBe('x1');
     await expect(redis.type(`${prefix()}:${fresh.id}`)).resolves.toBe('hash');
   });
 
-  it('огромный sorted set не читается в снимок: его задачи проверены поштучно, сирота удалена', async () => {
+  it('a huge sorted set is not read into the snapshot: its jobs are checked one by one, the orphan is deleted', async () => {
     await queue.addBulk(
       Array.from({ length: 10 }, (_, i) => ({
         name: 'n',
@@ -807,7 +810,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     }).run();
 
     expect(ranged).not.toContain(`${prefix()}:delayed`);
-    // Контроль: остальные (маленькие) индексы снимок читал.
+    // Control: the snapshot read the other (small) indexes.
     expect(ranged).toContain(`${prefix()}:completed`);
     expect(report.unsnapshottedIndexes).toEqual([`${prefix()}:delayed`]);
     expect(report.deleted).toBe(1);
@@ -817,7 +820,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     }
   });
 
-  it('кандидаты проверяются пайплайном скриптов: ни одного TYPE поштучно, пайплайн на батч', async () => {
+  it('candidates are checked by a pipeline of scripts: not a single per-job TYPE, one pipeline per batch', async () => {
     for (let i = 0; i < 250; i++) {
       await orphan(`lost${i}`);
     }
@@ -849,7 +852,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     expect(pipelines).toBe(3);
   });
 
-  it('потолок ключей SCAN: обход останавливается, truncatedBy = keys', async () => {
+  it('SCAN key cap: the walk stops, truncatedBy = keys', async () => {
     for (let i = 0; i < 10; i++) {
       await orphan(`lost${i}`);
       await redis.rpush(`${prefix()}:lost${i}:logs`, 'line');
@@ -862,12 +865,12 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     expect(report.truncatedBy).toBe('keys');
     expect(report.scannedKeys).toBe(6);
     expect(report.scanned).toBeLessThanOrEqual(6);
-    // Сколько из шести ключей — хэши, решает порядок SCAN; каждый просмотренный хэш — сирота.
+    // How many of the six keys are hashes depends on the SCAN order; every hash looked at is an orphan.
     expect(report.deleted).toBe(report.scanned);
     expect(report.deleted).toBeLessThan(10);
   });
 
-  it('потолок длительности: обход останавливается, truncatedBy = time', async () => {
+  it('duration cap: the walk stops, truncatedBy = time', async () => {
     for (let i = 0; i < 20; i++) {
       await orphan(`lost${i}`);
     }
@@ -886,7 +889,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     expect(await redis.keys(`${prefix()}:lost*`)).not.toHaveLength(0);
   });
 
-  it('лок прогона: при занятом локе уборки нет, свой лок снимается после прогона', async () => {
+  it('run lock: with the lock held there is no cleanup, our own lock is released after the run', async () => {
     await orphan('lost');
     const lockKey = `${prefix()}-cleanup-lock`;
     await redis.set(lockKey, 'other-replica', 'PX', 60_000);
@@ -908,12 +911,12 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await expect(redis.exists(lockKey)).resolves.toBe(0);
   });
 
-  it('scanClients: обход идёт по ним, а не по основному клиенту (кластер — по мастерам)', async () => {
+  it('scanClients: the walk goes over them, not over the main client (a cluster — over the masters)', async () => {
     await orphan('lost');
     const noScan = new Proxy(redis, {
       get(target, property, receiver) {
         if (property === 'scan') {
-          return () => Promise.reject(new Error('SCAN через клиент кластера обошёл бы случайный узел'));
+          return () => Promise.reject(new Error('SCAN through a cluster client would walk a random node'));
         }
         const value = Reflect.get(target, property, receiver);
         return typeof value === 'function' ? value.bind(target) : value;
@@ -929,7 +932,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     );
   });
 
-  it('нулевой шаг батча или страницы — отказ в конструкторе, а не вечный цикл', () => {
+  it('a zero batch or page step is refused in the constructor instead of an endless loop', () => {
     expect(() => new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()], batchSize: 0 })).toThrow(
       'batchSize',
     );
@@ -950,13 +953,13 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * LPOS отсутствующего id проходит список целиком: на миллионе элементов —
-   * 15 мс, когда Redis не отвечает никому. Потолок `maxListScan` ограничивает
-   * проход; id, не найденный в начале списка длиннее потолка, — «не смогли
-   * проверить», а не «нет в списке». Фикстура содержит оба случая: тот же
-   * список при потолке выше его длины — сирота удаляется.
+   * LPOS of a missing id walks the whole list: on a million elements that is
+   * 15 ms during which Redis answers nobody. The `maxListScan` cap bounds the
+   * walk; an id not found in the head of a list longer than the cap means "could not
+   * check", not "not in the list". The fixture contains both cases: the same
+   * list with a cap above its length — the orphan is deleted.
    */
-  it('maxListScan: сирота при списке длиннее потолка остаётся (unverifiable), при списке в потолке — удаляется', async () => {
+  it('maxListScan: an orphan with a list longer than the cap stays (unverifiable), with a list within the cap it is deleted', async () => {
     await redis.lpush(`${prefix()}:wait`, ...Array.from({ length: 20 }, (_, i) => `foreign-${i}`));
     await orphan('lost');
 
@@ -975,10 +978,10 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await expect(redis.exists(`${prefix()}:lost`)).resolves.toBe(0);
   });
 
-  it('maxListScan: задача, найденная в начале длинного списка, — «жива», а не «не смогли проверить»', async () => {
+  it('maxListScan: a job found in the head of a long list is "alive", not "could not check"', async () => {
     await redis.rpush(`${prefix()}:wait`, ...Array.from({ length: 20 }, (_, i) => `foreign-${i}`));
     await orphan('mover');
-    // Задача встаёт в голову списка после снимка — как новая задача BullMQ (LPUSH).
+    // The job gets into the head of the list after the snapshot — like a new BullMQ job (LPUSH).
     let injected = false;
     const racing = new Proxy(redis, {
       get(target, property, receiver) {
@@ -1002,14 +1005,14 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * Порядок проверок в скрипте: sorted set'ы и множества раньше списков.
-   * Задача огромного `completed` вне снимка — кандидат; при обратном порядке
-   * каждая платила бы LPOS по всему `wait`. Мерится счётчиком вызовов LPOS
-   * сервера (`INFO commandstats` считает и команды из скриптов). Сирота рядом —
-   * контроль, что счётчик видит LPOS из скрипта: она списки проходит, задача
-   * из `completed` — нет.
+   * Check order in the script: sorted sets and sets before lists.
+   * A job of a huge `completed` outside the snapshot is a candidate; with the reverse order
+   * each would pay an LPOS over the whole `wait`. Measured by the server's LPOS call counter
+   * (`INFO commandstats` also counts commands from scripts). The orphan next to it is the
+   * control that the counter sees LPOS from the script: it walks the lists, the job
+   * from `completed` does not.
    */
-  it('задача из sorted set вне снимка находится ZSCORE, не проходя списки', async () => {
+  it('a job from a sorted set outside the snapshot is found by ZSCORE without walking the lists', async () => {
     await redis.lpush(`${prefix()}:wait`, ...Array.from({ length: 20 }, (_, i) => `foreign-${i}`));
     await orphan('done1');
     await redis.zadd(`${prefix()}:completed`, Date.now(), 'done1');
@@ -1025,29 +1028,29 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       maxSnapshotZsetSize: 0,
     }).run();
 
-    // Контроль фикстуры: completed действительно не попал в снимок.
+    // Fixture control: completed really did not get into the snapshot.
     expect(report.unsnapshottedIndexes).toContain(`${prefix()}:completed`);
     expect(report.kept.alive).toBe(1);
     expect(report.deleted).toBe(1);
-    // Один LPOS — сироты по `wait` (active и paused не существуют); у done1 — ни одного.
+    // One LPOS — the orphan's over `wait` (active and paused do not exist); none for done1.
     expect((await lposCalls()) - before).toBe(1);
     await expect(redis.type(`${prefix()}:done1`)).resolves.toBe('hash');
   });
 
   /**
-   * 0.9.0: потолок LPOS по умолчанию конечный. Отсутствие настройки — не
-   * «без потолка»: на списке длиннее снимка по умолчанию (`maxSnapshotListSize`
-   * снят) один скрипт без потолка держал Redis десятки мс (замер в README).
-   * Утверждение — о том, что уходит в скрипт: аргумент MAXLEN, а не «0» (у Redis
-   * это «весь список»). Явный Infinity — единственный путь к «без потолка».
+   * 0.9.0: the default LPOS cap is finite. The absence of the option does not mean
+   * "no cap": on a list longer than the default snapshot (`maxSnapshotListSize`
+   * lifted) one script without a cap held Redis for tens of ms (measured in the README).
+   * The assertion is about what goes into the script: the MAXLEN argument, not "0" (for Redis
+   * that is "the whole list"). An explicit Infinity is the only path to "no cap".
    */
-  it('0.9.0: maxListScan по умолчанию — CLEANUP_DEFAULTS.MAX_LIST_SCAN (миллион), Infinity — только явно', async () => {
+  it('0.9.0: maxListScan defaults to CLEANUP_DEFAULTS.MAX_LIST_SCAN (a million), Infinity only explicitly', async () => {
     expect(CLEANUP_DEFAULTS.MAX_LIST_SCAN).toBe(1_000_000);
     const sent = async (options: { maxListScan?: number }): Promise<string[]> => {
       await orphan(`lost-${randomUUID()}`);
       const listScanArgs: string[] = [];
       const capture = (args: readonly unknown[]) => {
-        // [команда, sha или скрипт, numKeys, ...KEYS, ...ARGV]; ARGV[6] checkAndDelete — потолок LPOS.
+        // [command, sha or script, numKeys, ...KEYS, ...ARGV]; ARGV[6] of checkAndDelete is the LPOS cap.
         const numKeys = Number(args[2]);
         listScanArgs.push(String(args[3 + numKeys + 5]));
       };
@@ -1082,7 +1085,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     expect(await sent({ maxListScan: 7 })).toEqual(['7']);
   });
 
-  it('maxListScan 0 — отказ в конструкторе: MAXLEN 0 в Redis значит «весь список»', () => {
+  it('maxListScan 0 is refused in the constructor: MAXLEN 0 in Redis means "the whole list"', () => {
     expect(() => new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()], maxListScan: 0 })).toThrow(
       'maxListScan',
     );
@@ -1099,16 +1102,16 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * Дерево flow на настоящем BullMQ: внук выполнен, ребёнок выполнен (у
-   * родителя `:processed`), второй ребёнок отложен (у родителя
-   * `:dependencies`), родитель ждёт в waiting-children. Ключей `:children` и
-   * `:parent` BullMQ 5.81 не создаёт (связь — поля `parentKey`/`parent` в хэше
-   * ребёнка и хвосты `:dependencies`/`:processed`/`:failed`/`:unsuccessful`
-   * родителя), а каждый хэш дерева лежит в индексе статуса. Утверждение — про
-   * ВСЕ ключи очереди: кандидатами в хэши задач фильтр делает ровно четыре
-   * хэша дерева, ни одного хвоста.
+   * A flow tree on real BullMQ: the grandchild is completed, a child is completed (the
+   * parent has `:processed`), the second child is delayed (the parent has
+   * `:dependencies`), the parent waits in waiting-children. BullMQ 5.81 does not create
+   * `:children` and `:parent` keys (the link is the `parentKey`/`parent` fields in the
+   * child's hash and the parent's `:dependencies`/`:processed`/`:failed`/`:unsuccessful`
+   * tails), and every hash of the tree is in a status index. The assertion is about
+   * ALL queue keys: the filter makes exactly four hashes of the tree job hash candidates,
+   * not a single tail.
    */
-  it('дерево flow: ключи очереди — ровно хэши задач и известные хвосты, ничего не удаляется и без грейса', async () => {
+  it('flow tree: the queue keys are exactly job hashes and known tails, nothing is deleted even without grace', async () => {
     const { hostname, port } = new URL(url as string);
     const connection = { host: hostname, port: Number(port), maxRetriesPerRequest: null };
     await flows.add({
@@ -1133,7 +1136,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     } finally {
       await worker.close();
     }
-    // Контроль фикстуры: дерево в нужных состояниях, хвосты родителя есть.
+    // Fixture control: the tree is in the required states, the parent tails exist.
     expect(await queue.getJobState('g1')).toBe('completed');
     expect(await queue.getJobState('c1')).toBe('completed');
     expect(await queue.getJobState('c2')).toBe('delayed');
@@ -1159,7 +1162,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     await expect(redis.exists(...keys)).resolves.toBe(keys.length);
   });
 
-  describe('0.4.0: курсор между прогонами, Cluster, glob, потолок списка, время снимка', () => {
+  describe('0.4.0: cursor between runs, Cluster, glob, list cap, snapshot time', () => {
     const live = async (count: number) => {
       for (let i = 0; i < count; i += 1) {
         await redis.hset(`${prefix()}:live-${i}`, { ...JOB_SHAPE, timestamp: String(Date.now() - 600_000) });
@@ -1167,7 +1170,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       }
     };
 
-    it('потолок ключей меньше пространства: прогоны продолжают курсор и за K прогонов убирают всех сирот', async () => {
+    it('key cap smaller than the key space: runs continue the cursor and clean all orphans within K runs', async () => {
       await live(200);
       for (const id of ['lost-a', 'lost-b', 'lost-c']) {
         await orphan(id);
@@ -1185,12 +1188,12 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       await expect(
         redis.exists(`${prefix()}:lost-a`, `${prefix()}:lost-b`, `${prefix()}:lost-c`),
       ).resolves.toBe(0);
-      // Контроль: живые не тронуты.
+      // Control: live jobs are untouched.
       expect(await redis.zcard(`${prefix()}:completed`)).toBe(200);
       await expect(redis.exists(`${prefix()}:live-0`, `${prefix()}:live-199`)).resolves.toBe(2);
     });
 
-    it('клиент Redis Cluster без scanClients — отказ в конструкторе', () => {
+    it('a Redis Cluster client without scanClients is refused in the constructor', () => {
       const clusterLike = Object.assign(Object.create(redis) as Redis, { isCluster: true });
       expect(() => new OrphanedJobsCleanup(clusterLike, { queuePrefixes: [prefix()] })).toThrow(
         'scanClients',
@@ -1200,7 +1203,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       ).not.toThrow();
     });
 
-    it('метасимволы glob в префиксе — буквально: сирота очереди «q[1]» найдена', async () => {
+    it('glob metacharacters in the prefix are literal: an orphan of queue "q[1]" is found', async () => {
       const odd = `${prefix()}[1]`;
       await sameVersionAs(odd);
       await redis.hset(`${odd}:lost`, { ...JOB_SHAPE, timestamp: String(Date.now() - 600_000) });
@@ -1210,7 +1213,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       await redis.del(`${odd}:meta`);
     });
 
-    it('maxSnapshotListSize: список длиннее — очередь не убирается и названа; в потолке — убирается', async () => {
+    it('maxSnapshotListSize: with a longer list the queue is not cleaned and is named; within the cap it is cleaned', async () => {
       for (let i = 0; i < 5; i += 1) {
         await redis.rpush(`${prefix()}:wait`, `w-${i}`);
       }
@@ -1229,7 +1232,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       expect(roomy.deleted).toBe(1);
     });
 
-    it('время вышло во время снимка — очередь не убирается, truncatedBy = time', async () => {
+    it('time ran out during the snapshot — the queue is not cleaned, truncatedBy = time', async () => {
       for (let i = 0; i < 6; i += 1) {
         await redis.rpush(`${prefix()}:wait`, `w-${i}`);
       }
@@ -1251,19 +1254,19 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
   });
 
   /**
-   * BullMQ запрещает `:` в имени очереди, но не в префиксе: очередь `x` с
-   * префиксом `bull:<имя>` живёт ключами `bull:<имя>:x:*` — внутри пространства
-   * убираемой очереди. Её задачи не лежат в индексах убираемой, и уборка видела
-   * в них сирот: живая задача удалялась за один прогон, `x:meta` — по второму
-   * наблюдению. Грейс выключен: задачи свежие, и держал бы их он, а не проверка.
+   * BullMQ forbids `:` in a queue name but not in a prefix: a queue `x` with
+   * prefix `bull:<name>` lives in keys `bull:<name>:x:*` — inside the key space of
+   * the cleaned queue. Its jobs are not in the cleaned queue's indexes, and the cleanup saw
+   * orphans in them: a live job was deleted within one run, `x:meta` on the second
+   * observation. Grace is off: the jobs are fresh, and it would hold them instead of the check.
    */
-  describe('вложенный префикс очереди', () => {
+  describe('nested queue prefix', () => {
     const connection = () => {
       const { hostname, port } = new URL(url as string);
       return { host: hostname, port: Number(port), maxRetriesPerRequest: null };
     };
 
-    it('очередь с префиксом внутри убираемой: её ключи не тронуты, убираемая очередь отказана с причиной', async () => {
+    it('a queue with a prefix inside the cleaned one: its keys are untouched, the cleaned queue is refused with a reason', async () => {
       const nested = new Queue('x', { connection: connection(), prefix: prefix() });
       try {
         await nested.waitUntilReady();
@@ -1271,7 +1274,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
         await nested.add('n', {}, { jobId: 'live-2', delay: 600_000 });
         await orphan('lost');
         const before = (await redis.keys(`${prefix()}:x:*`)).sort();
-        // Контроль фикстуры: вложенная очередь действительно лежит внутри.
+        // Fixture control: the nested queue really lies inside.
         expect(before).toEqual(expect.arrayContaining([`${prefix()}:x:live-1`, `${prefix()}:x:meta`]));
 
         const cleanup = new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()], graceMs: 0 });
@@ -1287,7 +1290,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
             reason: expect.stringContaining(`${prefix()}:x`),
           },
         ]);
-        // Отказ — на всю очередь: и её собственная сирота ждёт, пока вложенную не уберут из пространства.
+        // The refusal is for the whole queue: even its own orphan waits until the nested one is moved out of the key space.
         await expect(redis.exists(`${prefix()}:lost`)).resolves.toBe(1);
       } finally {
         await nested.obliterate({ force: true });
@@ -1295,18 +1298,18 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
       }
     });
 
-    it('задача вложенной очереди, чей meta обход не видел (обход усечён), не удаляется проверкой в скрипте', async () => {
+    it('a nested queue job whose meta the walk did not see (the walk was truncated) is not deleted by the check in the script', async () => {
       const shallow = new Queue('x', { connection: connection(), prefix: prefix() });
-      // Глубже на сегмент: суффикс `a:b:live-3` по форме совпадает с jobId вида `<uuid>::<p>`.
+      // One segment deeper: the suffix `a:b:live-3` has the same shape as a jobId like `<uuid>::<p>`.
       const deep = new Queue('b', { connection: connection(), prefix: `${prefix()}:a` });
       try {
         await shallow.add('n', {}, { jobId: 'live-1' });
         await deep.add('n', {}, { jobId: 'live-3' });
-        // У мелкой очереди нет meta — остаётся счётчик `id`, его пишет каждое добавление.
+        // The shallow queue has no meta — the `id` counter remains, written by every add.
         await redis.del(`${prefix()}:x:meta`);
         await orphan('lost');
         const keys = [`${prefix()}:x:live-1`, `${prefix()}:a:b:live-3`, `${prefix()}:lost`];
-        // Обход отдаёт только хэши — до meta вложенных очередей он «не дошёл».
+        // The walk yields only hashes — it "did not reach" the meta of the nested queues.
         const partial = { scan: async () => ['0', keys] as [string, string[]] };
 
         const report = await new OrphanedJobsCleanup(redis, {
@@ -1316,7 +1319,7 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
         }).run();
 
         expect(report.kept).toMatchObject({ nested: 2 });
-        // Выборка не выродилась: настоящая сирота убираемой очереди удалена.
+        // The sample did not degenerate: a real orphan of the cleaned queue was deleted.
         expect(report.deleted).toBe(1);
         await expect(redis.exists(`${prefix()}:x:live-1`, `${prefix()}:a:b:live-3`)).resolves.toBe(2);
         await expect(redis.exists(`${prefix()}:lost`)).resolves.toBe(0);
@@ -1329,21 +1332,21 @@ describeRedis('OrphanedJobsCleanup на BullMQ [нужен REDIS_TEST_URL]', () 
     });
   });
 
-  it('пустой список очередей — отказ, а не уборка всего Redis', () => {
-    expect(() => new OrphanedJobsCleanup(redis, { queuePrefixes: [] })).toThrow('пуст');
-    expect(() => new OrphanedJobsCleanup(redis, { queuePrefixes: [' '] })).toThrow('пуст');
+  it('an empty queue list is a refusal, not a cleanup of all of Redis', () => {
+    expect(() => new OrphanedJobsCleanup(redis, { queuePrefixes: [] })).toThrow('empty');
+    expect(() => new OrphanedJobsCleanup(redis, { queuePrefixes: [' '] })).toThrow('empty');
   });
 });
 
 /**
- * Без Redis: уступка циклу событий. Подделка отвечает уже разрешёнными
- * промисами — так ведут себя ответы, лежащие в буфере сокета, — и без
- * `setImmediate` обход не отдал бы цикл ни разу. Мерится числом макрозадач,
- * успевших выполниться (рекурсивный setImmediate-счётчик), а не часами: число
- * тиков не зависит от скорости машины.
+ * Without Redis: yielding to the event loop. The fake answers with already resolved
+ * promises — that is how replies sitting in the socket buffer behave — and without
+ * `setImmediate` the walk would never give up the loop. Measured by the number of macrotasks
+ * that managed to run (a recursive setImmediate counter), not by clocks: the number
+ * of ticks does not depend on the machine's speed.
  */
-describe('OrphanedJobsCleanup: уступка циклу событий', () => {
-  it('обход SCAN отдаёт цикл событий между батчами', async () => {
+describe('OrphanedJobsCleanup: yielding to the event loop', () => {
+  it('the SCAN walk gives up the event loop between batches', async () => {
     const pages = 50;
     const fake = {
       scan: async (cursor: string) => {
@@ -1356,7 +1359,7 @@ describe('OrphanedJobsCleanup: уступка циклу событий', () => 
       llen: async () => 0,
       eval: async (script: string) => (script === CLEANUP_SCRIPTS.readQueueVersion ? 'bullmq:5.81.3' : 0),
       pipeline: () => {
-        throw new Error('кандидатов нет — пайплайн не нужен');
+        throw new Error('no candidates — the pipeline is not needed');
       },
     };
     let ticks = 0;
@@ -1370,7 +1373,7 @@ describe('OrphanedJobsCleanup: уступка циклу событий', () => 
     setImmediate(tick);
     const report = await new OrphanedJobsCleanup(fake, { queuePrefixes: ['bull:q'] }).run();
     running = false;
-    // Выборка не выродилась: обход действительно прошёл все страницы.
+    // The sample did not degenerate: the walk really went through all pages.
     expect(report.truncatedBy).toBeNull();
     expect(ticks).toBeGreaterThanOrEqual(pages - 1);
   });
@@ -1389,7 +1392,7 @@ describe('OrphanedJobsCleanup.isJobKeySuffix', () => {
     ['metrics:completed', false],
     ['dn:dedup-1', false],
     ['1:unsuccessful', false],
-    // Пространство с пустым сегментом — relay BullMQ 6 с префиксом очереди.
+    // A key space with an empty segment — BullMQ 6 relay with the queue prefix.
     [':relay:{ns}:layout', false],
     [':relay:{ns}:node-1:node', false],
     [':a:b', false],

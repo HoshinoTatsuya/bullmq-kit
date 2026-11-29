@@ -1,42 +1,42 @@
 {
   "src/bullmq/acquire-or-delay.ts": {
     "count": 3,
-    "reason": "delayResolver — расчёт задержки n-й отсрочки, который вызывает acquireOrDelay (в index экспортирован как часть того же API); nonNegativeInteger — проверка их общих опций DelayOnLimitOptions"
+    "reason": "delayResolver computes the delay of the n-th postponement that acquireOrDelay calls (exported in index as part of the same API); nonNegativeInteger validates their shared DelayOnLimitOptions"
   },
   "src/bullmq/delay-on-limit-options.type.ts": {
     "count": 2,
-    "reason": "DelayOnLimitOptions и DelayableJob — два параметра одной функции acquireOrDelay (настройки и структурная часть задачи); другого потребителя у них нет"
+    "reason": "DelayOnLimitOptions and DelayableJob are the two parameters of the single function acquireOrDelay (options and the structural part of the job); they have no other consumer"
   },
   "src/group-concurrency/acquire-result.type.ts": {
     "count": 4,
-    "reason": "AcquireResult, AcquireManyResult (расширяет его), GroupLimit и GroupHolder — формы ответов и входа одного класса GroupConcurrency; AcquireManyResult без базового типа не читается"
+    "reason": "AcquireResult, AcquireManyResult (extends it), GroupLimit and GroupHolder are the reply and input shapes of the single class GroupConcurrency; AcquireManyResult cannot be read without its base type"
   },
   "src/group-concurrency/group-concurrency.ts": {
     "count": 3,
-    "reason": "OUTCOME_BY_REPLY (перевод кодов ответа скриптов в исходы) и Slot (потолок и срок слота) — внутренние части GroupConcurrency, вне класса не используются"
+    "reason": "OUTCOME_BY_REPLY (mapping script reply codes to outcomes) and Slot (slot cap and TTL) are internal parts of GroupConcurrency, not used outside the class"
   },
   "src/group-concurrency/scripts.constant.ts": {
     "count": 3,
-    "reason": "PRELUDE — общий пролог Lua, вклеиваемый в каждый скрипт GROUP_CONCURRENCY_SCRIPTS; SCRIPT_REPLY — коды, которые эти скрипты возвращают: тексты скриптов и их коды обязаны меняться вместе"
+    "reason": "PRELUDE is the shared Lua prologue pasted into every GROUP_CONCURRENCY_SCRIPTS script; SCRIPT_REPLY is the codes those scripts return: the script texts and their codes must change together"
   },
   "src/orphan-cleanup/constants/cleanup-scripts.constant.ts": {
     "count": 4,
-    "reason": "DRY_RUN_ARG, UNTIMESTAMPED_ARG и LIST_SCAN_ARG — значения аргументов скрипта checkAndDelete из CLEANUP_SCRIPTS; текст скрипта и значения его аргументов обязаны меняться вместе"
+    "reason": "DRY_RUN_ARG, UNTIMESTAMPED_ARG and LIST_SCAN_ARG are argument values of the checkAndDelete script from CLEANUP_SCRIPTS; the script text and its argument values must change together"
   },
   "src/orphan-cleanup/constants/orphan-verdict.constant.ts": {
     "count": 2,
-    "reason": "ORPHAN_VERDICT (ответ проверки одного хэша) и CLEANUP_STOP_REASON (почему прогон остановился) — два закрытых словаря исходов одного прогона уборки, оба попадают в CleanupReport"
+    "reason": "ORPHAN_VERDICT (the result of checking one hash) and CLEANUP_STOP_REASON (why a run stopped) are two closed outcome vocabularies of one cleanup run, both end up in CleanupReport"
   },
   "src/orphan-cleanup/orphaned-jobs-cleanup.ts": {
     "count": 10,
-    "reason": "курсор SCAN, ответ лока, состояние прогона RunState, уступка цикла событий, экранирование glob, служебные суффиксы и проверки опций — внутренние шаги OrphanedJobsCleanup, вне класса не вызываются"
+    "reason": "the SCAN cursor, the lock reply, the RunState run state, yielding the event loop, glob escaping, internal suffixes and option checks are internal steps of OrphanedJobsCleanup, not called outside the class"
   },
   "src/orphan-cleanup/types/cleanup-redis.type.ts": {
     "count": 3,
-    "reason": "CleanupRedis расширяет CleanupScanner, CleanupPipeline — тип его метода pipeline: три части одного структурного порта клиента Redis для уборки"
+    "reason": "CleanupRedis extends CleanupScanner, CleanupPipeline is the type of its pipeline method: three parts of one structural Redis client port for the cleanup"
   },
   "src/orphan-cleanup/types/cleanup-report.type.ts": {
     "count": 3,
-    "reason": "UnsupportedQueue и CleanupKept — типы полей CleanupReport (неубранные очереди и оставленные хэши); вне отчёта прогона они не встречаются"
+    "reason": "UnsupportedQueue and CleanupKept are types of CleanupReport fields (uncleaned queues and kept hashes); they do not occur outside the run report"
   }
 }

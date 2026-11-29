@@ -1,19 +1,19 @@
 'use strict';
 /**
- * Замер уборки. Запуск: `pnpm build && scripts/with-redis.sh node bench/orphan-cleanup.cjs`.
+ * Cleanup measurement. Run: `pnpm build && scripts/with-redis.sh node bench/orphan-cleanup.cjs`.
  *
- * Очередь синтетическая (хэши задач с `timestamp` в прошлом, индекс `completed`),
- * рядом — чужие ключи, которые SCAN с MATCH обходит впустую. Меряется:
- * скорость прогона (ключей SCAN и хэшей задач в секунду) и то, насколько
- * прогон занимает Redis, — задержка PING с другого соединения во время прогона.
- * Второй сценарий — с длинным списком `wait`: проверка сироты делает LPOS по
- * списку целиком.
+ * The queue is synthetic (job hashes with `timestamp` in the past, a `completed` index),
+ * next to it are foreign keys that SCAN with MATCH walks in vain. Measured:
+ * the run speed (SCAN keys and job hashes per second) and how much the
+ * run occupies Redis — the PING latency from another connection during the run.
+ * The second scenario has a long `wait` list: the orphan check does an LPOS over
+ * the whole list.
  *
- * `node bench/orphan-cleanup.cjs list-scan` — матрица для умолчания
- * `maxListScan`: длина `wait` 10 тыс. / 100 тыс. / 1 млн × потолок LPOS
- * (без потолка и несколько конечных). Сироты отсутствуют в `wait`, то есть
- * LPOS каждой проходит список до потолка — худший случай.
- * `list-scan-beyond` — то же при `wait` на 3 млн и снятом потолке снимка.
+ * `node bench/orphan-cleanup.cjs list-scan` — a matrix for the default of
+ * `maxListScan`: `wait` length 10 k / 100 k / 1 M × LPOS cap
+ * (no cap and several finite ones). The orphans are absent from `wait`, so
+ * each one's LPOS walks the list up to the cap — the worst case.
+ * `list-scan-beyond` — the same with a `wait` of 3 M and the snapshot cap lifted.
  */
 const { performance } = require('node:perf_hooks');
 const Redis = require('ioredis');
@@ -27,13 +27,13 @@ const pct = (values, p) => {
 
 async function fill(redis, { jobs, orphans, foreign, waitLength }) {
   await redis.flushall();
-  // Версия BullMQ в meta — как у очереди, созданной new Queue: без неё уборка очередь не трогает.
+  // The BullMQ version in meta, as for a queue created by new Queue: without it the cleanup does not touch the queue.
   await redis.hset(`${PREFIX}:meta`, 'version', `bullmq:${require('bullmq/package.json').version}`);
   const old = String(Date.now() - 3_600_000);
   for (let start = 0; start < jobs; start += 5_000) {
     const pipeline = redis.pipeline();
     for (let i = start; i < Math.min(jobs, start + 5_000); i++) {
-      // Поля формы задачи (`BULLMQ_KEYS.JOB_SHAPE_FIELDS`): без `opts` хэш — «не задача», и его не удаляют.
+      // Job shape fields (`BULLMQ_KEYS.JOB_SHAPE_FIELDS`): without `opts` the hash is "not a job" and is not deleted.
       pipeline.hset(`${PREFIX}:${i}`, 'name', 'job', 'opts', '{}', 'data', '{}', 'timestamp', old);
       if (i >= orphans) {
         pipeline.zadd(`${PREFIX}:completed`, i, String(i));
@@ -86,10 +86,10 @@ async function scenario(url, label, shape, extra = {}) {
   running = false;
   await pinger;
   console.log(
-    `${label}: ${seconds.toFixed(1)} с; ключей SCAN ${report.scannedKeys} (${Math.round(report.scannedKeys / seconds)}/с), ` +
-      `хэшей ${report.scanned} (${Math.round(report.scanned / seconds)}/с), удалено ${report.deleted}, ` +
-      `не проверено ${report.kept.unverifiable}, не задача ${report.kept.notJob}; ` +
-      `PING рядом (${pings.length}): p50 ${pct(pings, 50).toFixed(2)} мс, p99 ${pct(pings, 99).toFixed(2)} мс, max ${Math.max(...pings).toFixed(1)} мс`,
+    `${label}: ${seconds.toFixed(1)} s; SCAN keys ${report.scannedKeys} (${Math.round(report.scannedKeys / seconds)}/s), ` +
+      `hashes ${report.scanned} (${Math.round(report.scanned / seconds)}/s), deleted ${report.deleted}, ` +
+      `unverified ${report.kept.unverifiable}, not a job ${report.kept.notJob}; ` +
+      `neighbour PING (${pings.length}): p50 ${pct(pings, 50).toFixed(2)} ms, p99 ${pct(pings, 99).toFixed(2)} ms, max ${Math.max(...pings).toFixed(1)} ms`,
   );
   await redis.quit();
   await probe.quit();
@@ -98,11 +98,11 @@ async function scenario(url, label, shape, extra = {}) {
 async function main() {
   const url = process.env.REDIS_TEST_URL;
   if (!url) {
-    throw new Error('REDIS_TEST_URL не задан: запуск через scripts/with-redis.sh');
+    throw new Error('REDIS_TEST_URL is not set: run via scripts/with-redis.sh');
   }
   if (process.argv[2] === 'list-scan-beyond') {
-    // Список длиннее умолчания снимка (1 млн): снимок разрешён явно, и цену LPOS
-    // одного кандидата не делит уже ничто — пайплайн не короче одного скрипта.
+    // A list longer than the snapshot default (1 M): the snapshot is allowed explicitly, and the LPOS cost
+    // of one candidate is no longer split by anything — the pipeline is not shorter than one script.
     for (const maxListScan of [Number.POSITIVE_INFINITY, 1_000_000]) {
       await scenario(
         url,
@@ -114,13 +114,13 @@ async function main() {
     return;
   }
   if (process.argv[2] === 'list-scan') {
-    // Три повтора на точку: в коротком прогоне PING-ов мало, и p99 одного прогона — почти max.
+    // Three repeats per point: a short run has few PINGs, and the p99 of one run is almost the max.
     for (const waitLength of [10_000, 100_000, 1_000_000]) {
       for (const maxListScan of [Number.POSITIVE_INFINITY, 1_000_000, 100_000, 10_000]) {
         for (let rep = 1; rep <= 3; rep++) {
           await scenario(
             url,
-            `wait ${waitLength}, maxListScan ${maxListScan}, повтор ${rep}`,
+            `wait ${waitLength}, maxListScan ${maxListScan}, repeat ${rep}`,
             { jobs: 20_000, orphans: 2_000, foreign: 0, waitLength },
             { maxListScan },
           );
@@ -129,13 +129,13 @@ async function main() {
     }
     return;
   }
-  await scenario(url, '100 тыс. задач, 10 тыс. сирот, 1 млн чужих ключей', {
+  await scenario(url, '100 k jobs, 10 k orphans, 1 M foreign keys', {
     jobs: 100_000,
     orphans: 10_000,
     foreign: 1_000_000,
     waitLength: 0,
   });
-  await scenario(url, 'то же + wait на 100 тыс.', {
+  await scenario(url, 'the same + wait of 100 k', {
     jobs: 100_000,
     orphans: 10_000,
     foreign: 1_000_000,

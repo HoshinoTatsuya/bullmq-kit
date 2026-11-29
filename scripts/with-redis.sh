@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Поднимает одноразовый Redis в docker на свободном порту, отдаёт адрес в
-# REDIS_TEST_URL и запускает переданную команду. Адрес уже задан (CI-сервис) —
-# docker не нужен. Контейнер удаляется вместе с томами при любом исходе.
+# Starts a throwaway Redis in docker on a free port, passes the address in
+# REDIS_TEST_URL and runs the given command. If the address is already set (a CI service),
+# docker is not needed. The container is removed together with its volumes on any outcome.
 set -euo pipefail
 if [[ -n "${REDIS_TEST_URL:-}" ]]; then
   exec "$@"
@@ -17,5 +17,5 @@ for _ in $(seq 1 50); do
   fi
   sleep 0.2
 done
-docker exec "${NAME}" redis-cli ping | grep -q PONG || { echo "redis не поднялся" >&2; exit 1; }
+docker exec "${NAME}" redis-cli ping | grep -q PONG || { echo "redis did not start" >&2; exit 1; }
 REDIS_TEST_URL="redis://127.0.0.1:${PORT}" "$@"

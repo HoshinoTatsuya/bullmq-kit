@@ -6,13 +6,13 @@ import { attachDeadLetter } from './attach-dead-letter';
 import type { DeadLetterEntry } from './dead-letter-entry.type';
 import { retryDeadLetter } from './retry-dead-letter';
 
-/** Очередь мёртвых на НАСТОЯЩЕМ BullMQ: только окончательный провал, повтор из неё. */
+/** Dead-letter queue on REAL BullMQ: only a final failure, a retry from it. */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-describeRedis('очередь мёртвых [нужен REDIS_TEST_URL]', () => {
+describeRedis('dead-letter queue [needs REDIS_TEST_URL]', () => {
   let name: string;
   let queue: Queue;
   let dead: Queue<DeadLetterEntry>;
@@ -39,15 +39,15 @@ describeRedis('очередь мёртвых [нужен REDIS_TEST_URL]', () =>
     expect(await check()).toBe(true);
   };
 
-  it('копия — только после ОКОНЧАТЕЛЬНОГО провала, с причиной и данными; повтор из неё выполняет задачу', async () => {
+  it('a copy only after a FINAL failure, with the reason and data; a retry from it runs the job', async () => {
     let healthy = false;
     const worker = new Worker(
       name,
       async (job) => {
         if (!healthy) {
           throw job.name === 'fatal'
-            ? new UnrecoverableError('данные битые')
-            : new Error(`попытка ${job.attemptsMade + 1}`);
+            ? new UnrecoverableError('corrupt data')
+            : new Error(`attempt ${job.attemptsMade + 1}`);
         }
         return 'ok';
       },
@@ -62,7 +62,7 @@ describeRedis('очередь мёртвых [нужен REDIS_TEST_URL]', () =>
       );
       await queue.add('fatal', { n: 2 }, { jobId: 'fatal', attempts: 5 });
       await until(async () => (await dead.count()) === 2);
-      // Провалы попыток до последней копий не дали: ровно по одной на задачу.
+      // Failures of attempts before the last one produced no copies: exactly one per job.
       await sleep(100);
       const entries = (await dead.getJobs(['wait'])).map((job) => job.data);
       expect(entries.map(({ jobId }) => jobId).sort()).toEqual(['fatal', 'retried']);
@@ -71,17 +71,17 @@ describeRedis('очередь мёртвых [нужен REDIS_TEST_URL]', () =>
         queue: name,
         name: 'retried',
         data: { n: 1 },
-        failedReason: 'попытка 3',
+        failedReason: 'attempt 3',
         attemptsMade: 3,
         opts: { attempts: 3, backoff: { type: 'fixed', delay: 10 } },
       });
       expect(retried.stacktrace.length).toBeGreaterThan(0);
-      expect(entries.find(({ jobId }) => jobId === 'fatal')).toMatchObject({ failedReason: 'данные битые' });
+      expect(entries.find(({ jobId }) => jobId === 'fatal')).toMatchObject({ failedReason: 'corrupt data' });
 
       healthy = true;
       const [first] = await dead.getJobs(['wait']);
       if (first === undefined) {
-        throw new Error('очередь мёртвых пуста');
+        throw new Error('the dead-letter queue is empty');
       }
       const outcome = await retryDeadLetter(first, queue);
       expect(outcome).toBe('retried');
@@ -94,7 +94,7 @@ describeRedis('очередь мёртвых [нужен REDIS_TEST_URL]', () =>
     }
   });
 
-  it('исходная удалена политикой хранения — повтор добавляет задачу заново с тем же id', async () => {
+  it('the original was removed by the retention policy — a retry adds the job anew with the same id', async () => {
     const entry: DeadLetterEntry = {
       queue: name,
       jobId: 'gone',

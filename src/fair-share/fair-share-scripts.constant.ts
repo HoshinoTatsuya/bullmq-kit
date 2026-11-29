@@ -1,24 +1,24 @@
 import { FAIR_SHARE_PRELUDE as PRELUDE } from './fair-share-prelude.constant';
 
 /**
- * Скрипты общего пула со справедливой долей групп. Время — `TIME` сервера.
- * Ключи: пул (ZSET держателей, член — `<длина группы>:<группа><держатель>`,
- * очко — дедлайн), ожидающие группы (ZSET группа → дедлайн ожидания), веса
- * (HASH группа → вес). Все — из `KEYS`: в Redis Cluster префикс с хэш-тегом.
+ * Scripts of the shared pool with a fair share per group. Time is the server `TIME`.
+ * Keys: the pool (ZSET of holders, member — `<group length>:<group><holder>`,
+ * score — deadline), waiting groups (ZSET group → wait deadline), weights
+ * (HASH group → weight). All come from `KEYS`: in Redis Cluster the prefix has a hash tag.
  *
- * Доля группы — `max(1, ⌊потолок · вес / Σ весов активных⌋)`; активные — те,
- * у кого есть держатели, и те, кто недавно упёрся (ждёт). Группа берёт слот,
- * если пул не полон И она ниже своей доли — либо никто из ЖДУЩИХ не ниже своей
- * (свободное не простаивает: одна группа может занять весь пул, пока другим не
- * нужно). Вытеснения нет: группа сверх доли отдаёт слоты по мере завершения.
+ * A group's share is `max(1, ⌊cap · weight / Σ weights of active⌋)`; active are those
+ * that have holders and those that recently hit the cap (waiting). A group takes a slot
+ * if the pool is not full AND it is below its share — or none of the WAITING ones is below theirs
+ * (free capacity does not sit idle: one group may take the whole pool while others do not
+ * need it). There is no preemption: a group above its share gives slots back as work finishes.
  */
 
 export const FAIR_SHARE_SCRIPTS = {
   /**
-   * ARGV: группа, держатель, срок мс, потолок пула, вес группы, срок ожидания мс.
-   * Ответ `{код, retryAfterMs, доля, держит}`: 1 — занят, 2 — уже держит
-   * (продлён), 0 — отказ; retryAfterMs при 0 — худший случай (истечение
-   * держателя по сроку), иначе -1.
+   * ARGV: group, holder, TTL ms, pool cap, group weight, wait TTL ms.
+   * Reply `{code, retryAfterMs, share, holds}`: 1 — taken, 2 — already held
+   * (extended), 0 — refused; retryAfterMs with 0 is the worst case (a holder
+   * expiring by TTL), otherwise -1.
    */
   acquire: `${PRELUDE}
 local group, holder = ARGV[1], ARGV[2]
@@ -55,7 +55,7 @@ local function share(g)
   return math.max(1, math.floor(limit * weightOf(g) / sum))
 end
 local mine = held[group] or 0
--- Уже держит — продление; доля считается так же, как при новом захвате.
+-- Already held — an extension; the share is computed the same way as for a new acquire.
 if redis.call('ZSCORE', pool, own) then
   redis.call('ZADD', pool, deadline, own)
   settle()
@@ -90,11 +90,11 @@ else
 end
 return {0, wait, share(group), mine}
 `,
-  /** ARGV: группа, держатель. Снять слот; ответ 1 — был, 0 — нет. */
+  /** ARGV: group, holder. Release the slot; reply 1 — it existed, 0 — it did not. */
   release: `${PRELUDE}
 return redis.call('ZREM', pool, member(ARGV[1], ARGV[2]))
 `,
-  /** Держатели пула плоским списком `{группа, держатель, остаток мс, ...}` по возрастанию дедлайна. */
+  /** Pool holders as a flat list `{group, holder, remaining ms, ...}` by ascending deadline. */
   holders: `${PRELUDE}
 local items = redis.call('ZRANGE', pool, 0, -1, 'WITHSCORES')
 local reply = {}

@@ -3,11 +3,11 @@ import { createHash } from 'node:crypto';
 import type { CleanupRedis } from './types/cleanup-redis.type';
 
 /**
- * Исполнение скриптов уборки по SHA (`EVALSHA`), с повтором через `EVAL` на
- * `NOSCRIPT`. Скрипт проверки — ~2.5 КБ текста, и `EVAL` слал бы его на
- * КАЖДОГО кандидата. `NOSCRIPT` бывает после рестарта Redis, `SCRIPT FLUSH`,
- * переключения на реплику: повтор через `EVAL` заодно кладёт скрипт в кэш.
- * Клиент без `evalsha` — прежний путь `EVAL`.
+ * Running cleanup scripts by SHA (`EVALSHA`), retrying via `EVAL` on
+ * `NOSCRIPT`. The check script is ~2.5 KB of text, and `EVAL` would send it for
+ * EVERY candidate. `NOSCRIPT` happens after a Redis restart, `SCRIPT FLUSH`,
+ * failover to a replica: the retry via `EVAL` also puts the script into the cache.
+ * A client without `evalsha` takes the old `EVAL` path.
  */
 export class ScriptRunner {
   private readonly _shas = new Map<string, string>();
@@ -29,9 +29,9 @@ export class ScriptRunner {
   }
 
   /**
-   * Один пайплайн вызовов одного скрипта; ответы — по порядку вызовов, как у
-   * `exec()`. Вызовы, получившие `NOSCRIPT`, повторяются вторым пайплайном
-   * через `EVAL`. `exec()` вернул `null` — ответ на каждый вызов — ошибка.
+   * One pipeline of calls of one script; replies are in call order, as with
+   * `exec()`. Calls that got `NOSCRIPT` are retried in a second pipeline
+   * via `EVAL`. If `exec()` returned `null`, the reply to every call is an error.
    */
   public async pipeline(
     script: string,
@@ -78,7 +78,7 @@ export class ScriptRunner {
   ): Array<[Error | null, unknown]> {
     return Array.from(
       { length: expected },
-      (_, index) => replies?.[index] ?? [new Error('пайплайн не вернул ответ на вызов'), null],
+      (_, index) => replies?.[index] ?? [new Error('the pipeline returned no reply for the call'), null],
     );
   }
 

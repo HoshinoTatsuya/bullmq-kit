@@ -1,12 +1,12 @@
 'use strict';
 /**
- * Нагрузка на одну горячую группу через `withSlot`: опрос (повтор по отказу
- * `limit` через min(50 мс, подсказка)) против ожидания (`withSlot(..., { timeoutMs })`:
- * очередь ожидающих, пробуждение первого публикацией при снятии). Запуск:
- * `pnpm build && scripts/with-redis.sh node bench/slot-wait-load.cjs [dist] [работ] [потолок] [работа мс] [ttl мс] [poll|wait]`.
+ * Load on one hot group through `withSlot`: polling (a retry on a `limit`
+ * refusal after min(50 ms, the hint)) versus waiting (`withSlot(..., { timeoutMs })`:
+ * a waiter queue, waking the first one by a publish on release). Run:
+ * `pnpm build && scripts/with-redis.sh node bench/slot-wait-load.cjs [dist] [works] [cap] [work ms] [ttl ms] [poll|wait]`.
  *
- * Меряется: сколько всё заняло против идеала (работ / потолок × работа),
- * сколько каждая ждала слот, что говорила подсказка, сколько скриптов Redis.
+ * Measured: how long everything took against the ideal (works / cap × work),
+ * how long each one waited for a slot, what the hint said, how many Redis scripts.
  */
 const { performance } = require('node:perf_hooks');
 const path = require('node:path');

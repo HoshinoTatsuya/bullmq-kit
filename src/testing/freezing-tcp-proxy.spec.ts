@@ -3,9 +3,9 @@ import { connect, createServer, type Server, type Socket } from 'node:net';
 import { FreezingTcpProxy } from './freezing-tcp-proxy';
 
 /**
- * Замёрзший прокси не пропускает байтов, даже если цель за это время
- * разгребла свой буфер: `pipe()` по событию `drain` цели сам возобновлял
- * поставленный на паузу источник, и «замёрзшая» сеть продолжала передавать.
+ * A frozen proxy lets no bytes through even if the target cleared its buffer
+ * in the meantime: `pipe()` on the target's `drain` event resumed the
+ * paused source by itself, and the "frozen" network kept transmitting.
  */
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const TOTAL = 32 * 1024 * 1024;
@@ -19,7 +19,7 @@ describe('FreezingTcpProxy', () => {
     received = 0;
     upstream = createServer((socket) => {
       accepted = socket;
-      // Цель сначала не читает: буфер прокси к ней заполняется, pipe ждёт drain.
+      // The target does not read at first: the proxy's buffer to it fills up, pipe waits for drain.
       socket.pause();
       socket.on('data', (chunk) => {
         received += chunk.length;
@@ -33,7 +33,7 @@ describe('FreezingTcpProxy', () => {
   });
 
   const settled = async () => {
-    // Ждать, пока поток байтов не остановится (или 5 с).
+    // Wait until the byte flow stops (or 5 s).
     let last = -1;
     for (let i = 0; i < 50 && last !== received; i += 1) {
       last = received;
@@ -41,10 +41,10 @@ describe('FreezingTcpProxy', () => {
     }
   };
 
-  it('после freeze цель, разгрёбшая буфер, не получает новых байтов; после thaw — получает всё', async () => {
+  it('after freeze a target that cleared its buffer gets no new bytes; after thaw it gets everything', async () => {
     const address = upstream.address();
     if (address === null || typeof address === 'string') {
-      throw new Error('нет порта');
+      throw new Error('no port');
     }
     const proxy = await FreezingTcpProxy.start('127.0.0.1', address.port);
     const client = connect(proxy.port, '127.0.0.1');
@@ -57,7 +57,7 @@ describe('FreezingTcpProxy', () => {
       accepted?.resume();
       await settled();
       const duringFreeze = received;
-      // Пропущено не больше того, что уже лежало в буферах до заморозки.
+      // No more got through than was already in the buffers before the freeze.
       expect(duringFreeze).toBeLessThan(TOTAL / 2);
 
       proxy.thaw();

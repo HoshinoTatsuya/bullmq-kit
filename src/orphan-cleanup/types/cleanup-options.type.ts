@@ -2,79 +2,79 @@ import type { CleanupLogger } from './cleanup-logger.type';
 import type { CleanupScanner } from './cleanup-redis.type';
 
 export interface OrphanedJobsCleanupOptions {
-  /** Префиксы очередей вида `bull:<имя очереди>` — без завершающего двоеточия. */
+  /** Queue prefixes of the form `bull:<queue name>`, without a trailing colon. */
   readonly queuePrefixes: readonly string[];
-  /** Потолок проверенных хэшей задач за прогон (общий на все очереди). */
+  /** Cap on checked job hashes per run (shared by all queues). */
   readonly maxJobsPerRun?: number;
-  /** Потолок ключей, которые вернул SCAN за прогон, включая хвосты задач. */
+  /** Cap on keys returned by SCAN per run, including job tails. */
   readonly maxScannedKeysPerRun?: number;
-  /** Потолок длительности прогона, мс (проверяется между батчами SCAN и удаления). */
+  /** Cap on run duration, ms (checked between SCAN and delete batches). */
   readonly maxRunMs?: number;
   readonly scanCount?: number;
   readonly batchSize?: number;
   readonly snapshotPage?: number;
-  /** Sorted set больше этого в снимок не читается — его задачи проверяются поштучно. */
+  /** A sorted set larger than this is not read into the snapshot; its jobs are checked one by one. */
   readonly maxSnapshotZsetSize?: number;
   /**
-   * Потолок элементов списка индекса, которые LPOS просматривает на кандидата
-   * (целое > 0 или Infinity; по умолчанию `CLEANUP_DEFAULTS.MAX_LIST_SCAN` —
-   * миллион, с 0.9.0; «без потолка» — только явным Infinity). Список
-   * длиннее потолка, в начале которого id нет, — «не смогли проверить»: хэш
-   * остаётся (`kept.unverifiable`). Ограничивает блокировку Redis проходом
-   * огромного `wait` ценой того, что сироты такой очереди ждут, пока список
-   * не сократится.
+   * Cap on the elements of an index list that LPOS looks through per candidate
+   * (an integer > 0 or Infinity; by default `CLEANUP_DEFAULTS.MAX_LIST_SCAN` —
+   * a million, since 0.9.0; "no cap" only with an explicit Infinity). A list
+   * longer than the cap, in whose head the id is not found, means "could not check": the hash
+   * stays (`kept.unverifiable`). Bounds how long Redis is blocked by a walk of a
+   * huge `wait`, at the price that the orphans of such a queue wait until the list
+   * shrinks.
    */
   readonly maxListScan?: number;
   /**
-   * Потолок длины списка статуса (wait/active/paused), который читается в
-   * снимок (целое > 0 или Infinity). Список
-   * длиннее — очередь в этом прогоне НЕ убирается (`unsnapshottedIndexes`):
-   * без снимка её задачи стали бы кандидатами, а удалять, не сверив, нельзя.
-   * Ночной батч на миллионы задач в `wait` иначе занимал бы сотни МБ памяти.
-   * По умолчанию — `CLEANUP_DEFAULTS.MAX_SNAPSHOT_LIST_SIZE` (миллион); `Infinity` —
-   * без потолка.
+   * Cap on the length of a status list (wait/active/paused) that is read into the
+   * snapshot (an integer > 0 or Infinity). If a list is
+   * longer, the queue is NOT cleaned in this run (`unsnapshottedIndexes`):
+   * without a snapshot its jobs would become candidates, and deleting without cross-checking is not allowed.
+   * A nightly batch of millions of jobs in `wait` would otherwise take hundreds of MB of memory.
+   * By default `CLEANUP_DEFAULTS.MAX_SNAPSHOT_LIST_SIZE` (a million); `Infinity` —
+   * no cap.
    */
   readonly maxSnapshotListSize?: number;
   /**
-   * Потолок проходов LPOS на пайплайн удаления: батч кандидатов уменьшается
-   * до `потолок / длина списков статусов` (не меньше одного). По умолчанию
+   * Cap on LPOS passes per delete pipeline: the candidate batch shrinks
+   * to `cap / length of status lists` (no less than one). By default
    * `CLEANUP_DEFAULTS.MAX_LIST_WORK_PER_BATCH`.
    */
   readonly maxListWorkPerBatch?: number;
   readonly highOrphanShare?: number;
-  /** Хэш моложе (по полю `timestamp`, против времени сервера Redis) не удаляется. */
+  /** A younger hash (by the `timestamp` field, against the Redis server time) is not deleted. */
   readonly graceMs?: number;
   /**
-   * Удалять хэши без `timestamp` (по второму наблюдению не раньше грейса). По
-   * умолчанию — нет: так выглядит и поздняя запись в удалённую задачу, и
-   * служебный хэш версии BullMQ, которой уборка не знает; первое BullMQ
-   * сама почти не допускает (поздние записи проверяют `EXISTS`), второе ломает
-   * очередь. Счёт — `kept.untimestamped` в любом случае.
+   * Delete hashes without `timestamp` (on the second observation, no earlier than the grace). By
+   * default — no: both a late write into a deleted job and an internal hash of a
+   * BullMQ version the cleanup does not know look like this; BullMQ itself almost never
+   * allows the former (late writes check `EXISTS`), the latter breaks the
+   * queue. They are counted in `kept.untimestamped` in any case.
    */
   readonly deleteUntimestamped?: boolean;
-  /** Ничего не удалять: отчёт о том, что было бы удалено (`orphans`, `orphanKeys`). */
+  /** Delete nothing: a report of what would be deleted (`orphans`, `orphanKeys`). */
   readonly dryRun?: boolean;
-  /** Сколько ключей сирот вернуть в отчёте (`orphanKeys`). */
+  /** How many orphan keys to return in the report (`orphanKeys`). */
   readonly reportKeysLimit?: number;
-  /** Журнал: строка на каждую сироту (debug), итог (log), усечения и отказы проверки (warn). */
+  /** Log: a line per orphan (debug), the summary (log), truncations and check refusals (warn). */
   readonly logger?: CleanupLogger;
   /**
-   * Клиенты для SCAN. По умолчанию — основной клиент. В Redis Cluster SCAN
-   * обходит ОДИН узел: клиент кластера отправил бы его на случайный и не нашёл
-   * бы ключей очереди на остальных. Передайте мастера: функцией
-   * (`() => cluster.nodes('master')`) — она зовётся в начале каждого прогона, и
-   * после failover обход идёт по новым мастерам; списком — узлы на всё время
-   * жизни уборки. Проверка и удаление — через основной клиент. Пустой список —
-   * отказ (в конструкторе или в прогоне).
+   * Clients for SCAN. The main client by default. In Redis Cluster SCAN
+   * walks ONE node: a cluster client would send it to a random node and would not find
+   * the queue keys on the others. Pass the masters: as a function
+   * (`() => cluster.nodes('master')`) — it is called at the start of every run, and
+   * after a failover the walk goes over the new masters; as a list — the nodes for the whole
+   * lifetime of the cleanup. Checking and deletion go through the main client. An empty list is
+   * refused (in the constructor or in the run).
    */
   readonly scanClients?:
     | readonly CleanupScanner[]
     | (() => readonly CleanupScanner[] | Promise<readonly CleanupScanner[]>);
   /**
-   * Ключ лока прогона (`SET NX PX`). Несколько реплик с одним расписанием иначе
-   * запускают уборку одновременно — та же работа N раз и N-кратная нагрузка на
-   * Redis. Занят — прогон не делается (`lockedOut: true`). Срок — `maxRunMs` плюс
-   * запас; снимается только свой.
+   * Run lock key (`SET NX PX`). Otherwise several replicas with one schedule
+   * start the cleanup at the same time — the same work N times and N-fold load on
+   * Redis. If it is held, the run is not done (`lockedOut: true`). The TTL is `maxRunMs` plus
+   * a margin; only our own lock is released.
    */
   readonly runLockKey?: string;
   readonly now?: () => number;

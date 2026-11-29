@@ -1,9 +1,9 @@
 import { BULLMQ_KEYS as K } from './bullmq-keys.constant';
 
 /**
- * Lua-функция `isQueue(P)`: живёт ли по префиксу `P` очередь BullMQ. Тип
- * проверяется до HEXISTS: тот же ключ мог оказаться хэшем задачи или строкой,
- * и HEXISTS по строке — отказ скрипта, а не «нет».
+ * The Lua function `isQueue(P)`: whether a BullMQ queue lives under the prefix `P`. The type
+ * is checked before HEXISTS: the same key could turn out to be a job hash or a string,
+ * and HEXISTS on a string is a script failure, not "no".
  */
 export const IS_QUEUE_LUA = `
 local function isQueue(p)

@@ -5,6 +5,14 @@ All notable changes to this package are documented here. The format follows
 [semantic versioning](https://semver.org/) with the pre-1.0 convention that a
 minor version may break the API (each such version has a **Migration** section).
 
+## [0.10.0] - 2026-11-29
+
+### Changed (breaking)
+- All messages are now in English: error texts, log lines, Prometheus `HELP` texts, `reason` strings in reports (`unsupportedQueues[].reason`, `SlotLostError.reason`), code comments and test names. This is breaking for anyone who matches message text; match error classes and programmatic fields (`outcome`, report fields, codes) instead.
+
+### Migration
+- Replace assertions or filters on Russian message texts with the error class, the `outcome`/report fields, or the new English texts.
+
 ## [0.9.1] - 2026-11-21
 
 First public release as `@hoshinotatsuya/bullmq-kit`, MIT; documentation in English and Russian; no functional changes.

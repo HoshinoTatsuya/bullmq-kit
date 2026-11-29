@@ -5,7 +5,7 @@ import type { DeadLetterEntry } from './dead-letter-entry.type';
 import type { DeadLetterQueue } from './dead-letter-queue.type';
 import type { FailedJob } from './failed-job.type';
 
-/** Копия задачи в очередь мёртвых — если провал окончательный (состояние `failed`). */
+/** Copy a job to the dead-letter queue if the failure is final (state `failed`). */
 export async function copyToDeadLetter(
   job: FailedJob,
   error: Error,
@@ -28,7 +28,7 @@ export async function copyToDeadLetter(
     attemptsMade: job.attemptsMade,
     failedAt,
   };
-  // Детерминированный id без `:` (BullMQ запрещает его в произвольных id): повтор события — та же копия.
+  // A deterministic id without `:` (BullMQ forbids it in custom ids): a repeated event gives the same copy.
   const jobId = createHash('sha1')
     .update(`${entry.queue}\0${entry.jobId}\0${failedAt ?? ''}`)
     .digest('hex');

@@ -10,20 +10,20 @@ import type { TrackedJob } from './tracked-job.type';
 import type { WorkerShutdownOptions } from './worker-shutdown-options.type';
 
 /**
- * Корректное выключение Worker BullMQ под grace-период пода. Порядок шагов —
- * в нём ошибаются чаще всего:
- *  1. перестать брать новые задачи (`pause(true)`), не дожидаясь идущих —
- *     иначе за время дренажа Worker наберёт новых. Пауза BullMQ не отменяет
- *     уже начатого блокирующего ожидания задачи: пришедшую в него Worker
- *     возьмёт и после паузы (и после `close`). Такая задача не выполняется, а
- *     отдаётся обратно нетронутой (`moveToDelayed(через handBackDelayMs)` + `DelayedError`,
- *     попытка не тратится) — `handedBack` в отчёте;
- *  2. ждать завершения НАЧАТЫХ задач до дедлайна (учёт — обёрткой процессора,
- *     а не событиями: отложенная `DelayedError` задача не шлёт ни `completed`,
- *     ни `failed`);
- *  3. дедлайн вышел — прервать сигнал задач, дать им `abortGraceMs` и закрыть
- *     `close(true)`; дренаж успел — обычный `close()`;
- *  4. отчёт: успел ли, какие задачи прерваны.
+ * Graceful shutdown of a BullMQ Worker within the pod grace period. The order of steps
+ * is where people go wrong most often:
+ *  1. stop taking new jobs (`pause(true)`) without waiting for the running ones —
+ *     otherwise the Worker picks up new ones during the drain. A BullMQ pause does not cancel
+ *     a blocking wait for a job that has already started: the Worker takes a job that arrives in it
+ *     even after the pause (and after `close`). Such a job is not run but
+ *     handed back untouched (`moveToDelayed(after handBackDelayMs)` + `DelayedError`,
+ *     no attempt is spent) — `handedBack` in the report;
+ *  2. wait for STARTED jobs to finish until the deadline (tracked by a processor wrapper,
+ *     not by events: a job postponed with `DelayedError` emits neither `completed`
+ *     nor `failed`);
+ *  3. the deadline passed — abort the jobs' signal, give them `abortGraceMs` and close with
+ *     `close(true)`; the drain made it — a plain `close()`;
+ *  4. report: whether it made it, which jobs were aborted.
  *
  * ```ts
  * const shutdown = new WorkerShutdown();
@@ -44,23 +44,23 @@ export class WorkerShutdown {
   private readonly _handedBack: string[] = [];
 
   /**
-   * Обёртка процессора: учёт начатых задач и сигнал, прерываемый дедлайном
-   * выключения (вместе с сигналом самого BullMQ, если он его передал).
+   * Processor wrapper: tracks started jobs and a signal aborted by the shutdown
+   * deadline (together with BullMQ's own signal, if it passed one).
    */
   public track<J extends TrackedJob, R>(
     processor: (job: J, token: string | undefined, signal: AbortSignal) => Promise<R>,
   ): (job: J, token?: string, signal?: AbortSignal) => Promise<R> {
     return async (job, token, signal) => {
       if (this._stopping && typeof job.moveToDelayed === 'function' && token !== undefined) {
-        // Не «сейчас»: до настоящей паузы этот же Worker взял бы её снова — по кругу.
+        // Not "now": before the real pause this same Worker would take it again — in a loop.
         await job.moveToDelayed(Date.now() + this._handBackDelayMs, token);
         this._handedBack.push(String(job.id));
         throw new DelayedError();
       }
       const controller = new AbortController();
       this._inFlight.set(job, controller);
-      // Сигнал BullMQ — переносом события, а не AbortSignal.any: в части версий BullMQ
-      // (5.72) он не нативный AbortSignal, и AbortSignal.any отказывает — задача падала.
+      // BullMQ's signal is relayed as an event, not via AbortSignal.any: in some BullMQ versions
+      // (5.72) it is not a native AbortSignal, and AbortSignal.any refuses — the job failed.
       const forward = () => controller.abort(signal?.reason);
       if (signal?.aborted === true) {
         forward();
@@ -84,14 +84,14 @@ export class WorkerShutdown {
     return this;
   }
 
-  /** id начатых и не завершённых задач. */
+  /** ids of started and unfinished jobs. */
   public inFlight(): string[] {
     return [...this._inFlight.keys()].map((job) => String(job.id));
   }
 
   /**
-   * Выключить; повторный вызов получает тот же отчёт. Неверные настройки —
-   * отказ ДО первого шага, и он не запоминается: повтор с верными выключает.
+   * Shut down; a repeated call gets the same report. Invalid options are
+   * refused BEFORE the first step, and the refusal is not cached: a retry with valid ones shuts down.
    */
   public close(options: WorkerShutdownOptions): Promise<ShutdownReport> {
     if (this._closing === undefined) {
@@ -117,7 +117,7 @@ export class WorkerShutdown {
   }: WorkerShutdownOptions): Promise<ShutdownReport> {
     const worker = this._worker;
     if (worker === undefined) {
-      throw new Error('WorkerShutdown: Worker не подключён (attach)');
+      throw new Error('WorkerShutdown: no Worker attached (attach)');
     }
     const started = performance.now();
     this._handBackDelayMs = handBackDelayMs;

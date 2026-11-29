@@ -1,8 +1,8 @@
 /**
- * Темп группы: не больше `limit` взятий за `intervalMs`, с запасом-всплеском до
- * `limit` (ведро токенов ёмкостью `limit`, наполняется равномерно). «60 в
- * минуту» — `{ limit: 60, intervalMs: 60_000 }`: после простоя можно сразу 60,
- * дальше — по одному в секунду.
+ * A group rate: no more than `limit` takes per `intervalMs`, with a burst allowance of up to
+ * `limit` (a token bucket of capacity `limit`, refilled evenly). "60 per
+ * minute" is `{ limit: 60, intervalMs: 60_000 }`: after idling 60 at once are possible,
+ * then one per second.
  */
 export interface Rate {
   readonly limit: number;

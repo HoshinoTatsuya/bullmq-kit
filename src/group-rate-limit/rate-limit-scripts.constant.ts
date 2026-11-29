@@ -1,14 +1,14 @@
 /**
- * Скрипт ведра токенов группы. Время — `TIME` сервера Redis (часы реплик
- * расходятся). Состояние — хэш `{tokens, ts}`; срок ключа — время полного
- * наполнения ведра: истёкший ключ и есть полное ведро, и пространство ключей
- * из внешнего ввода (арендатор, хост) не копится.
+ * The group token bucket script. Time is the Redis server `TIME` (replica clocks
+ * drift). The state is a hash `{tokens, ts}`; the key TTL is the time to fully
+ * refill the bucket: an expired key is exactly a full bucket, and the key space
+ * from external input (tenant, host) does not accumulate.
  *
- * KEYS[1] — ведро группы. ARGV: ёмкость (целое > 0), окно мс (за окно
- * наливается ёмкость токенов), сколько взять (целое > 0, не больше ёмкости).
- * Ответ `{код, retryAfterMs, tokensLeft}`: код 1 — взято, 0 — мало токенов;
- * retryAfterMs при 0 — ТОЧНО через сколько мс токенов хватит (без чужих
- * взятий), иначе -1.
+ * KEYS[1] — the group bucket. ARGV: capacity (an integer > 0), window ms (a capacity's worth of
+ * tokens is poured in per window), how many to take (an integer > 0, no more than the capacity).
+ * Reply `{code, retryAfterMs, tokensLeft}`: code 1 — taken, 0 — not enough tokens;
+ * retryAfterMs with 0 is EXACTLY in how many ms there will be enough tokens (without other
+ * takers), otherwise -1.
  */
 export const RATE_LIMIT_SCRIPTS = {
   take: `

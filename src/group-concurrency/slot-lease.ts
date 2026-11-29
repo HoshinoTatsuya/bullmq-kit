@@ -3,18 +3,18 @@ import { performance } from 'node:perf_hooks';
 import { WITH_SLOT } from './with-slot.constant';
 
 /**
- * Удержание слота во время работы `withSlot`: продление раз в `ttlMs / 3` и
- * дедлайн потери от времени ОТПРАВКИ последнего подтверждённого продления.
+ * Holding a slot during `withSlot` work: an extension every `ttlMs / 3` and a
+ * loss deadline counted from the time the last confirmed extension was SENT.
  *
- * - Дедлайн — свой таймер, а не проверка в ответе продления: запрос в
- *   замёрзшую сеть не отвечает ни успехом, ни отказом, и ветка «отказ» не
- *   исполнялась бы никогда. Проверка повторяется и в каждом тике.
- * - Отсчёт — от отправки: срок в Redis поставлен в момент исполнения, а оно
- *   не раньше отправки; время ответа опаздывает на RTT в небезопасную сторону.
- * - Single-flight: новое продление не уходит, пока висит прежнее, иначе
- *   офлайн-очередь клиента копила бы их и выпустила залпом после восстановления.
- * - Часы — монотонные (`performance.now()`): перевод системных часов не
- *   продлевает и не обрывает слот.
+ * - The deadline is its own timer, not a check in the extension reply: a request into
+ *   a frozen network answers with neither success nor refusal, and the "refusal" branch would
+ *   never run. The check is also repeated on every tick.
+ * - Counted from sending: the TTL in Redis is set at the moment of execution, which is
+ *   no earlier than sending; the reply time lags by an RTT in the unsafe direction.
+ * - Single-flight: a new extension is not sent while the previous one is pending, otherwise
+ *   the client's offline queue would accumulate them and release them in a burst after recovery.
+ * - The clock is monotonic (`performance.now()`): changing the system clock neither
+ *   extends nor cuts the slot.
  */
 export class SlotLease {
   private _confirmedSentAt: number;
@@ -34,7 +34,7 @@ export class SlotLease {
     this._margin = Math.max(1, Math.floor(_ttlMs / WITH_SLOT.LOSS_MARGIN_FRACTION));
   }
 
-  /** Момент для отметки отправки захвата — до вызова Redis. */
+  /** The moment used to mark the acquire as sent — before calling Redis. */
   public static now(): number {
     return performance.now();
   }
@@ -67,7 +67,7 @@ export class SlotLease {
           return;
         }
         if (!alive) {
-          this._lose('продление ответило «слота нет» (снят или истёк)');
+          this._lose('the extension answered "no slot" (released or expired)');
           return;
         }
         if (sentAt > this._confirmedSentAt) {
@@ -76,15 +76,15 @@ export class SlotLease {
         }
       },
       () => {
-        // Отказ продления — не потеря: слот жив до дедлайна от последнего
-        // подтверждённого. Следующий тик попробует снова.
+        // An extension failure is not a loss: the slot is alive until the deadline from the last
+        // confirmed one. The next tick tries again.
         this._inFlight = false;
         this._expired();
       },
     );
   }
 
-  /** Истёк ли запас срока; истёк — слот потерян (и это объявлено). */
+  /** Whether the TTL margin has run out; if it has, the slot is lost (and this is announced). */
   private _expired(): boolean {
     if (this._stopped) {
       return true;
@@ -94,8 +94,8 @@ export class SlotLease {
       return false;
     }
     this._lose(
-      `продление не подтверждено ${this._ttlMs - this._margin} мс с отправки последнего подтверждённого ` +
-        `(срок слота ${this._ttlMs} мс): Redis недоступен или не отвечает`,
+      `the extension was not confirmed within ${this._ttlMs - this._margin} ms of sending the last confirmed one ` +
+        `(slot TTL ${this._ttlMs} ms): Redis is unavailable or not answering`,
     );
     return true;
   }
@@ -103,7 +103,7 @@ export class SlotLease {
   private _armDeadline(): void {
     clearTimeout(this._deadline);
     const left = this._confirmedSentAt + this._ttlMs - this._margin - performance.now();
-    // Таймер бывает раньше монотонных часов на долю миллисекунды: не истёк — взвести снова.
+    // A timer sometimes fires a fraction of a millisecond before the monotonic clock: not expired — arm it again.
     this._deadline = setTimeout(
       () => {
         if (!this._expired()) {

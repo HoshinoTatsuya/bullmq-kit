@@ -1,9 +1,9 @@
 /**
- * Текст отказа для отчёта и журнала, который сам не бросает. Обычное значение —
- * как `String(value)` (у ошибки — «Имя: сообщение»). Но `String()` на значении
- * без прототипа (`Object.create(null)`) или с бросающим `toString` /
- * `Symbol.toPrimitive` бросает TypeError — и ветка, которая разбирает отказ,
- * роняла бы весь прогон. Тогда — `message`, если это строка, иначе тег объекта.
+ * A refusal text for the report and the log that does not throw itself. A normal value is
+ * as `String(value)` (for an error — "Name: message"). But `String()` on a value
+ * without a prototype (`Object.create(null)`) or with a throwing `toString` /
+ * `Symbol.toPrimitive` throws TypeError — and the branch that handles the refusal
+ * would fail the whole run. In that case — `message` if it is a string, otherwise the object tag.
  */
 export function errorText(value: unknown): string {
   try {
@@ -13,7 +13,7 @@ export function errorText(value: unknown): string {
       const message = (value as { message?: unknown } | null)?.message;
       return typeof message === 'string' ? message : Object.prototype.toString.call(value);
     } catch {
-      return '[значение отказа без текста]';
+      return '[refusal value without text]';
     }
   }
 }

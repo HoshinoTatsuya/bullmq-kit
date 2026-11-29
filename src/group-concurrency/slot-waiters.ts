@@ -1,9 +1,9 @@
 import type { SlotSubscriber } from './slot-subscriber.type';
 
 /**
- * Подписки ожидающих слот: один канал на группу, одна подписка на канал на
- * процесс, сколько бы ожидающих в нём ни было. Подписка — ДО первой попытки
- * захвата: публикация между отказом и подпиской иначе терялась бы.
+ * Subscriptions of slot waiters: one channel per group, one subscription per channel per
+ * process, no matter how many waiters it has. The subscription comes BEFORE the first acquire
+ * attempt: otherwise a publish between the refusal and the subscription would be lost.
  */
 export class SlotWaiters {
   private readonly _listeners = new Map<string, Set<(message: string) => void>>();
@@ -17,7 +17,7 @@ export class SlotWaiters {
     });
   }
 
-  /** Слушать канал; ответ — отписка (последний ушедший снимает подписку канала). */
+  /** Listen to the channel; the answer is an unsubscribe function (the last one to leave removes the channel subscription). */
   public async listen(channel: string, listener: (message: string) => void): Promise<() => Promise<void>> {
     let listeners = this._listeners.get(channel);
     if (listeners === undefined) {
@@ -30,8 +30,8 @@ export class SlotWaiters {
     try {
       await this._subscribed.get(channel);
     } catch (error) {
-      // Отказ подписки не остаётся в кэше: следующий слушатель канала
-      // подписывается заново, а не получает этот же отказ навсегда.
+      // A subscription failure is not cached: the next listener of the channel
+      // subscribes anew instead of getting the same failure forever.
       own.delete(listener);
       if (own.size === 0 && this._listeners.get(channel) === own) {
         this._listeners.delete(channel);

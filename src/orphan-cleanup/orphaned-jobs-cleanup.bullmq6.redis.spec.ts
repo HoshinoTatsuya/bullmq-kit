@@ -6,18 +6,18 @@ import { awaitQueueMeta } from '../testing/await-queue-meta';
 import { OrphanedJobsCleanup } from './orphaned-jobs-cleanup';
 
 /**
- * Двойники, которых приносит BullMQ 6, — на НАСТОЯЩЕЙ BullMQ этого прогона
- * (`BULLMQ_UNDER_TEST`) и Redis. Уборка удаляет ключи, поэтому каждое новое
- * семейство ключей проверяется не «по документации», а тем, что живые ключи
- * после прогонов на месте, а настоящая сирота рядом — удалена (иначе зелёный
- * тест означал бы «уборка не работала вовсе»).
+ * Look-alikes that BullMQ 6 brings — on the REAL BullMQ of this run
+ * (`BULLMQ_UNDER_TEST`) and Redis. The cleanup deletes keys, so each new
+ * family of keys is checked not "by the documentation" but by live keys
+ * being in place after the runs while a real orphan next to them is deleted (otherwise a green
+ * test would mean "the cleanup did not work at all").
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
 const JOB_SHAPE = { name: 'lost', data: '{}', opts: '{}', delay: '0', priority: '0' };
 
-/** Relay — с BullMQ 6.x (в 5 и 6.0 его нет); тип — свой: в 5 его нет и в объявлениях. */
+/** Relay — since BullMQ 6.x (not in 5 and 6.0); the type is our own: in 5 it is not in the declarations either. */
 type RelayLike = {
   subscribe(pattern: string, listener: () => void): Promise<unknown>;
   publish(topic: string, data: unknown, opts?: { retain?: number }): Promise<unknown>;
@@ -31,7 +31,7 @@ const installedMajor = Number(
   )[0],
 );
 
-describeRedis('OrphanedJobsCleanup: двойники BullMQ 6 [нужен REDIS_TEST_URL]', () => {
+describeRedis('OrphanedJobsCleanup: BullMQ 6 look-alikes [needs REDIS_TEST_URL]', () => {
   let redis: Redis;
   let name: string;
   let queue: bullmq.Queue;
@@ -62,16 +62,16 @@ describeRedis('OrphanedJobsCleanup: двойники BullMQ 6 [нужен REDIS_
   });
 
   /**
-   * Relay (BullMQ 6.x) держит ключи в `<prefix>::relay:{<ns>}:…`: хэши узлов и
-   * удержанных сообщений БЕЗ `timestamp`, то есть по форме — «хэш без
-   * timestamp», который `deleteUntimestamped` удаляет по второму наблюдению.
-   * По умолчанию пустой сегмент держит их вне пространства очередей; префикс
-   * relay, совпавший с префиксом очереди, кладёт их ВНУТРЬ — и это тоже не
-   * повод их удалить.
+   * Relay (BullMQ 6.x) keeps keys in `<prefix>::relay:{<ns>}:…`: hashes of nodes and
+   * held messages WITHOUT `timestamp`, that is, by shape a "hash without
+   * timestamp", which `deleteUntimestamped` deletes on the second observation.
+   * By default the empty segment keeps them outside the queue key space; a relay
+   * prefix that matches the queue prefix puts them INSIDE — and that is no
+   * reason to delete them either.
    */
-  it('ключи Relay рядом с очередью и внутри её пространства не удаляются даже с deleteUntimestamped', async () => {
+  it('Relay keys next to the queue and inside its key space are not deleted even with deleteUntimestamped', async () => {
     if (Relay === undefined) {
-      // Relay нет — нет и его ключей; прогон этой BullMQ проверяет остальное.
+      // No Relay — no keys of it; the run of this BullMQ checks the rest.
       expect([5, 6]).toContain(installedMajor);
       return;
     }
@@ -87,7 +87,7 @@ describeRedis('OrphanedJobsCleanup: двойники BullMQ 6 [нужен REDIS_
       const relayKeys = async () =>
         [...(await redis.keys(`bull::relay:*`)), ...(await redis.keys(`${prefix()}::relay:*`))].sort();
       const before = await relayKeys();
-      // Контроль фикстуры: ключи обоих relay есть, внутри очереди — тоже, и среди них есть хэши.
+      // Fixture control: the keys of both relays exist, inside the queue too, and there are hashes among them.
       expect(before.filter((key) => key.startsWith(`${prefix()}::relay:`)).length).toBeGreaterThanOrEqual(4);
       expect(before.filter((key) => key.startsWith('bull::relay:')).length).toBeGreaterThanOrEqual(4);
       const hashes: string[] = [];
@@ -122,16 +122,16 @@ describeRedis('OrphanedJobsCleanup: двойники BullMQ 6 [нужен REDIS_
   }, 30_000);
 
   /**
-   * Пауза: BullMQ 5 переносила `wait` в список `paused`, BullMQ 6 оставляет
-   * задачи в `wait`, а `paused` читает только как наследство очередей,
-   * поставленных на паузу пятой версией (`resume` возвращает его в `wait`).
-   * Задачи в обоих местах живы — и до возобновления, и после.
+   * Pause: BullMQ 5 moved `wait` to the `paused` list, BullMQ 6 leaves
+   * jobs in `wait` and reads `paused` only as a legacy of queues
+   * paused by the fifth version (`resume` moves it back to `wait`).
+   * Jobs in both places are alive — both before resuming and after.
    */
-  it('пауза: задачи приостановленной очереди и наследство списка paused живы до и после resume', async () => {
+  it('pause: jobs of a paused queue and the legacy paused list are alive before and after resume', async () => {
     await queue.add('n', {}, { jobId: 'before-pause' });
     await queue.pause();
     await queue.add('n', {}, { jobId: 'after-pause' });
-    // Наследство BullMQ 5: хэш задачи и её id в списке paused.
+    // BullMQ 5 legacy: a job hash and its id in the paused list.
     await redis.hset(`${prefix()}:legacy`, { ...JOB_SHAPE, timestamp: String(Date.now() - 600_000) });
     await redis.rpush(`${prefix()}:paused`, 'legacy');
     await orphan('lost');
@@ -140,8 +140,8 @@ describeRedis('OrphanedJobsCleanup: двойники BullMQ 6 [нужен REDIS_
         ? 'wait'
         : (await redis.lpos(`${prefix()}:paused`, id)) !== null
           ? 'paused'
-          : 'нигде';
-    // Контроль фикстуры: раскладка паузы — та, что у мажора этого прогона.
+          : 'nowhere';
+    // Fixture control: the pause layout is the one of this run's major.
     const paused = installedMajor >= 6 ? 'wait' : 'paused';
     expect([await where('before-pause'), await where('after-pause')]).toEqual([paused, paused]);
 
@@ -155,7 +155,7 @@ describeRedis('OrphanedJobsCleanup: двойники BullMQ 6 [нужен REDIS_
       await expect(redis.type(`${prefix()}:${id}`)).resolves.toBe('hash');
     }
     await expect(redis.exists(`${prefix()}:lost`, `${prefix()}:lost-after-resume`)).resolves.toBe(0);
-    // После resume наследство переехало в wait (обе версии) — и всё ещё живо.
+    // After resume the legacy moved to wait (both versions) — and is still alive.
     await expect(where('legacy')).resolves.toBe('wait');
   });
 });

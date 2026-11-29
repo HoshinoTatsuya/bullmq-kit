@@ -5,13 +5,13 @@ import { Queue, Worker } from 'bullmq';
 import { ShutdownDeadlineError } from './shutdown-deadline.error';
 import { WorkerShutdown } from './worker-shutdown';
 
-/** Выключение Worker на НАСТОЯЩЕМ BullMQ: порядок шагов и дедлайн. */
+/** Worker shutdown on REAL BullMQ: the order of steps and the deadline. */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-describeRedis('WorkerShutdown [нужен REDIS_TEST_URL]', () => {
+describeRedis('WorkerShutdown [needs REDIS_TEST_URL]', () => {
   let name: string;
   let queue: Queue;
   const connection = () => {
@@ -28,9 +28,9 @@ describeRedis('WorkerShutdown [нужен REDIS_TEST_URL]', () => {
   });
 
   /**
-   * Ждать, пока задачу начал ПРОЦЕССОР, а не пока BullMQ перевёл её в active:
-   * BullMQ ставит active раньше вызова процессора, и выключение, начатое между
-   * ними, честно отдаёт такую задачу обратно — фикстура проверяла бы гонку.
+   * Wait until the PROCESSOR started the job, not until BullMQ moved it to active:
+   * BullMQ sets active before calling the processor, and a shutdown started between
+   * them honestly hands such a job back — the fixture would be testing a race.
    */
   const untilStarted = async (started: readonly string[], id: string) => {
     for (let i = 0; i < 200 && !started.includes(id); i += 1) {
@@ -39,14 +39,14 @@ describeRedis('WorkerShutdown [нужен REDIS_TEST_URL]', () => {
     expect(started).toContain(id);
   };
 
-  it('начатая задача успевает до дедлайна — drained, новые задачи после начала выключения не берутся', async () => {
+  it('a started job makes it before the deadline — drained, new jobs are not taken after the shutdown began', async () => {
     const shutdown = new WorkerShutdown();
     const started: string[] = [];
     let release: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    // Два места: без паузы Worker взял бы позднюю задачу вторым, пока первая держит первое.
+    // Two slots: without the pause the Worker would take the late job second while the first holds the first slot.
     const worker = new Worker(
       name,
       shutdown.track(async (job) => {
@@ -68,10 +68,10 @@ describeRedis('WorkerShutdown [нужен REDIS_TEST_URL]', () => {
 
     expect(report).toMatchObject({ drained: true, interrupted: [] });
     expect(await queue.getJobState('first')).toBe('completed');
-    // Добавленная после начала выключения не выполнялась. Взял ли её Worker,
-    // ждавший задачу блокирующим вызовом (BullMQ его паузой не отменяет), —
-    // гонка; взял — отдал обратно не больше одного раза (пауза остановила
-    // дальнейшую выборку), без траты попытки.
+    // The one added after the shutdown began did not run. Whether the Worker,
+    // waiting for a job with a blocking call (BullMQ's pause does not cancel it), took it is
+    // a race; if it did, it handed it back no more than once (the pause stopped
+    // further fetching), without spending an attempt.
     expect(started).toEqual(['first']);
     expect(['', 'late']).toContain(report.handedBack.join(','));
     expect(['delayed', 'waiting']).toContain(await queue.getJobState('late'));
@@ -79,11 +79,11 @@ describeRedis('WorkerShutdown [нужен REDIS_TEST_URL]', () => {
   });
 
   /**
-   * Задача приходит, когда выключение уже началось, но Worker ещё выбирает
-   * (ровно гонка блокирующего ожидания BullMQ): подменённая пауза кладёт её
-   * в очередь до настоящей паузы. Выполнять её нельзя — она отдаётся обратно.
+   * A job arrives when the shutdown has already begun but the Worker is still fetching
+   * (exactly the race of BullMQ's blocking wait): a substituted pause puts it
+   * into the queue before the real pause. It must not be run — it is handed back.
    */
-  it('задача, взятая после начала выключения, не выполняется и отдаётся обратно без траты попытки', async () => {
+  it('a job taken after the shutdown began is not run and is handed back without spending an attempt', async () => {
     const shutdown = new WorkerShutdown();
     const started: string[] = [];
     let release: () => void = () => undefined;
@@ -122,7 +122,7 @@ describeRedis('WorkerShutdown [нужен REDIS_TEST_URL]', () => {
     expect((await queue.getJob('racing'))?.attemptsMade).toBe(0);
   });
 
-  it('дедлайн вышел — сигнал задачи прерван ShutdownDeadlineError, она названа в отчёте, close не ждёт её', async () => {
+  it('deadline passed — the job signal is aborted with ShutdownDeadlineError, it is named in the report, close does not wait for it', async () => {
     const shutdown = new WorkerShutdown();
     const started: string[] = [];
     let reason: unknown;
@@ -147,11 +147,11 @@ describeRedis('WorkerShutdown [нужен REDIS_TEST_URL]', () => {
 
     expect(report).toMatchObject({ drained: false, interrupted: ['stuck'] });
     expect(reason).toBeInstanceOf(ShutdownDeadlineError);
-    // Повторный вызов — тот же отчёт, а не второе выключение.
+    // A repeated call — the same report, not a second shutdown.
     await expect(shutdown.close({ deadlineMs: 0 })).resolves.toBe(report);
   });
 
-  it('без attach — отказ с причиной', async () => {
+  it('without attach — a refusal with a reason', async () => {
     await expect(new WorkerShutdown().close({ deadlineMs: 0 })).rejects.toThrow('attach');
   });
 });

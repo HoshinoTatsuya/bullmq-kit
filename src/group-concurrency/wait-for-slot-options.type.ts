@@ -1,13 +1,13 @@
-/** Ожидание слота (`acquireWaiting`, `withSlot(..., { waitMs })`). */
+/** Waiting for a slot (`acquireWaiting`, `withSlot(..., { waitMs })`). */
 export interface WaitForSlotOptions {
-  /** Сколько ждать слот, мс (0 — одна попытка). Не дождались — исход `limit`. */
+  /** How long to wait for a slot, ms (0 — one attempt). If not obtained, the outcome is `limit`. */
   readonly timeoutMs: number;
-  /** Отмена ожидания: исход `limit`, из очереди ожидающих — сразу. */
+  /** Cancels the wait: outcome `limit`, leaves the waiter queue immediately. */
   readonly signal?: AbortSignal;
   /**
-   * Страховочная перепроверка, мс (по умолчанию 1 000): слот, освобождённый по
-   * сроку (держатель умер) или снятый `clear`, публикации не даёт, и ожидающий
-   * узнаёт о нём перепроверкой. Регистрация в очереди живёт 3 таких интервала.
+   * Safety re-check, ms (1 000 by default): a slot freed by
+   * TTL (the holder died) or removed by `clear` publishes nothing, and the waiter
+   * learns about it through the re-check. The registration in the queue lives 3 such intervals.
    */
   readonly pollMs?: number;
 }

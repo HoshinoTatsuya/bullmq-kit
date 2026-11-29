@@ -1,6 +1,6 @@
 import type { ACQUIRE_OUTCOME } from './acquire-outcome.constant';
 
-/** Итог `withSlot`: работа выполнена в слоте или потолок занят (работа не начиналась). */
+/** The result of `withSlot`: the work ran in the slot, or the cap is reached (the work did not start). */
 export type WithSlotResult<T> =
   | {
       readonly outcome: typeof ACQUIRE_OUTCOME.acquired | typeof ACQUIRE_OUTCOME.held;

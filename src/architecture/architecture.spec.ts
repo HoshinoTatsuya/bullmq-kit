@@ -4,9 +4,9 @@ import type { ArchConfig } from '@hoshinotatsuya/arch-gates';
 import { rules } from '@hoshinotatsuya/arch-gates/rules';
 
 /**
- * Гейты, которые пакеты семейства проверяют у потребителей, — на самом пакете.
- * Допущения «один файл — одна сущность» — храповик: `ARCH_UPDATE=1` только
- * понижает их до факта, новый нарушитель вносится правкой файла руками.
+ * The gates that the family's packages check in consumers, applied to the package itself.
+ * "One file — one declaration" exemptions are a ratchet: `ARCH_UPDATE=1` only
+ * lowers them to the actual state, a new offender is added by editing the file by hand.
  */
 const ARCH: ArchConfig = { root: resolve(__dirname, '..', '..') };
 

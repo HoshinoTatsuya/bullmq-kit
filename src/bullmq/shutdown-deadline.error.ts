@@ -1,7 +1,7 @@
-/** Причина сигнала задачи, прерванной дедлайном выключения Worker. */
+/** The signal reason of a job aborted by the Worker shutdown deadline. */
 export class ShutdownDeadlineError extends Error {
   public constructor(deadlineMs: number) {
-    super(`выключение Worker: задача не завершилась за ${deadlineMs} мс — прервана`);
+    super(`Worker shutdown: the job did not finish within ${deadlineMs} ms — aborted`);
     this.name = ShutdownDeadlineError.name;
   }
 }

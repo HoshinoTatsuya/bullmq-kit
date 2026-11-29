@@ -1,7 +1,7 @@
 /**
- * Дождаться промиса, но не дольше `ms`: исход после срока не нужен. Отказ и
- * таймаут — не исключение: так снимают то, что истечёт само (слот по сроку),
- * и недоступный Redis не должен держать вызывающего. Таймер не держит процесс.
+ * Wait for a promise, but no longer than `ms`: the outcome after the deadline is not needed. A rejection and a
+ * timeout are not exceptions: this is how things that expire by themselves (a slot by TTL) are released,
+ * and an unavailable Redis must not hold the caller. The timer does not hold the process.
  */
 export async function settleWithin(promise: Promise<unknown>, ms: number): Promise<void> {
   let timer: NodeJS.Timeout | undefined;

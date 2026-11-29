@@ -1,24 +1,24 @@
 import { BULLMQ_KEYS as K } from '../orphan-cleanup/constants/bullmq-keys.constant';
 
 /**
- * Снимок здоровья очереди ОДНИМ скриптом: счёт каждого индекса, возраст самой
- * старой ждущей, просрочка самой ранней отложенной, активные без лока — в один
- * момент по времени сервера Redis, без расхождения между командами.
+ * A queue health snapshot in ONE script: the count of each index, the age of the
+ * oldest waiting job, the overdue of the earliest delayed job, active jobs without a lock — at one
+ * moment by Redis server time, with no drift between commands.
  *
- * KEYS — индексы статусов в порядке `INSPECT_STATUSES`. ARGV: префикс очереди с
- * `:`, потолок просмотра active. Хэши задач и `:lock` собираются в скрипте из
- * префикса — как у самой BullMQ и уборки (в кластере — слот хэш-тега префикса).
+ * KEYS — status indexes in `INSPECT_STATUSES` order. ARGV: the queue prefix with
+ * `:`, the active scan cap. Job hashes and `:lock` are built in the script from the
+ * prefix — as BullMQ itself and the cleanup do (in a cluster — the slot of the prefix's hash tag).
  *
- * Ответ: `{now, счёты..., oldestWaitTimestamp|-1, delayedWakeAt|-1, paused 0|1,
- * activeScanned, число ключей не своего типа, эти ключи..., stuck...}`.
- * Время пробуждения отложенной — очко delayed BullMQ 5 и 6: `wakeAt * 0x1000 + счётчик`.
- * Пауза — поле `paused` хэша `meta` (BullMQ 5 и 6; в 6 ждущие при этом остаются в `wait`).
+ * Reply: `{now, counts..., oldestWaitTimestamp|-1, delayedWakeAt|-1, paused 0|1,
+ * activeScanned, number of wrong-type keys, those keys..., stuck...}`.
+ * The wake-up time of a delayed job is the BullMQ 5 and 6 delayed score: `wakeAt * 0x1000 + counter`.
+ * Pause is the `paused` field of the `meta` hash (BullMQ 5 and 6; in 6 the waiting jobs stay in `wait` meanwhile).
  *
- * Ждущие — хвосты `wait` И `paused`: BullMQ 5 при паузе переносит ждущих в
- * `paused` (RENAME) и кладёт туда новые. Active — с ХВОСТА: воркер берёт задачу
- * `RPOPLPUSH wait active`, новая встаёт в голову, самые старые (и самые
- * вероятные зависшие) — в хвосте. Индекс не своего типа не читается (WRONGTYPE
- * ронял бы весь снимок) и называется в ответе: «0» за ним — не «пусто».
+ * Waiting jobs are the tails of `wait` AND `paused`: BullMQ 5 on pause moves waiting jobs to
+ * `paused` (RENAME) and puts new ones there. Active — from the TAIL: a worker takes a job with
+ * `RPOPLPUSH wait active`, a new one goes to the head, the oldest (and most
+ * likely stuck) are at the tail. A wrong-type index is not read (WRONGTYPE
+ * would fail the whole snapshot) and is named in the reply: the "0" behind it does not mean "empty".
  */
 export const INSPECT_SCRIPTS = {
   queueHealth: `

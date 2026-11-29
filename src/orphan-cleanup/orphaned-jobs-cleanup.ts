@@ -21,7 +21,7 @@ import type { CursorState } from './types/cursor-state.type';
 import { unsupportedBullmqVersion } from './unsupported-bullmq-version';
 
 const SCAN_CURSOR_START = '0';
-/** Ответ скрипта лока «взят». */
+/** Lock script reply "taken". */
 const LOCK_TAKEN = 1;
 
 type StopReason = (typeof CLEANUP_STOP_REASON)[keyof typeof CLEANUP_STOP_REASON];
@@ -34,7 +34,7 @@ interface RunState {
   readonly orphanKeys: string[];
   readonly kept: Record<keyof CleanupKept, number>;
   readonly keptKeys: Record<keyof CleanupKept, string[]>;
-  /** Хэши без `timestamp`, увиденные в этом прогоне, — остальные забываются. */
+  /** Hashes without `timestamp` seen in this run; the rest are forgotten. */
   readonly untimestampedSeen: Set<string>;
   truncatedBy: StopReason | null;
   readonly unsnapshotted: string[];
@@ -42,42 +42,42 @@ interface RunState {
 }
 
 /**
- * Уступить цикл событий: `setImmediate`, а не `await Promise.resolve()` —
- * второй разрешается в той же фазе микрозадач и не пропускает ни таймеры, ни
- * ввод-вывод. Ответы Redis, уже лежащие в буфере, разрешают промисы без
- * возврата в цикл, и обход на тысячи ключей держал бы процесс целиком.
+ * Yield the event loop: `setImmediate`, not `await Promise.resolve()` — the
+ * latter resolves in the same microtask phase and lets neither timers nor
+ * I/O through. Redis replies already sitting in the buffer resolve promises
+ * without returning to the loop, and a walk over thousands of keys would hold the whole process.
  */
 const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
-/** Метасимволы glob в префиксе — буквально: `queue[1]` иначе совпал бы с `queue1`, а не с самим собой. */
+/** Glob metacharacters in the prefix are literal: otherwise `queue[1]` would match `queue1`, not itself. */
 const escapeGlob = (text: string): string => text.replace(/[*?[\]\\]/g, (char) => `\\${char}`);
 
-/** Служебные суффиксы очереди — множеством для поиска; источник — замороженный `BULLMQ_KEYS.INTERNAL`. */
+/** Internal queue suffixes as a set for lookup; the source is the frozen `BULLMQ_KEYS.INTERNAL`. */
 const INTERNAL_SUFFIXES: ReadonlySet<string> = new Set(BULLMQ_KEYS.INTERNAL);
 
 /**
- * Уборка «осиротевших» хэшей задач BullMQ: хэш, на который не ссылается ни
- * один индекс статуса (рассинхрон при обрыве соединения посреди перехода).
+ * Cleanup of "orphaned" BullMQ job hashes: a hash that no status index
+ * references (desync when the connection breaks in the middle of a transition).
  *
- * Свойства:
- *  - обход нескольких очередей с общим бюджетом;
- *  - `waiting-children`, пер-задачные суффиксы по регулярке (jobId с `:`
- *    допустим);
- *  - страховочного TTL на ЖИВЫЕ хэши НЕТ: задача, простоявшая в очереди дольше
- *    TTL (ночной батч), теряла бы тело и доставалась воркеру пустой. Память
- *    ограничивают removeOnComplete/removeOnFail и эта уборка.
+ * Properties:
+ *  - walks several queues with a shared budget;
+ *  - `waiting-children`, per-job suffixes by regex (a jobId with `:`
+ *    is allowed);
+ *  - there is NO safety TTL on LIVE hashes: a job that sat in the queue longer
+ *    than the TTL (a nightly batch) would lose its body and reach the worker empty. Memory
+ *    is bounded by removeOnComplete/removeOnFail and by this cleanup.
  *
- * Два шага. Снимок индексов (без огромных sorted set'ов) отсекает живые задачи
- * без команды на каждую: задач в очереди может быть миллион, а сирот — единицы.
- * Кандидаты проверяются и удаляются ОДНИМ скриптом на хэш: тип, вложенная
- * очередь, лок, все индексы, форма и возраст по `timestamp`, отложенная задача
- * дедупликации — и удаление в том же скрипте. Между проверкой и удалением
- * задача не может появиться в индексе. Ошибка проверки — «жива»: безопаснее не
- * удалить сироту, чем удалить живую.
+ * Two steps. A snapshot of the indexes (without huge sorted sets) rules out live jobs
+ * without a command per job: a queue may hold a million jobs, and orphans are a handful.
+ * Candidates are checked and deleted by ONE script per hash: type, nested
+ * queue, lock, all indexes, shape and age by `timestamp`, a deferred deduplication
+ * job — and deletion in the same script. Between the check and the deletion
+ * the job cannot appear in an index. A check error means "alive": it is safer not to
+ * delete an orphan than to delete a live job.
  *
- * Расписание — у вызывающего (`@Cron`, setInterval): библиотека не зависит от
- * Nest. Одновременные `run()` одного экземпляра — один прогон (второй вызов
- * получает тот же отчёт); между репликами — `runLockKey`.
+ * Scheduling is the caller's (`@Cron`, setInterval): the library does not depend on
+ * Nest. Concurrent `run()` calls on one instance are one run (the second call
+ * gets the same report); across replicas — `runLockKey`.
  */
 export class OrphanedJobsCleanup {
   private readonly _max: number;
@@ -96,43 +96,43 @@ export class OrphanedJobsCleanup {
   private readonly _scripts: ScriptRunner;
 
   /**
-   * Хэш без `timestamp` → когда впервые увиден сиротой (только с
-   * `deleteUntimestamped`). Память процесса, а не Redis: свои ключи в
-   * пространстве очереди сами стали бы кандидатами. Рестарт лишь откладывает
-   * удаление.
+   * Hash without `timestamp` → when it was first seen as an orphan (only with
+   * `deleteUntimestamped`). Process memory, not Redis: our own keys in the
+   * queue's key space would themselves become candidates. A restart only postpones
+   * the deletion.
    */
   private readonly _untimestampedSince = new Map<string, number>();
 
   /**
-   * Место SCAN, на котором прогон остановился по потолку, — по узлу и очереди.
-   * Следующий прогон продолжает с него, а не с нуля: иначе каждый прогон
-   * смотрел бы одни и те же первые ключи, и сироты дальше по курсору не
-   * убирались бы никогда. Узел — сам объект клиента: узел, выпавший из
-   * `scanClients` после failover, уносит свои курсоры, а курсор одного узла не
-   * применяется к другому.
+   * The SCAN position at which a run stopped on a cap, per node and queue.
+   * The next run continues from it instead of from zero: otherwise every run
+   * would look at the same first keys, and orphans further along the cursor would
+   * never be cleaned up. The node is the client object itself: a node that dropped out of
+   * `scanClients` after a failover takes its cursors with it, and one node's cursor is not
+   * applied to another.
    */
   private readonly _cursors = new WeakMap<CleanupScanner, Map<string, CursorState>>();
 
   /**
-   * Очереди, которые узел уже прошёл до конца в ТЕКУЩЕМ цикле обхода. Прогон,
-   * оборванный потолком на втором узле, начинал следующий с первого узла с нуля
-   * (его курсор удалён как пройденный), снова упирался в тот же потолок — и до
-   * последних узлов кластера не доходил никогда. Пройденный узел пропускается,
-   * пока цикл не завершат все узлы списка.
+   * Queues the node has already walked to the end in the CURRENT walk cycle. A run
+   * cut off by a cap on the second node started the next one from the first node at zero
+   * (its cursor was removed as finished), hit the same cap again — and never reached
+   * the last nodes of the cluster. A finished node is skipped
+   * until all nodes in the list complete the cycle.
    */
   private readonly _finished = new WeakMap<CleanupScanner, Set<string>>();
 
   /**
-   * Кандидаты, собранные прогоном и не проверенные до потолка времени, — по
-   * очереди. Курсор SCAN их уже перешагнул: без переноса они ждали бы
-   * следующего полного цикла обхода. Не больше кандидатов одного прогона;
-   * следующий прогон проверяет их первыми — тем же скриптом, что проверяет все
-   * индексы и лок в момент удаления, так что ожившая за это время задача
-   * остаётся.
+   * Candidates collected by a run and not checked before the time cap, per
+   * queue. The SCAN cursor has already stepped past them: without carrying them over they would wait for
+   * the next full walk cycle. No more than one run's candidates;
+   * the next run checks them first — with the same script that checks all
+   * indexes and the lock at the moment of deletion, so a job that came alive in the meantime
+   * stays.
    */
   private readonly _pending = new Map<string, string[]>();
 
-  /** С какой очереди начать следующий прогон: с той, где остановился прошлый. */
+  /** Which queue the next run starts with: the one where the previous run stopped. */
   private _resumeQueue = 0;
 
   private readonly _maxSnapshotList: number;
@@ -143,23 +143,23 @@ export class OrphanedJobsCleanup {
     private readonly _redis: CleanupRedis,
     private readonly _options: OrphanedJobsCleanupOptions,
   ) {
-    // Пустой список очередей — запрет, а не «чистить всё»: шаблон `:*` от
-    // пустого префикса прошёлся бы по всему Redis.
+    // An empty queue list is a refusal, not "clean everything": the pattern `:*` from
+    // an empty prefix would walk all of Redis.
     if (
       _options.queuePrefixes.length === 0 ||
       _options.queuePrefixes.some((prefix) => prefix.trim() === '')
     ) {
-      throw new Error('OrphanedJobsCleanup: список префиксов очередей пуст или содержит пустой префикс');
+      throw new Error('OrphanedJobsCleanup: the queue prefix list is empty or contains an empty prefix');
     }
-    // keyPrefix клиента ioredis не получают ключи, которые скрипт собирает сам
-    // (de:, dn:, <P>:meta): уборка читала бы и удаляла не те ключи. BullMQ сама
-    // keyPrefix не поддерживает — пространство задаёт префикс очереди.
+    // An ioredis client keyPrefix is not applied to keys the script builds itself
+    // (de:, dn:, <P>:meta): the cleanup would read and delete the wrong keys. BullMQ itself
+    // does not support keyPrefix — the key space is set by the queue prefix.
     if (clientKeyPrefix(_redis) !== '') {
       throw new Error(
-        `OrphanedJobsCleanup: у клиента keyPrefix «${clientKeyPrefix(_redis)}» — ключи, собранные в скрипте, его не получат; задайте префикс очереди в queuePrefixes`,
+        `OrphanedJobsCleanup: the client has keyPrefix "${clientKeyPrefix(_redis)}" — keys built in the script do not get it; set the queue prefix in queuePrefixes`,
       );
     }
-    // Ноль в шаге страницы или батча — вечный цикл, а не «не читать»: проверка до первого прогона.
+    // Zero as a page or batch step is an endless loop, not "do not read": checked before the first run.
     this._max = positive('maxJobsPerRun', _options.maxJobsPerRun ?? CLEANUP_DEFAULTS.MAX_JOBS_PER_RUN);
     this._maxKeys = positive(
       'maxScannedKeysPerRun',
@@ -173,8 +173,8 @@ export class OrphanedJobsCleanup {
       'maxSnapshotZsetSize',
       _options.maxSnapshotZsetSize ?? CLEANUP_DEFAULTS.MAX_SNAPSHOT_ZSET_SIZE,
     );
-    // Ноль здесь — отказ, а не «без потолка»: `LPOS … MAXLEN 0` Redis понимает
-    // как проход всего списка, и настройка «0» молча значила бы обратное.
+    // Zero here is a refusal, not "no cap": Redis reads `LPOS … MAXLEN 0`
+    // as a walk of the whole list, and the setting "0" would silently mean the opposite.
     this._maxListScan = positive('maxListScan', _options.maxListScan ?? CLEANUP_DEFAULTS.MAX_LIST_SCAN);
     this._maxListWork = positive(
       'maxListWorkPerBatch',
@@ -189,16 +189,16 @@ export class OrphanedJobsCleanup {
     this._deleteUntimestamped = _options.deleteUntimestamped === true;
     this._now = _options.now ?? Date.now;
     this._scripts = new ScriptRunner(_redis);
-    // Пустой список узлов — запрет, как и пустой список очередей: обход «ничего»
-    // отвечал бы «сирот нет» неотличимо от исправной работы.
+    // An empty node list is a refusal, like an empty queue list: a walk over "nothing"
+    // would answer "no orphans", indistinguishable from correct operation.
     if (Array.isArray(_options.scanClients) && _options.scanClients.length === 0) {
-      throw new Error('OrphanedJobsCleanup: scanClients пуст — обходить нечем');
+      throw new Error('OrphanedJobsCleanup: scanClients is empty — nothing to walk');
     }
     if (_options.scanClients === undefined && (_redis as { isCluster?: unknown }).isCluster === true) {
-      // Бесключевой SCAN клиент кластера шлёт на случайный узел: «сирот нет»
-      // означало бы «обошли один узел из N».
+      // A cluster client sends a keyless SCAN to a random node: "no orphans"
+      // would mean "walked one node out of N".
       throw new Error(
-        'OrphanedJobsCleanup: клиент Redis Cluster без scanClients — обход шёл бы по одному узлу',
+        'OrphanedJobsCleanup: a Redis Cluster client without scanClients — the walk would cover one node',
       );
     }
     this._maxSnapshotList = positive(
@@ -207,20 +207,20 @@ export class OrphanedJobsCleanup {
     );
     if (this._maxSnapshotList !== Number.POSITIVE_INFINITY && typeof _redis.llen !== 'function') {
       throw new Error(
-        'OrphanedJobsCleanup: потолок снимка списков (maxSnapshotListSize, по умолчанию конечный) требует llen у клиента',
+        'OrphanedJobsCleanup: the list snapshot cap (maxSnapshotListSize, finite by default) requires llen on the client',
       );
     }
     if (_options.runLockKey !== undefined && _options.runLockKey.trim() === '') {
-      throw new Error('OrphanedJobsCleanup: runLockKey пуст');
+      throw new Error('OrphanedJobsCleanup: runLockKey is empty');
     }
     if (_options.runLockKey !== undefined && !Number.isFinite(this._maxRunMs)) {
       throw new Error(
-        'OrphanedJobsCleanup: лок прогона требует конечный maxRunMs — из него выводится срок лока',
+        'OrphanedJobsCleanup: the run lock requires a finite maxRunMs — the lock duration is derived from it',
       );
     }
   }
 
-  /** Прогон уборки. Вызов во время идущего прогона того же экземпляра получает его отчёт. */
+  /** A cleanup run. A call during a run in progress on the same instance gets that run's report. */
   public run(): Promise<CleanupReport> {
     if (this._inFlight === null) {
       this._inFlight = this._run().finally(() => {
@@ -230,7 +230,7 @@ export class OrphanedJobsCleanup {
     return this._inFlight;
   }
 
-  /** Хэш задачи очереди? Служебные ключи, пер-задачные хвосты и вложенные пространства — нет. */
+  /** A job hash of the queue? Internal keys, per-job tails and nested key spaces are not. */
   public static isJobKeySuffix(suffix: string): boolean {
     return (
       suffix !== '' &&
@@ -262,7 +262,7 @@ export class OrphanedJobsCleanup {
     };
     const lock = await this._takeLock();
     if (lock === false) {
-      this._options.logger?.log('[OrphanCleanup] лок прогона занят другим прогоном — пропуск');
+      this._options.logger?.log('[OrphanCleanup] the run lock is held by another run — skipping');
       return this._report(state, startedAt, true);
     }
     try {
@@ -274,15 +274,15 @@ export class OrphanedJobsCleanup {
         const prefix = prefixes[index] as string;
         await this._cleanupQueue(prefix, scanners, state, startedAt);
         if (state.truncatedBy !== null) {
-          // Следующий прогон начнёт с этой очереди и её сохранённого курсора.
+          // The next run starts with this queue and its saved cursor.
           this._resumeQueue = index;
           break;
         }
       }
       if (state.truncatedBy === null) {
         this._resumeQueue = 0;
-        // Полный обход: хэш без timestamp, не увиденный сиротой, исчез или ожил —
-        // его наблюдение забывается, и память не растёт.
+        // A full walk: a hash without timestamp that was not seen as an orphan has disappeared or come alive —
+        // its observation is forgotten, and memory does not grow.
         for (const key of this._untimestampedSince.keys()) {
           if (!state.untimestampedSeen.has(key)) {
             this._untimestampedSince.delete(key);
@@ -306,7 +306,7 @@ export class OrphanedJobsCleanup {
     }
     const scanners = typeof configured === 'function' ? await configured() : configured;
     if (scanners.length === 0) {
-      throw new Error('OrphanedJobsCleanup: scanClients вернул пустой список — обходить нечем');
+      throw new Error('OrphanedJobsCleanup: scanClients returned an empty list — nothing to walk');
     }
     return scanners;
   }
@@ -335,8 +335,8 @@ export class OrphanedJobsCleanup {
     state: RunState,
     startedAt: number,
   ): Promise<void> {
-    // Версия BullMQ — до всего остального: незнакомую раскладку ключей уборка
-    // не трогает вовсе (ни снимка, ни SCAN). Нет версии — тоже отказ.
+    // The BullMQ version comes before everything else: the cleanup does not touch an unfamiliar key layout
+    // at all (neither snapshot nor SCAN). No version is a refusal too.
     let raw: unknown;
     try {
       raw = await this._scripts.eval(
@@ -346,13 +346,13 @@ export class OrphanedJobsCleanup {
         BULLMQ_SUPPORTED_VERSIONS.META_FIELD,
       );
     } catch (error) {
-      // `meta` не хэш (WRONGTYPE) или Redis отказал: эта очередь не убирается,
-      // а остальные — да. Исключение уронило бы весь прогон, и очереди после
-      // этой не убирались бы никогда.
+      // `meta` is not a hash (WRONGTYPE) or Redis refused: this queue is not cleaned,
+      // the others are. An exception would fail the whole run, and the queues after
+      // this one would never be cleaned.
       state.unsupported.push({
         prefix,
         version: null,
-        reason: `meta очереди не читается: ${errorText(error)}`,
+        reason: `queue meta is unreadable: ${errorText(error)}`,
       });
       return;
     }
@@ -361,29 +361,29 @@ export class OrphanedJobsCleanup {
       state.unsupported.push({ prefix, version: typeof raw === 'string' ? raw : null, reason });
       return;
     }
-    // Снимок индексов — ДО обхода хэшей: хэш и запись в индексе создаются
-    // атомарно одним Lua-скриптом BullMQ, значит задача, чей хэш нашёл SCAN,
-    // в момент снимка уже была в каком-то индексе.
+    // The index snapshot comes BEFORE the hash walk: a hash and its index entry are created
+    // atomically by one BullMQ Lua script, so a job whose hash SCAN found
+    // was already in some index at the moment of the snapshot.
     let snapshot: Awaited<ReturnType<OrphanedJobsCleanup['_snapshot']>>;
     try {
       snapshot = await this._snapshot(prefix, state, startedAt);
     } catch (error) {
-      // Индекс не своего типа (WRONGTYPE) или отказ Redis: без снимка кандидатов
-      // не отличить от живых — очередь не убирается, остальные убираются.
+      // An index of the wrong type (WRONGTYPE) or a Redis refusal: without a snapshot candidates
+      // cannot be told from live jobs — the queue is not cleaned, the others are.
       state.unsupported.push({
         prefix,
         version: typeof raw === 'string' ? raw : null,
-        reason: `индексы очереди не читаются: ${errorText(error)}`,
+        reason: `queue indexes are unreadable: ${errorText(error)}`,
       });
       return;
     }
     if (snapshot === null) {
-      // Снимок не собран (время вышло, список больше потолка): без него
-      // кандидатов не отличить от живых задач — очередь в этом прогоне не трогается.
+      // The snapshot was not collected (time ran out, a list is above the cap): without it
+      // candidates cannot be told from live jobs — the queue is not touched in this run.
       return;
     }
-    // SCAN может вернуть ключ повторно, а узлы кластера — нет, но дубль из
-    // одного узла считался бы дважды и проверялся бы дважды.
+    // SCAN may return a key again (cluster nodes do not share keys), but a duplicate from
+    // one node would be counted twice and checked twice.
     const seen = new Set<string>();
     const candidates: string[] = [];
     for (const jobId of this._pending.get(prefix) ?? []) {
@@ -393,11 +393,11 @@ export class OrphanedJobsCleanup {
       }
     }
     this._pending.delete(prefix);
-    // Префиксы возможных вложенных очередей: ключи `<prefix>:<P>:meta` и `<prefix>:<P>:id`.
+    // Prefixes of possible nested queues: keys `<prefix>:<P>:meta` and `<prefix>:<P>:id`.
     const nestedSuspects = new Set<string>();
     const pattern = `${escapeGlob(prefix)}:*`;
     if (scanners.every((scanner) => this._finished.get(scanner)?.has(prefix) === true)) {
-      // Все узлы списка прошли цикл — следующий начинается с нуля на каждом.
+      // All nodes in the list finished the cycle — the next one starts from zero on each.
       for (const scanner of scanners) {
         this._finished.get(scanner)?.delete(prefix);
       }
@@ -410,7 +410,7 @@ export class OrphanedJobsCleanup {
       const cursors = this._cursorsOf(scanner);
       const saved = cursors.get(prefix);
       let cursor = saved?.cursor ?? SCAN_CURSOR_START;
-      // Ключи порции, на которой прошлый прогон остановился, уже просмотренные.
+      // Keys of the page where the previous run stopped that were already looked at.
       let done: ReadonlySet<string> = new Set(saved?.done ?? []);
       do {
         if (this._timeIsUp(startedAt)) {
@@ -430,7 +430,7 @@ export class OrphanedJobsCleanup {
           if (state.scanned >= this._max || state.keys >= this._maxKeys) {
             state.truncatedBy =
               state.scanned >= this._max ? CLEANUP_STOP_REASON.jobs : CLEANUP_STOP_REASON.keys;
-            // С этой порции, без её просмотренных ключей: просмотренное не повторяется, непросмотренное не теряется.
+            // From this page, without its already-seen keys: what was seen is not repeated, what was not is not lost.
             cursors.set(prefix, { cursor: current, done: handled });
             break scanning;
           }
@@ -453,25 +453,25 @@ export class OrphanedJobsCleanup {
         done = new Set();
         await yieldToEventLoop();
       } while (cursor !== SCAN_CURSOR_START);
-      // Узел обойдён до конца: в этом цикле он больше не обходится, в следующем — с нуля.
+      // The node is walked to the end: it is not walked again in this cycle, in the next one it starts from zero.
       cursors.delete(prefix);
       finished.add(prefix);
     }
     const nested = await this._nestedQueues(nestedSuspects);
     if (nested.length > 0) {
-      // Задачи вложенной очереди по индексам этой не отличить от сирот: до
-      // того, как её уберут из пространства, эта очередь не убирается вовсе.
+      // Jobs of a nested queue cannot be told from orphans by this queue's indexes: until
+      // it is moved out of the key space, this queue is not cleaned at all.
       state.unsupported.push({
         prefix,
         version: raw as string,
-        reason: `внутри пространства очереди — другие очереди BullMQ (префикс вложен): ${nested.join(', ')}`,
+        reason: `the queue key space contains other BullMQ queues (nested prefix): ${nested.join(', ')}`,
       });
       return;
     }
     await this._verifyAndDelete(prefix, candidates, snapshot.listLength, state, startedAt);
   }
 
-  /** Какие из подозреваемых префиксов — очереди BullMQ (признаки — `BULLMQ_KEYS.NESTED_QUEUE_*`). */
+  /** Which of the suspected prefixes are BullMQ queues (markers — `BULLMQ_KEYS.NESTED_QUEUE_*`). */
   private async _nestedQueues(suspects: ReadonlySet<string>): Promise<string[]> {
     const found: string[] = [];
     for (const suspect of suspects) {
@@ -489,10 +489,10 @@ export class OrphanedJobsCleanup {
   }
 
   /**
-   * jobId из индексов очереди: постранично, каждый индекс читается один раз.
-   * Sorted set больше `maxSnapshotZsetSize` не читается — его задачи станут
-   * кандидатами и проверятся ZSCORE в скрипте удаления. `listLength` — сколько
-   * id прочитано из списков: из него выводится батч удаления.
+   * jobIds from the queue indexes: page by page, each index is read once.
+   * A sorted set larger than `maxSnapshotZsetSize` is not read — its jobs become
+   * candidates and are checked by ZSCORE in the delete script. `listLength` is how many
+   * ids were read from lists: the delete batch is derived from it.
    */
   private async _snapshot(
     prefix: string,
@@ -508,8 +508,8 @@ export class OrphanedJobsCleanup {
     ) => {
       for (let start = 0; ; start += this._page) {
         if (this._timeIsUp(startedAt)) {
-          // Потолок длительности действует и на снимок: огромный индекс иначе
-          // читался бы дольше лока прогона, и стартовал бы параллельный.
+          // The duration cap applies to the snapshot as well: a huge index would otherwise
+          // be read for longer than the run lock, and a parallel run would start.
           timedOut = true;
           return;
         }
@@ -556,10 +556,10 @@ export class OrphanedJobsCleanup {
   }
 
   /**
-   * Проверка и удаление кандидатов: скрипт на хэш, скрипты батча — одним
-   * пайплайном по SHA. Батч не больше `batchSize` и такой, чтобы «кандидатов ×
-   * длина списков» не превышало `maxListWorkPerBatch`: пайплайн Redis исполняет
-   * подряд, и сироты при длинном `wait` иначе держали бы его секундами.
+   * Checking and deleting candidates: one script per hash, the batch's scripts in one
+   * pipeline by SHA. A batch is no larger than `batchSize` and such that "candidates ×
+   * list length" does not exceed `maxListWorkPerBatch`: Redis executes a pipeline
+   * sequentially, and orphans with a long `wait` would otherwise hold it for seconds.
    */
   private async _verifyAndDelete(
     prefix: string,
@@ -568,8 +568,8 @@ export class OrphanedJobsCleanup {
     state: RunState,
     startedAt: number,
   ): Promise<void> {
-    // Списки — последними: LPOS отсутствующего id проходит список целиком, а
-    // задача, найденная ZSCORE/SISMEMBER, до списков не доходит.
+    // Lists go last: LPOS of a missing id walks the whole list, and a
+    // job found by ZSCORE/SISMEMBER never reaches the lists.
     const indexKeys = [
       ...BULLMQ_KEYS.ZSET_STATUSES,
       ...BULLMQ_KEYS.SET_STATUSES,
@@ -586,7 +586,7 @@ export class OrphanedJobsCleanup {
     for (let start = 0; start < jobIds.length; start += batchSize) {
       if (this._timeIsUp(startedAt)) {
         state.truncatedBy = CLEANUP_STOP_REASON.time;
-        // Курсор их уже перешагнул — проверит следующий прогон.
+        // The cursor has already stepped past them — the next run checks them.
         this._pending.set(prefix, jobIds.slice(start));
         return;
       }
@@ -616,7 +616,7 @@ export class OrphanedJobsCleanup {
       for (const [index, jobId] of batch.entries()) {
         const reply = replies[index] as [Error | null, unknown];
         if (reply[0] !== null) {
-          // Ошибка команды — «не смогли проверить»: не удалено и не «жива».
+          // A command error means "could not check": not deleted and not "alive".
           this._keep(state, 'errors', `${prefix}:${jobId}`);
           continue;
         }
@@ -639,8 +639,8 @@ export class OrphanedJobsCleanup {
       this._keep(state, 'untimestamped', key);
       return;
     }
-    // Любой другой ответ — хэш больше не «сирота без timestamp» (удалён, ожил,
-    // исчез): прежнее наблюдение не должно разрешить удаление его преемника.
+    // Any other reply means the hash is no longer an "orphan without timestamp" (deleted, came alive,
+    // disappeared): the earlier observation must not allow deleting its successor.
     this._untimestampedSince.delete(key);
     if (verdict === ORPHAN_VERDICT.deleted || verdict === ORPHAN_VERDICT.wouldDelete) {
       state.orphans++;
@@ -651,11 +651,11 @@ export class OrphanedJobsCleanup {
         state.orphanKeys.push(key);
       }
       this._options.logger?.debug?.(
-        `[OrphanCleanup] ${verdict === ORPHAN_VERDICT.deleted ? 'удалена' : 'dryRun: удалили бы'} ${key}`,
+        `[OrphanCleanup] ${verdict === ORPHAN_VERDICT.deleted ? 'deleted' : 'dryRun: would delete'} ${key}`,
       );
       return;
     }
-    // Незнакомый ответ — «не смогли определить», то есть не удалено и не «жива».
+    // An unfamiliar reply means "could not determine", that is, not deleted and not "alive".
     this._keep(state, KEPT_BY_VERDICT[verdict] ?? 'errors', key);
   }
 
@@ -667,7 +667,7 @@ export class OrphanedJobsCleanup {
     }
   }
 
-  /** `null` — лок не настроен, `false` — занят другим прогоном, строка — токен своего лока. */
+  /** `null` — no lock configured, `false` — held by another run, a string — the token of our own lock. */
   private async _takeLock(): Promise<string | null | false> {
     const key = this._options.runLockKey;
     if (key === undefined) {
@@ -688,8 +688,10 @@ export class OrphanedJobsCleanup {
     try {
       await this._scripts.eval(CLEANUP_SCRIPTS.releaseRunLock, 1, this._options.runLockKey as string, token);
     } catch (error) {
-      // Не снятый лок истечёт по сроку; отказ снятия не должен прятать отчёт прогона.
-      this._options.logger?.warn(`[OrphanCleanup] лок прогона не снят (истечёт сам): ${errorText(error)}`);
+      // A lock that was not released expires by its TTL; a release failure must not hide the run report.
+      this._options.logger?.warn(
+        `[OrphanCleanup] the run lock was not released (it will expire): ${errorText(error)}`,
+      );
     }
   }
 
@@ -729,21 +731,23 @@ export class OrphanedJobsCleanup {
         ` ms=${report.durationMs}`,
     );
     if (report.truncatedBy !== null) {
-      logger.warn(`[OrphanCleanup] обход прерван потолком «${report.truncatedBy}»: просмотрено не всё`);
+      logger.warn(
+        `[OrphanCleanup] the walk was cut off by the cap "${report.truncatedBy}": not everything was looked at`,
+      );
     }
     if (kept.errors + kept.unverifiable + kept.unknownAge > 0) {
       logger.warn(
-        `[OrphanCleanup] не проверены и оставлены: errors=${kept.errors} unverifiable=${kept.unverifiable}` +
+        `[OrphanCleanup] not checked and kept: errors=${kept.errors} unverifiable=${kept.unverifiable}` +
           ` unknownAge=${kept.unknownAge}`,
       );
     }
     for (const queue of report.unsupportedQueues) {
-      logger.warn(`[OrphanCleanup] очередь ${queue.prefix} не убиралась: ${queue.reason}`);
+      logger.warn(`[OrphanCleanup] queue ${queue.prefix} was not cleaned: ${queue.reason}`);
     }
     if (report.unsnapshottedIndexes.length > 0) {
       logger.warn(
-        `[OrphanCleanup] индексы больше потолка снимка: ${report.unsnapshottedIndexes.join(', ')}` +
-          ' (sorted set — задачи проверены поштучно, список — очередь не убиралась)',
+        `[OrphanCleanup] indexes above the snapshot cap: ${report.unsnapshottedIndexes.join(', ')}` +
+          ' (sorted set — jobs checked one by one, list — the queue was not cleaned)',
       );
     }
   }
@@ -751,14 +755,16 @@ export class OrphanedJobsCleanup {
 
 function positive(name: string, value: number): number {
   if (!(value === Number.POSITIVE_INFINITY || (Number.isInteger(value) && value > 0))) {
-    throw new Error(`OrphanedJobsCleanup: ${name} — целое больше нуля или Infinity, получено ${value}`);
+    throw new Error(
+      `OrphanedJobsCleanup: ${name} must be an integer greater than zero or Infinity, got ${value}`,
+    );
   }
   return value;
 }
 
 function nonNegative(name: string, value: number): number {
   if (!(value === Number.POSITIVE_INFINITY || (Number.isInteger(value) && value >= 0))) {
-    throw new Error(`OrphanedJobsCleanup: ${name} — целое ≥ 0 или Infinity, получено ${value}`);
+    throw new Error(`OrphanedJobsCleanup: ${name} must be an integer ≥ 0 or Infinity, got ${value}`);
   }
   return value;
 }

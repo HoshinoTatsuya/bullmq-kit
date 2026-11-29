@@ -1,9 +1,9 @@
 /**
- * Хэш-тег ключа по правилу Redis Cluster: от ПЕРВОЙ `{` до первой `}` после
- * неё; пусто между ними или `}` нет — тега нет, и хэшируется весь ключ.
- * Поэтому `app{}{t}` и `{}x{t}` тега не несут, хотя `{t}` в них есть: регулярка
- * «есть непустое `{…}`» принимала их, а Redis клал бы ключи групп в разные
- * слоты — `CROSSSLOT` на первом `acquireMany` в проде.
+ * The key hash tag by the Redis Cluster rule: from the FIRST `{` to the first `}` after
+ * it; empty between them or no `}` — no tag, and the whole key is hashed.
+ * So `app{}{t}` and `{}x{t}` carry no tag even though they contain `{t}`: the regex
+ * "there is a non-empty `{…}`" accepted them, while Redis would put the group keys in different
+ * slots — `CROSSSLOT` on the first `acquireMany` in production.
  */
 export function redisHashTag(key: string): string | null {
   const open = key.indexOf('{');

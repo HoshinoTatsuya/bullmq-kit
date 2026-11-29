@@ -7,15 +7,15 @@ import { GroupConcurrency } from '../group-concurrency/group-concurrency';
 import { acquireOrDelay } from './acquire-or-delay';
 
 /**
- * На НАСТОЯЩЕМ BullMQ и Redis: что задача действительно уходит в delayed (а не
- * в failed), просыпается к сроку слота и попытку не тратит, — знает только сам
- * Worker. Адрес — REDIS_TEST_URL; без него набор пропускается, и
- * jest-assert-no-skipped валит прогон.
+ * On REAL BullMQ and Redis: that the job really goes to delayed (not
+ * to failed), wakes up by the slot TTL and does not spend an attempt is known only to the
+ * Worker itself. The address is REDIS_TEST_URL; without it the suite is skipped, and
+ * jest-assert-no-skipped fails the run.
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
-describeRedis('acquireOrDelay на BullMQ [нужен REDIS_TEST_URL]', () => {
+describeRedis('acquireOrDelay on BullMQ [needs REDIS_TEST_URL]', () => {
   let redis: Redis;
 
   beforeAll(() => {
@@ -31,12 +31,12 @@ describeRedis('acquireOrDelay на BullMQ [нужен REDIS_TEST_URL]', () => {
   };
 
   /**
-   * Подсказка — худший случай (срок слота 60 с), а слот освобождается раньше:
-   * держатель снял его через ~0.5 с. Задача просыпается по экспоненте от
-   * `minDelayMs`, а не по подсказке, и выполняется вскоре после освобождения.
-   * Прежде первая отсрочка равнялась подсказке — задача ждала бы 60 с.
+   * The hint is the worst case (a slot TTL of 60 s), while the slot frees up earlier:
+   * the holder released it after ~0.5 s. The job wakes up exponentially from
+   * `minDelayMs`, not by the hint, and runs soon after the release.
+   * Previously the first postponement equalled the hint — the job would have waited 60 s.
    */
-  it('слот освободился раньше подсказки: задача просыпается по экспоненте от minDelayMs и выполняется, не тратя попытку', async () => {
+  it('the slot freed up before the hint: the job wakes up exponentially from minDelayMs and runs without spending an attempt', async () => {
     const name = `q-${randomUUID()}`;
     const queue = new Queue(name, { connection: connection() });
     const slots = new GroupConcurrency(redis, { prefix: `gc-${randomUUID()}` });
@@ -49,7 +49,7 @@ describeRedis('acquireOrDelay на BullMQ [нужен REDIS_TEST_URL]', () => {
     const worker = new Worker(
       name,
       async (job, token) => {
-        // Задача — с записью задержки каждой отсрочки: момент пробуждения минус «сейчас» помощника.
+        // A job recording the delay of each postponement: the wake-up time minus the helper's "now".
         const recorded = {
           timestamp: job.timestamp,
           attemptsStarted: job.attemptsStarted,
@@ -91,7 +91,7 @@ describeRedis('acquireOrDelay на BullMQ [нужен REDIS_TEST_URL]', () => {
       for (let i = 0; i < 200 && delays.length < 2; i++) {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      // Задержки — 100 и 200 мс (экспонента по числу отсрочек), подсказка при этом — весь срок слота.
+      // The delays are 100 and 200 ms (exponential by the number of postponements), while the hint is the whole slot TTL.
       expect(delays.slice(0, 2)).toEqual([100, 200]);
       expect(hints[0]).toBeGreaterThan(50_000);
 

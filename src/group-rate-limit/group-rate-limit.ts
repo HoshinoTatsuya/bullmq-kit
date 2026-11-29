@@ -6,16 +6,16 @@ import type { Rate } from './rate.type';
 import { RATE_LIMIT_SCRIPTS } from './rate-limit-scripts.constant';
 
 /**
- * Темп на группу: «не больше N за интервал на арендатора/хост», общий для всех
- * реплик (ведро токенов в Redis, время сервера). Внешние API ограничивают
- * ТЕМП, а не параллельность: потолок одновременных задач (`GroupConcurrency`)
- * пропустил бы сотню коротких запросов в секунду при потолке 3.
+ * A rate per group: "no more than N per interval per tenant/host", shared by all
+ * replicas (a token bucket in Redis, server time). External APIs limit the
+ * RATE, not the concurrency: a cap on concurrent jobs (`GroupConcurrency`)
+ * would let through a hundred short requests per second with a cap of 3.
  *
- * Ответ — тот же `AcquireResult`, что у захвата слота, и поэтому годится
- * `acquireOrDelay` как есть. Подсказка здесь ТОЧНАЯ (`exact: true`): через
- * столько мс токен будет — если его не возьмёт другой; `acquireOrDelay`
- * откладывает задачу ровно на неё, а не по экспоненте.
- * Взятый токен не возвращается: темп — про начатые операции, а не про идущие.
+ * The answer is the same `AcquireResult` as for a slot acquire, so
+ * `acquireOrDelay` works as is. The hint here is EXACT (`exact: true`): after
+ * that many ms a token will be there — unless someone else takes it; `acquireOrDelay`
+ * postpones the job by exactly that, not exponentially.
+ * A taken token is not returned: the rate is about started operations, not running ones.
  */
 export class GroupRateLimit {
   public constructor(
@@ -23,24 +23,24 @@ export class GroupRateLimit {
     private readonly _options: GroupRateLimitOptions,
   ) {
     if (_options.prefix.trim() === '') {
-      throw new Error('prefix пуст: ключи ведер совпали бы с чужими');
+      throw new Error('prefix is empty: bucket keys would collide with others');
     }
   }
 
-  /** Взять `cost` токенов группы (по умолчанию один). */
+  /** Take `cost` tokens of the group (one by default). */
   public async take(group: string, rate: Rate, cost = 1): Promise<AcquireResult & { readonly exact: true }> {
     if (group.trim() === '') {
-      throw new Error('группа пуста');
+      throw new Error('the group is empty');
     }
     if (!Number.isInteger(rate.limit) || rate.limit <= 0) {
-      throw new Error(`limit — целое больше нуля, получено ${rate.limit}`);
+      throw new Error(`limit must be an integer greater than zero, got ${rate.limit}`);
     }
     if (!Number.isInteger(rate.intervalMs) || rate.intervalMs <= 0) {
-      throw new Error(`intervalMs — целое больше нуля, получено ${rate.intervalMs}`);
+      throw new Error(`intervalMs must be an integer greater than zero, got ${rate.intervalMs}`);
     }
     if (!Number.isInteger(cost) || cost <= 0 || cost > rate.limit) {
-      // Больше ёмкости ведро не наберёт никогда: ждать было бы вечно.
-      throw new Error(`cost — целое от 1 до limit (${rate.limit}), получено ${cost}`);
+      // The bucket never fills above its capacity: the wait would be forever.
+      throw new Error(`cost must be an integer from 1 to limit (${rate.limit}), got ${cost}`);
     }
     const reply = await this._redis.eval(
       RATE_LIMIT_SCRIPTS.take,
@@ -51,7 +51,7 @@ export class GroupRateLimit {
       cost,
     );
     if (!Array.isArray(reply) || reply.length !== 3) {
-      throw new Error(`неожиданный ответ скрипта темпа: ${String(reply)}`);
+      throw new Error(`unexpected reply from the rate script: ${String(reply)}`);
     }
     const taken = Number(reply[0]) === 1;
     return {

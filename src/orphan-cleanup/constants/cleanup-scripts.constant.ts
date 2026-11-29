@@ -2,84 +2,84 @@ import { BULLMQ_KEYS as K } from './bullmq-keys.constant';
 import { IS_QUEUE_LUA } from './is-queue-lua.constant';
 import { ORPHAN_VERDICT as V } from './orphan-verdict.constant';
 
-/** Значения аргумента dryRun скрипта `checkAndDelete`. */
+/** Values of the dryRun argument of the `checkAndDelete` script. */
 export const DRY_RUN_ARG = { on: '1', off: '0' } as const;
 
-/** Значения аргумента «хэш без timestamp уже видели сиротой» скрипта `checkAndDelete`. */
+/** Values of the "hash without timestamp already seen as an orphan" argument of the `checkAndDelete` script. */
 export const UNTIMESTAMPED_ARG = { confirmed: '1', firstSight: '0' } as const;
 
 /**
- * Аргумент потолка LPOS скрипта `checkAndDelete`: `0` — без потолка (так же
- * `MAXLEN 0` понимает сам Redis), поэтому настройку `maxListScan` проверяет
- * конструктор (целое > 0 или Infinity), а Infinity передаётся этим значением.
+ * The LPOS cap argument of the `checkAndDelete` script: `0` means no cap (Redis itself
+ * reads `MAXLEN 0` the same way), so the `maxListScan` setting is checked by the
+ * constructor (an integer > 0 or Infinity), and Infinity is passed as this value.
  */
 export const LIST_SCAN_ARG = { unbounded: '0' } as const;
 
 /**
- * Скрипты Lua уборки. Ключи, известные заранее, — в `KEYS` (Redis Cluster
- * требует объявлять ключи, и все они — с префиксом очереди, то есть в слоте её
- * хэш-тега). Ключи дедупликации (`de:<id>`, `dn:<id>`) скрипт собирает сам из
- * префикса очереди и поля `deid`: id известен только внутри скрипта. Так же
- * делает сам BullMQ (removeDeduplicationKeyIfNeededOnRemoval.lua), и в
- * кластере BullMQ работает только с хэш-тегом в префиксе — те же ключи в том же
- * слоте.
+ * Cleanup Lua scripts. Keys known in advance go in `KEYS` (Redis Cluster
+ * requires declaring keys, and all of them carry the queue prefix, that is, live in the slot of its
+ * hash tag). Deduplication keys (`de:<id>`, `dn:<id>`) are built by the script itself from
+ * the queue prefix and the `deid` field: the id is known only inside the script. BullMQ itself
+ * does the same (removeDeduplicationKeyIfNeededOnRemoval.lua), and in a
+ * cluster BullMQ works only with a hash tag in the prefix — the same keys in the same
+ * slot.
  *
- * Проба на Redis 7.4 в режиме кластера (14.11.2026): необъявленный ключ ТОГО ЖЕ
- * слота скрипт читает и удаляет — и без shebang, и с `#!lua`; отказ («Script
- * attempted to access keys that do not hash to the same slot» или «non local
- * key») — только для ключа другого слота или чужого узла. Отказа «non declared
- * key» в Redis нет. Dragonfly необъявленные ключи по умолчанию отвергает, но
- * там и сам BullMQ требует `--default_lua_flags=allow-undeclared-keys`: его
- * скрипты собирают те же `de:`/`dn:` так же. Объявлять их заранее значило бы
- * лишний запрос `deid` на каждого кандидата ради окружения, где очередь и так
- * не работает.
+ * Probe on Redis 7.4 in cluster mode (14.11.2026): an undeclared key of THE SAME
+ * slot is read and deleted by the script — both without a shebang and with `#!lua`; a refusal ("Script
+ * attempted to access keys that do not hash to the same slot" or "non local
+ * key") happens only for a key of another slot or another node. Redis has no "non declared
+ * key" refusal. Dragonfly rejects undeclared keys by default, but
+ * there BullMQ itself requires `--default_lua_flags=allow-undeclared-keys`: its
+ * scripts build the same `de:`/`dn:` the same way. Declaring them in advance would mean
+ * an extra `deid` request per candidate for the sake of an environment where the queue does not
+ * work anyway.
  */
 export const CLEANUP_SCRIPTS = {
   /**
-   * Проверить и удалить ОДИН хэш атомарно: между проверкой и удалением задача
-   * не может появиться в индексе — скрипт не прерывается.
+   * Check and delete ONE hash atomically: between the check and the deletion the job
+   * cannot appear in an index — the script is not interrupted.
    *
-   * KEYS[1] — хэш задачи; KEYS[2 .. 1+I] — индексы статусов; KEYS[2+I ..] —
-   * хвосты, удаляемые вместе с хэшем (без `:lock`).
-   * ARGV: jobId, I, грейс мс, dryRun ('1'/'0'), префикс очереди с `:`,
-   * потолок LPOS (`0` — без потолка).
+   * KEYS[1] — the job hash; KEYS[2 .. 1+I] — status indexes; KEYS[2+I ..] —
+   * tails deleted together with the hash (without `:lock`).
+   * ARGV: jobId, I, grace ms, dryRun ('1'/'0'), queue prefix with `:`,
+   * LPOS cap (`0` means no cap).
    *
-   * Индексы приходят в порядке «сначала sorted set'ы и множества, списки
-   * последними»: ZSCORE и SISMEMBER — O(log N) и O(1), а LPOS отсутствующего id —
-   * проход всего списка (замер на Redis 7.4: 15 мс на миллион элементов, и всё
-   * это время Redis не отвечает никому). Задача из огромного `completed` вне
-   * снимка находится по ZSCORE и до списков не доходит. С потолком LPOS
-   * (`MAXLEN`) id, не найденный в первых N элементах списка длиннее N, — «не
-   * смогли проверить», а не «нет в списке»: хэш НЕ удаляется.
-   * Ответ — код из ORPHAN_VERDICT (коды и имена полей подставлены из констант,
-   * а не повторены литералами).
+   * Indexes arrive in the order "sorted sets and sets first, lists
+   * last": ZSCORE and SISMEMBER are O(log N) and O(1), while LPOS of a missing id is
+   * a walk of the whole list (measured on Redis 7.4: 15 ms per million elements, and all
+   * that time Redis answers nobody). A job from a huge `completed` outside the
+   * snapshot is found by ZSCORE and never reaches the lists. With an LPOS cap
+   * (`MAXLEN`) an id not found in the first N elements of a list longer than N means "could
+   * not check", not "not in the list": the hash is NOT deleted.
+   * The reply is a code from ORPHAN_VERDICT (codes and field names are substituted from constants,
+   * not repeated as literals).
    *
-   * Порядок проверок: тип → индексы → возраст → дедупликация. Индекс
-   * неожиданного типа — «не смогли проверить», то есть НЕ удалять: тип ключа
-   * статуса меняется между версиями BullMQ, и пропуск такого индекса значил бы
-   * «не проверяли, но удалили». Отсутствующий ключ индекса (`none`) — пустой индекс.
+   * Check order: type → indexes → age → deduplication. An index of an
+   * unexpected type means "could not check", that is, do NOT delete: the type of a status
+   * key changes between BullMQ versions, and skipping such an index would mean
+   * "did not check, but deleted". A missing index key (`none`) is an empty index.
    *
-   * Возраст — по `timestamp` против `TIME` сервера. Поле есть, но не число —
-   * возраст неизвестен: не удалять. Поля нет — обычно поздняя запись в
-   * удалённую задачу (storeJob.lua пишет `timestamp` тем же HMSET, что создаёт
-   * хэш), но так же выглядит и служебный хэш БУДУЩЕЙ версии BullMQ с именем,
-   * которого нет в списке служебных: удалить его — сломать очередь. Такой хэш
-   * удаляется только явной опцией и по второму наблюдению
-   * (ARGV[7] = UNTIMESTAMPED_ARG.confirmed выставляет вызывающий); по
-   * умолчанию — никогда.
+   * Age is by `timestamp` against the server `TIME`. The field exists but is not a number —
+   * the age is unknown: do not delete. No field — usually a late write into a
+   * deleted job (storeJob.lua writes `timestamp` in the same HMSET that creates the
+   * hash), but an internal hash of a FUTURE BullMQ version with a name
+   * missing from the internal list looks the same: deleting it would break the queue. Such a hash
+   * is deleted only with an explicit option and on the second observation
+   * (ARGV[7] = UNTIMESTAMPED_ARG.confirmed is set by the caller); by
+   * default — never.
    *
-   * Положительная форма: хэш с `timestamp` удаляется, только если в нём есть и
-   * поля `JOB_SHAPE_FIELDS` — их storeJob.lua пишет тем же HMSET.
+   * Positive shape: a hash with `timestamp` is deleted only if it also has the
+   * `JOB_SHAPE_FIELDS` fields — storeJob.lua writes them in the same HMSET.
    *
-   * Живой `:lock` — «под локом» (`locked`), до индексов: задачу держит воркер,
-   * и это O(1) рубеж независимо от того, успел ли переход попасть в индекс.
+   * A live `:lock` means "locked" (`locked`), before the indexes: a worker holds the job,
+   * and this is an O(1) barrier regardless of whether the transition made it into an index.
    *
-   * Вложенная очередь — ПЕРВОЙ проверкой: для каждого `:` в jobId префикс до
-   * него проверяется как очередь BullMQ (`nestedQueue` ниже — та же функция).
-   * Префикс BullMQ может содержать `:`, и ключ `<prefix>:x:<id>` очереди `x` с
-   * префиксом `<prefix>` по форме — сирота этой очереди с id `x:<id>`. Ключи
-   * `P:meta`/`P:id` собираются в скрипте, как и `de:`/`dn:` (см. выше): в
-   * кластере они в слоте хэш-тега префикса очереди.
+   * A nested queue is the FIRST check: for each `:` in the jobId the prefix before
+   * it is checked as a BullMQ queue (`nestedQueue` below is the same function).
+   * A BullMQ prefix may contain `:`, and the key `<prefix>:x:<id>` of queue `x` with
+   * prefix `<prefix>` has the shape of an orphan of this queue with id `x:<id>`. The keys
+   * `P:meta`/`P:id` are built in the script, like `de:`/`dn:` (see above): in a
+   * cluster they are in the slot of the queue prefix's hash tag.
    */
   checkAndDelete: `
 local jobKey = KEYS[1]
@@ -108,8 +108,8 @@ end
 if redis.call('EXISTS', jobKey .. ':${K.JOB_LOCK_SUFFIX}') == 1 then
   return ${V.locked}
 end
--- Список длиннее потолка, в начале которого id не нашёлся: членство не
--- проверено. Решение — после ВСЕХ индексов: id может найтись в следующем.
+-- A list longer than the cap, in whose head the id was not found: membership is not
+-- checked. The decision comes after ALL indexes: the id may be found in the next one.
 local listUnverified = false
 for i = 2, 1 + indexCount do
   local index = KEYS[i]
@@ -176,37 +176,37 @@ redis.call('DEL', jobKey)
 for i = 2 + indexCount, #KEYS do
   redis.call('DEL', KEYS[i])
 end
--- Ключ дедупликации, указывающий на удалённую сироту, иначе держал бы id
--- дедупликации навсегда (keepLastIfActive и режим без ttl ставят его без
--- срока): каждая новая задача с этим id молча «дедуплицировалась» бы в
--- несуществующую. Снимается так же, как при удалении задачи самим BullMQ, —
--- вместе с dn:<id>, который ждал завершения этой (никогда не завершимой) задачи.
+-- A deduplication key pointing at a deleted orphan would otherwise hold the deduplication id
+-- forever (keepLastIfActive and the mode without ttl set it without
+-- expiry): every new job with this id would silently be "deduplicated" into a
+-- non-existent one. It is removed the same way BullMQ itself does when deleting a job —
+-- together with dn:<id>, which was waiting for this (never-finishing) job to finish.
 if dedupKey and redis.call('GET', dedupKey) == jobId then
   redis.call('DEL', dedupKey, dedupNextKey)
 end
 return ${V.deleted}
 `,
   /**
-   * KEYS[1] — `P:meta` (только для маршрута в кластере: слот хэш-тега префикса).
-   * ARGV[1] — префикс `P` возможной вложенной очереди. Ответ: 1 — по `P` живёт
-   * очередь BullMQ (признаки — `BULLMQ_KEYS.NESTED_QUEUE_*`), 0 — нет. Та же
-   * функция, что в `checkAndDelete`.
+   * KEYS[1] — `P:meta` (only for routing in a cluster: the slot of the prefix's hash tag).
+   * ARGV[1] — prefix `P` of a possible nested queue. Reply: 1 — a BullMQ queue lives
+   * under `P` (markers — `BULLMQ_KEYS.NESTED_QUEUE_*`), 0 — none. The same
+   * function as in `checkAndDelete`.
    */
   nestedQueue: `${IS_QUEUE_LUA}
 return isQueue(ARGV[1]) and 1 or 0
 `,
-  /** KEYS[1] — `<очередь>:meta`. ARGV[1] — поле версии. Ответ — значение или nil. */
+  /** KEYS[1] — `<queue>:meta`. ARGV[1] — the version field. Reply — the value or nil. */
   readQueueVersion: `
 return redis.call('HGET', KEYS[1], ARGV[1])
 `,
-  /** KEYS[1] — лок прогона. ARGV: токен, срок мс. Ответ: 1 — взят, 0 — занят другим прогоном. */
+  /** KEYS[1] — the run lock. ARGV: token, TTL ms. Reply: 1 — taken, 0 — held by another run. */
   acquireRunLock: `
 if redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2], 'NX') then
   return 1
 end
 return 0
 `,
-  /** KEYS[1] — лок прогона. ARGV: токен. Снимается только СВОЙ: истёкший и взятый другим не трогается. */
+  /** KEYS[1] — the run lock. ARGV: token. Only OUR OWN lock is released: an expired one taken by another run is not touched. */
   releaseRunLock: `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])

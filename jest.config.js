@@ -1,15 +1,15 @@
 /**
- * Полный набор запускается ТОЛЬКО через `pnpm test` (jest-groups: группы
- * ≤300 тестов, ≤2 воркера, последовательно). Прямой `jest` — для одного-двух
- * файлов и тоже с --maxWorkers=2.
+ * The full suite is run ONLY via `pnpm test` (jest-groups: groups of
+ * ≤300 tests, ≤2 workers, sequentially). Plain `jest` is for one or two
+ * files, and also with --maxWorkers=2.
  */
 /**
- * `BULLMQ_UNDER_TEST=<псевдоним>` — тот же набор против другой поддерживаемой
- * BullMQ (псевдонимы в devDependencies: `bullmq-5`, `bullmq-oldest`,
- * `bullmq-6-oldest`): уборка знает раскладку ключей, и общий номер версии
- * пакета не должен прятать, какую BullMQ сломала очередная правка.
- * `IOREDIS_UNDER_TEST=ioredis-5` — так же для клиента: подмена действует на
- * весь граф модулей, включая ioredis внутри самой BullMQ 6 (у неё он peer).
+ * `BULLMQ_UNDER_TEST=<alias>` — the same suite against another supported
+ * BullMQ (aliases in devDependencies: `bullmq-5`, `bullmq-oldest`,
+ * `bullmq-6-oldest`): the cleanup knows the key layout, and a common package
+ * version number must not hide which BullMQ the latest change broke.
+ * `IOREDIS_UNDER_TEST=ioredis-5` — the same for the client: the substitution applies to
+ * the whole module graph, including ioredis inside BullMQ 6 itself (it is a peer there).
  */
 const bullmqUnderTest = process.env.BULLMQ_UNDER_TEST;
 const ioredisUnderTest = process.env.IOREDIS_UNDER_TEST;
@@ -23,12 +23,12 @@ module.exports = {
       : {}),
   },
   testEnvironment: 'node',
-  // Каждый тест обязан убрать за собой таймеры и соединения (см. файл).
+  // Every test must clean up its timers and connections (see the file).
   setupFilesAfterEnv: ['<rootDir>/src/testing/no-lingering-handles.setup.ts'],
   roots: ['<rootDir>/src'],
   testMatch: ['**/*.spec.ts'],
-  // Спеки на Redis Cluster — отдельным прогоном (`test:cluster`, jest.cluster.config.js):
-  // им нужен кластер, а не один Redis.
+  // Redis Cluster specs are a separate run (`test:cluster`, jest.cluster.config.js):
+  // they need a cluster, not a single Redis.
   testPathIgnorePatterns: ['/node_modules/', '\\.cluster\\.spec\\.ts$'],
   transform: { '^.+\\.ts$': ['ts-jest', { tsconfig: 'tsconfig.json' }] },
   maxWorkers: 2,

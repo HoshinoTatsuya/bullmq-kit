@@ -1,42 +1,42 @@
 import type { AcquireOutcome } from './acquire-outcome.type';
 
 /**
- * Исход захвата с подсказкой, когда повторять. `retryAfterMs` — только при
- * `limit`: через сколько мс слот освободится ПО СРОКУ держателей, если никто не
- * снимет свой раньше (время сервера Redis). Это верхняя граница ожидания, а не
- * точный момент: держатель, закончивший работу, снимает слот раньше срока.
- * `null` — подсказки нет: исход не `limit`, либо группа закрыта (`limit: 0`) и
- * по сроку не освободится никогда.
+ * An acquire outcome with a hint on when to retry. `retryAfterMs` only with
+ * `limit`: in how many ms a slot frees up BY the holders' TTL if nobody
+ * releases theirs earlier (Redis server time). This is an upper bound on the wait, not
+ * the exact moment: a holder that finished its work releases the slot before the TTL.
+ * `null` — no hint: the outcome is not `limit`, or the group is closed (`limit: 0`) and
+ * will never free up by TTL.
  */
 export interface AcquireResult {
   readonly outcome: AcquireOutcome;
   readonly retryAfterMs: number | null;
   /**
-   * Подсказка ТОЧНАЯ (темп `GroupRateLimit`: токен будет ровно через столько), а
-   * не худший случай: `acquireOrDelay` откладывает на неё, а не по экспоненте.
+   * The hint is EXACT (the `GroupRateLimit` rate: a token will be there exactly after that long), not
+   * the worst case: `acquireOrDelay` postpones by it, not exponentially.
    */
   readonly exact?: boolean;
 }
 
-/** Группа и её потолок для захвата нескольких групп сразу. */
+/** A group and its cap for acquiring several groups at once. */
 export interface GroupLimit {
   readonly group: string;
-  /** Целое ≥ 0 или `Infinity`, как у `acquire`. */
+  /** An integer ≥ 0 or `Infinity`, as for `acquire`. */
   readonly limit: number;
 }
 
 /**
- * Исход захвата нескольких групп (всё или ничего). `outcome`: `limit` — хоть одна
- * группа упёрлась, не занято НИЧЕГО; `acquired` — занят хоть один новый слот;
- * `held` — держатель уже держал слоты во всех группах (продлены).
- * `retryAfterMs` при `limit` — максимум по упёршимся группам (освободиться
- * должны все), `null` — среди них есть закрытая. `blockedBy` — упёршиеся группы.
+ * The outcome of acquiring several groups (all or nothing). `outcome`: `limit` — at least one
+ * group hit its cap, NOTHING was taken; `acquired` — at least one new slot was taken;
+ * `held` — the holder already held slots in all groups (extended).
+ * `retryAfterMs` on `limit` is the maximum over the groups that hit the cap (all of them must
+ * free up), `null` — one of them is closed. `blockedBy` — the groups that hit the cap.
  */
 export interface AcquireManyResult extends AcquireResult {
   readonly blockedBy: readonly string[];
 }
 
-/** Живой держатель группы и остаток его срока по времени сервера Redis. */
+/** A live holder of a group and its remaining TTL by Redis server time. */
 export interface GroupHolder {
   readonly holder: string;
   readonly expiresInMs: number;

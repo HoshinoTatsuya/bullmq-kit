@@ -1,14 +1,14 @@
 import { connect, createServer, type Server, type Socket } from 'node:net';
 
 /**
- * TCP-прокси, который умеет ЗАМЕРЗАТЬ: байты перестают идти, сокеты открыты.
- * Это не обрыв (на обрыв клиент Redis отвечает ошибкой и переподключением), а
- * то, что видит процесс при зависшем узле, потерянных пакетах, полуоткрытом
- * соединении: команды уходят в сокет и не возвращаются, и ни
- * `maxRetriesPerRequest: null`, ни умолчания ioredis отказа не дают.
+ * A TCP proxy that can FREEZE: bytes stop flowing, sockets stay open.
+ * This is not a disconnect (the Redis client answers a disconnect with an error and a reconnect) but
+ * what a process sees with a hung node, lost packets, a half-open
+ * connection: commands go into the socket and never come back, and neither
+ * `maxRetriesPerRequest: null` nor the ioredis defaults produce a refusal.
  *
- * `freeze()` ставит чтение обоих концов на паузу: данные копятся в буферах
- * ядра, как при настоящей потере связи, и уходят разом после `thaw()`.
+ * `freeze()` pauses reading on both ends: data accumulates in the kernel
+ * buffers, as with a real loss of connectivity, and goes out at once after `thaw()`.
  */
 export class FreezingTcpProxy {
   private readonly _server: Server;
@@ -22,7 +22,7 @@ export class FreezingTcpProxy {
     this._server = createServer((client) => this._pipe(client));
   }
 
-  /** Прокси на свободном порту 127.0.0.1 к `host:port`. */
+  /** A proxy on a free 127.0.0.1 port to `host:port`. */
   public static async start(host: string, port: number): Promise<FreezingTcpProxy> {
     const proxy = new FreezingTcpProxy(host, port);
     await new Promise<void>((resolve) => proxy._server.listen(0, '127.0.0.1', resolve));
@@ -32,7 +32,7 @@ export class FreezingTcpProxy {
   public get port(): number {
     const address = this._server.address();
     if (address === null || typeof address === 'string') {
-      throw new Error('прокси не слушает TCP-порт');
+      throw new Error('the proxy is not listening on a TCP port');
     }
     return address.port;
   }
@@ -59,9 +59,9 @@ export class FreezingTcpProxy {
   }
 
   /**
-   * Перекладка байтов с обратным давлением — без `pipe()`: тот по `drain` цели
-   * сам возобновляет источник, в том числе замороженный, и «замёрзшая» сеть
-   * продолжала бы передавать, как только цель разгребёт буфер.
+   * Moving bytes with backpressure — without `pipe()`: on the target's `drain` it
+   * resumes the source by itself, including a frozen one, and the "frozen" network
+   * would keep transmitting as soon as the target cleared its buffer.
    */
   private _forward(from: Socket, to: Socket): void {
     from.on('data', (chunk) => {

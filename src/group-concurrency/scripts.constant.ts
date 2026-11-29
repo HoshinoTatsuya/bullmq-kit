@@ -1,14 +1,14 @@
 /**
- * Скрипты Lua потолка групп. Время — `TIME` сервера Redis, а не часы реплики:
- * у реплик часы расходятся, и срок слота, поставленный одной, другая сочла бы
- * истёкшим раньше времени. Каждый скрипт сначала снимает просроченных
- * держателей, затем ставит ключу срок по самому позднему держателю: ключ
- * группы задаётся внешним вводом (проект, IP), и без срока пространство
- * ключей росло бы без потолка.
+ * Group cap Lua scripts. Time is the Redis server `TIME`, not the replica clock:
+ * replica clocks drift, and a slot TTL set by one replica would be considered
+ * expired early by another. Each script first removes expired
+ * holders, then sets the key TTL by the latest holder: the group key
+ * comes from external input (project, IP), and without a TTL the key space
+ * would grow without bound.
  *
- * Все ключи — только из `KEYS` (скрипт не собирает имён сам): в Redis Cluster
- * скрипт обязан объявить каждый ключ, а ключи одного вызова — лежать в одном
- * слоте (для `acquireMany` — общий хэш-тег в префиксе, `{app}:slots`).
+ * All keys come only from `KEYS` (the script builds no names itself): in Redis Cluster
+ * a script must declare every key, and the keys of one call must live in one
+ * slot (for `acquireMany` — a shared hash tag in the prefix, `{app}:slots`).
  */
 const PRELUDE = `
 local t = redis.call('TIME')
@@ -22,11 +22,11 @@ local function expireByLatest(key)
     redis.call('PEXPIRE', key, math.max(1, tonumber(latest[2]) - now))
   end
 end
--- Через сколько мс слот освободится ПО СРОКУ, если никто не снимет свой раньше.
--- Захват проходит при ZCARD < limit, значит истечь должны (ZCARD - limit + 1)
--- самых ранних держателей — нужен дедлайн держателя с индексом ZCARD - limit:
--- потолок, сниженный ниже числа держателей, ждёт не первого, а N-го.
--- -1 — по сроку не освободится никогда (limit 0: группа закрыта).
+-- In how many ms a slot frees up BY TTL if nobody releases theirs earlier.
+-- An acquire succeeds when ZCARD < limit, so (ZCARD - limit + 1) of the
+-- earliest holders must expire — we need the deadline of the holder at index ZCARD - limit:
+-- a cap lowered below the number of holders waits not for the first one but for the N-th.
+-- -1 — will never free up by TTL (limit 0: the group is closed).
 local function retryAfter(key, limit)
   if limit <= 0 then
     return -1
@@ -36,13 +36,13 @@ local function retryAfter(key, limit)
     return 0
   end
   local item = redis.call('ZRANGE', key, index, index, 'WITHSCORES')
-  -- Индекс всегда в [0, ZCARD - 1]: зовётся при ZCARD >= limit > 0 в том же
-  -- скрипте, после prune, и ключ между ZCARD и ZRANGE не меняется (проба на
-  -- Redis 7.4: все сочетания 0..6 держателей и потолков 0..7). Проверка —
-  -- против будущей правки индекса: отказ с причиной вместо безымянной
-  -- «arithmetic on a nil value»; не тихая подсказка, которая спрятала бы ошибку,
-  -- и не redis.error_reply: вложенный в массив ответа, он дошёл бы до клиента
-  -- элементом, а не отказом.
+  -- The index is always in [0, ZCARD - 1]: it is called with ZCARD >= limit > 0 in the same
+  -- script, after prune, and the key does not change between ZCARD and ZRANGE (probed on
+  -- Redis 7.4: all combinations of 0..6 holders and caps 0..7). The check guards
+  -- against a future change of the index: a refusal with a reason instead of a nameless
+  -- "arithmetic on a nil value"; not a silent hint that would hide the error,
+  -- and not redis.error_reply: nested in the reply array, it would reach the client as an
+  -- element, not as a refusal.
   if not item[2] then
     error('retryAfter: index ' .. index .. ' out of range for ' .. key)
   end
@@ -52,10 +52,10 @@ end
 
 export const GROUP_CONCURRENCY_SCRIPTS = {
   /**
-   * KEYS[1] — группа. ARGV: держатель, срок мс, потолок (-1 — без потолка).
-   * Ответ `{код, retryAfterMs}`: код 1 — занят новый слот, 2 — держатель уже
-   * держит (продлён, слот не тратится), 0 — потолок исчерпан; retryAfterMs
-   * значим только при 0 (-1 — по сроку не освободится), иначе -1.
+   * KEYS[1] — the group. ARGV: holder, TTL ms, cap (-1 — no cap).
+   * Reply `{code, retryAfterMs}`: code 1 — a new slot taken, 2 — the holder already
+   * holds it (extended, no slot spent), 0 — cap reached; retryAfterMs
+   * is meaningful only with 0 (-1 — will not free up by TTL), otherwise -1.
    */
   acquire: `${PRELUDE}
 local key = KEYS[1]
@@ -75,10 +75,10 @@ expireByLatest(key)
 return {1, -1}
 `,
   /**
-   * KEYS[1] — группа. ARGV: держатель, срок мс, потолок (-1 — без потолка).
-   * Как `acquire`, но слот, который держатель УЖЕ держит, не трогает: резерв
-   * короче рабочего срока, и продление им укоротило бы слот идущей работы.
-   * Ответ — как у `acquire` (2 — уже держит, срок прежний).
+   * KEYS[1] — the group. ARGV: holder, TTL ms, cap (-1 — no cap).
+   * Like `acquire`, but does not touch a slot the holder ALREADY holds: the reservation is
+   * shorter than the working TTL, and extending with it would shorten the slot of work in progress.
+   * Reply as for `acquire` (2 — already held, TTL unchanged).
    */
   reserve: `${PRELUDE}
 local key = KEYS[1]
@@ -95,15 +95,15 @@ expireByLatest(key)
 return {1, -1}
 `,
   /**
-   * KEYS — группы (≥ 1). ARGV: держатель, срок мс, потолки по группам в том же
-   * порядке (-1 — без потолка). Всё или ничего: сначала проверяются ВСЕ
-   * группы, и только если ни одна не упёрлась в потолок, слот занимается (или
-   * продлевается) во всех. При отказе не меняется ничего — даже срок слотов,
-   * которые держатель уже держит.
-   * Ответ `{статус, retryAfterMs, коды}`: статус 1 — заняты все, 0 — отказ;
-   * retryAfterMs при отказе — МАКСИМУМ по упёршимся группам (освободиться
-   * должны все), -1 — хоть одна закрыта; коды по группам: 1 — свободна,
-   * 2 — уже держит, 0 — потолок.
+   * KEYS — groups (≥ 1). ARGV: holder, TTL ms, caps per group in the same
+   * order (-1 — no cap). All or nothing: ALL groups are checked first,
+   * and only if none has hit its cap is the slot taken (or
+   * extended) in all of them. On a refusal nothing changes — not even the TTL of slots
+   * the holder already holds.
+   * Reply `{status, retryAfterMs, codes}`: status 1 — all taken, 0 — refused;
+   * retryAfterMs on refusal is the MAXIMUM over the groups that hit the cap (all of them
+   * must free up), -1 — at least one is closed; codes per group: 1 — free,
+   * 2 — already held, 0 — cap.
    */
   acquireMany: `${PRELUDE}
 local holder = ARGV[1]
@@ -143,9 +143,9 @@ end
 return {1, -1, codes}
 `,
   /**
-   * KEYS[1] — группа. ARGV: держатель, срок мс. Продлевает ТОЛЬКО живой слот
-   * (`XX`): продление после снятия или истечения заново заняло бы слот мимо
-   * потолка. Ответ: 1 — продлён, 0 — слота нет.
+   * KEYS[1] — the group. ARGV: holder, TTL ms. Extends ONLY a live slot
+   * (`XX`): extending after a release or expiry would take the slot again past the
+   * cap. Reply: 1 — extended, 0 — no slot.
    */
   heartbeat: `${PRELUDE}
 local key = KEYS[1]
@@ -158,18 +158,18 @@ expireByLatest(key)
 return 1
 `,
   /**
-   * Захват с очередью ожидания. KEYS: группа, очередь ожидающих (ZSET, очко —
-   * момент прихода), сроки регистрации ожидающих (ZSET, очко — дедлайн).
-   * ARGV: держатель, срок слота мс, потолок (-1 — без потолка), срок
-   * регистрации ожидающего мс, канал группы.
+   * Acquire with a wait queue. KEYS: the group, the waiter queue (ZSET, score —
+   * arrival time), waiter registration deadlines (ZSET, score — deadline).
+   * ARGV: holder, slot TTL ms, cap (-1 — no cap), waiter registration
+   * TTL ms, the group channel.
    *
-   * Свободные слоты достаются ожидающим ПО ПОРЯДКУ прихода: держатель занимает
-   * слот, только если его место в очереди меньше числа свободных. Ожидающий,
-   * чья регистрация истекла (процесс умер, не дождавшись), снимается первым
-   * делом — иначе он держал бы очередь вечно. Занявший будит следующих
-   * ожидающих по числу оставшихся свободных: несколько снятий разом будят
-   * каждое ПЕРВОГО, и без цепочки остальные ждали бы перепроверки. Ответ
-   * `{код, retryAfterMs, место}` — коды как у `acquire`.
+   * Free slots go to waiters IN ORDER of arrival: a holder takes a
+   * slot only if its place in the queue is less than the number of free slots. A waiter
+   * whose registration expired (the process died without getting a slot) is removed first
+   * thing — otherwise it would hold the queue forever. The one that took a slot wakes the next
+   * waiters by the number of remaining free slots: several releases at once each wake
+   * the FIRST waiter, and without the chain the others would wait for the re-check. Reply
+   * `{code, retryAfterMs, place}` — codes as for `acquire`.
    */
   acquireQueued: `${PRELUDE}
 local key, queue, deadlines = KEYS[1], KEYS[2], KEYS[3]
@@ -220,13 +220,13 @@ redis.call('PEXPIRE', queue, math.max(1, redis.call('PTTL', deadlines)))
 return {0, retryAfter(key, limit), rank}
 `,
   /**
-   * KEYS: группа, очередь ожидающих, сроки регистрации ожидающих. ARGV:
-   * держатель, канал группы. Снять слот и, если он был, разбудить ПЕРВОГО
-   * ЖИВОГО ожидающего (публикация его имени): освободился один слот —
-   * просыпается один, а не все разом. Ожидающие с истёкшей регистрацией
-   * (процесс умер, не сняв себя) снимаются до выбора: иначе пробуждение ушло бы
-   * умершему, а живой следующий ждал бы перепроверки.
-   * Ответ: 1 — слот был, 0 — нет.
+   * KEYS: the group, the waiter queue, waiter registration deadlines. ARGV:
+   * holder, the group channel. Release the slot and, if it existed, wake the FIRST
+   * LIVE waiter (publishing its name): one slot freed up —
+   * one waiter wakes, not all at once. Waiters with an expired registration
+   * (the process died without removing itself) are removed before choosing: otherwise the wake-up would go
+   * to a dead one, and the live next one would wait for the re-check.
+   * Reply: 1 — the slot existed, 0 — it did not.
    */
   releaseNotify: `
 local removed = redis.call('ZREM', KEYS[1], ARGV[1])
@@ -244,21 +244,21 @@ if removed == 1 then
 end
 return removed
 `,
-  /** KEYS: очередь ожидающих, сроки регистрации. ARGV: держатель. Уйти из очереди (таймаут, отмена). */
+  /** KEYS: the waiter queue, registration deadlines. ARGV: holder. Leave the queue (timeout, cancellation). */
   leaveQueue: `
 redis.call('ZREM', KEYS[1], ARGV[1])
 redis.call('ZREM', KEYS[2], ARGV[1])
 return 1
 `,
-  /** KEYS[1] — группа. Число живых держателей. */
+  /** KEYS[1] — the group. The number of live holders. */
   count: `${PRELUDE}
 local key = KEYS[1]
 prune(key)
 return redis.call('ZCARD', key)
 `,
   /**
-   * KEYS[1] — группа. Живые держатели плоским списком
-   * `{держатель, остаток мс, ...}` по возрастанию дедлайна.
+   * KEYS[1] — the group. Live holders as a flat list
+   * `{holder, remaining ms, ...}` by ascending deadline.
    */
   holders: `${PRELUDE}
 local key = KEYS[1]
@@ -271,7 +271,7 @@ for i = 1, #items, 2 do
 end
 return reply
 `,
-  /** KEYS[1] — группа. Снять всех держателей; ответ — сколько ЖИВЫХ было. */
+  /** KEYS[1] — the group. Remove all holders; the reply is how many were LIVE. */
   clear: `${PRELUDE}
 local key = KEYS[1]
 prune(key)
@@ -282,16 +282,16 @@ return live
 } as const;
 
 /**
- * Коды ответа скриптов захвата. Значения сравниваются в коде пакета, поэтому
- * живут здесь, а не литералами по месту.
+ * Reply codes of the acquire scripts. The values are compared in the package code, so they
+ * live here rather than as literals in place.
  */
 export const SCRIPT_REPLY = {
   limit: 0,
   acquired: 1,
   held: 2,
-  /** retryAfterMs: по сроку не освободится (группа закрыта) или неприменимо. */
+  /** retryAfterMs: will not free up by TTL (the group is closed) or not applicable. */
   never: -1,
-  /** Статус `acquireMany`: отказ / заняты все. */
+  /** `acquireMany` status: refused / all taken. */
   manyBlocked: 0,
   manyAcquired: 1,
 } as const;

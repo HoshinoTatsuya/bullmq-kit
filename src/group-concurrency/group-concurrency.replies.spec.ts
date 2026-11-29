@@ -3,27 +3,27 @@ import type { GroupConcurrencyRedis } from './group-concurrency-redis.type';
 import { redisHashTag } from './redis-hash-tag';
 
 /**
- * Без Redis: проверка ФОРМЫ ответов скриптов и правило хэш-тега. Подменённый
- * ответ — то, что вернул бы скрипт после неудачной правки или чужой прокси:
- * обязан быть отказом с причиной, а не тихо прочитанным исходом.
+ * Without Redis: checking the SHAPE of script replies and the hash tag rule. A substituted
+ * reply is what a script would return after a bad edit or a foreign proxy:
+ * it must be a refusal with a reason, not a silently read outcome.
  */
-describe('GroupConcurrency: форма ответов скриптов', () => {
+describe('GroupConcurrency: script reply shape', () => {
   const answering = (reply: unknown): GroupConcurrencyRedis => ({
     eval: async () => reply,
   });
   const slot = { limit: 1, ttlMs: 1_000 };
 
   it.each([
-    ['не массив', 'x'],
-    ['массив не из двух', [1]],
-    ['незнакомый код исхода', [9, -1]],
-  ])('захват: %s — отказ «неожиданный ответ»', async (_case, reply) => {
+    ['not an array', 'x'],
+    ['an array not of two', [1]],
+    ['an unfamiliar outcome code', [9, -1]],
+  ])('acquire: %s — refused with "unexpected reply"', async (_case, reply) => {
     await expect(
       new GroupConcurrency(answering(reply), { prefix: 'p' }).acquireDetailed('g', 'h', slot),
-    ).rejects.toThrow('неожиданный ответ скрипта захвата');
+    ).rejects.toThrow('unexpected reply from the acquire script');
   });
 
-  it('подсказка — только при limit: при acquired она null, даже если скрипт её вернул', async () => {
+  it('the hint only on limit: on acquired it is null even if the script returned it', async () => {
     expect(
       await new GroupConcurrency(answering([1, 5_000]), { prefix: 'p' }).acquireDetailed('g', 'h', slot),
     ).toEqual({
@@ -45,11 +45,11 @@ describe('GroupConcurrency: форма ответов скриптов', () => {
   });
 
   it.each([
-    ['не массив', 'x', 'неожиданный ответ скрипта захвата групп'],
-    ['не из трёх', [1, -1], 'неожиданный ответ скрипта захвата групп'],
-    ['коды не массив', [1, -1, 'x'], 'неожиданный ответ скрипта захвата групп'],
-    ['кодов меньше групп', [1, -1, [1]], 'кодов 1 на 2 групп'],
-  ])('acquireMany: %s — отказ', async (_case, reply, message) => {
+    ['not an array', 'x', 'unexpected reply from the group acquire script'],
+    ['not of three', [1, -1], 'unexpected reply from the group acquire script'],
+    ['codes not an array', [1, -1, 'x'], 'unexpected reply from the group acquire script'],
+    ['fewer codes than groups', [1, -1, [1]], '1 codes for 2 groups'],
+  ])('acquireMany: %s — refused', async (_case, reply, message) => {
     const groups = [
       { group: 'a', limit: 1 },
       { group: 'b', limit: 1 },
@@ -60,16 +60,16 @@ describe('GroupConcurrency: форма ответов скриптов', () => {
   });
 
   it.each([
-    ['не массив', 'x'],
-    ['нечётная длина', ['a', 1, 'b']],
-  ])('holders: %s — отказ', async (_case, reply) => {
+    ['not an array', 'x'],
+    ['odd length', ['a', 1, 'b']],
+  ])('holders: %s — refused', async (_case, reply) => {
     await expect(new GroupConcurrency(answering(reply), { prefix: 'p' }).holders('g')).rejects.toThrow(
-      'неожиданный ответ скрипта держателей',
+      'unexpected reply from the holders script',
     );
   });
 });
 
-describe('хэш-тег префикса по правилу Redis Cluster', () => {
+describe('prefix hash tag by the Redis Cluster rule', () => {
   const stub: GroupConcurrencyRedis = { eval: async () => [1, -1] };
 
   it.each([
@@ -83,22 +83,22 @@ describe('хэш-тег префикса по правилу Redis Cluster', () 
     ['{}x{t}', null],
     ['app{x', null],
     ['app}x{', null],
-  ] as const)('%s → тег %p', (prefix, tag) => {
+  ] as const)('%s → tag %p', (prefix, tag) => {
     expect(redisHashTag(prefix)).toBe(tag);
     const make = () => new GroupConcurrency(stub, { prefix, cluster: true });
     if (tag === null) {
-      expect(make).toThrow('хэш-тега');
+      expect(make).toThrow('hash tag');
     } else {
       expect(make).not.toThrow();
     }
   });
 });
 
-describe('хэш-тег с keyPrefix клиента ioredis', () => {
-  it('тег в keyPrefix клиента засчитывается: ioredis ставит его перед префиксом', () => {
+describe('hash tag with the ioredis client keyPrefix', () => {
+  it('a tag in the client keyPrefix counts: ioredis puts it before the prefix', () => {
     const tagged = { eval: async () => [1, -1], options: { keyPrefix: '{kp}:' } };
     const untagged = { eval: async () => [1, -1], options: { keyPrefix: 'kp:' } };
     expect(() => new GroupConcurrency(tagged, { prefix: 'slots', cluster: true })).not.toThrow();
-    expect(() => new GroupConcurrency(untagged, { prefix: 'slots', cluster: true })).toThrow('хэш-тега');
+    expect(() => new GroupConcurrency(untagged, { prefix: 'slots', cluster: true })).toThrow('hash tag');
   });
 });

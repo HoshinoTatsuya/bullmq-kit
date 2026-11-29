@@ -1,17 +1,17 @@
 import { deepFreeze } from '../deep-freeze';
 
 /**
- * Исходы захвата слота группы — значениями, а не строками у вызывающего:
- * гейты хардкода проектов запрещают сравнение с литералом (`outcome ===
- * 'limit'`), и своя копия этих строк в каждом проекте — второй словарь той же
- * величины. Тип исхода выводится отсюда же.
+ * Group slot acquire outcomes as values rather than strings at the caller:
+ * projects' hardcode gates forbid comparing with a literal (`outcome ===
+ * 'limit'`), and a copy of these strings in every project is a second vocabulary of the same
+ * quantity. The outcome type is derived from here too.
  */
 export const ACQUIRE_OUTCOME = {
-  /** Занят новый слот. */
+  /** A new slot was taken. */
   acquired: 'acquired',
-  /** Держатель уже держит слот (`acquire` продлил его, `reserve` — не тронул). */
+  /** The holder already holds the slot (`acquire` extended it, `reserve` left it untouched). */
   held: 'held',
-  /** Потолок исчерпан — единственный отказ. */
+  /** The cap is reached — the only refusal. */
   limit: 'limit',
 } as const;
 

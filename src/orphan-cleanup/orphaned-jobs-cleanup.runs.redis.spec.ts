@@ -9,19 +9,19 @@ import { OrphanedJobsCleanup } from './orphaned-jobs-cleanup';
 import type { CleanupPipeline, CleanupRedis, CleanupScanner } from './types/cleanup-redis.type';
 
 /**
- * Прогон уборки как процесс: лок и его срок, курсор между прогонами, узлы
- * обхода функцией, одновременные `run()`, скрипты по SHA, батч по длине
- * списков, ошибки в ответах, пагинация снимка, выборка причин «не удалили».
- * На НАСТОЯЩЕМ Redis и BullMQ; без REDIS_TEST_URL набор пропускается, и
- * jest-assert-no-skipped валит прогон.
+ * A cleanup run as a process: the lock and its TTL, the cursor between runs, walk
+ * nodes as a function, concurrent `run()` calls, scripts by SHA, the batch by list
+ * length, errors in replies, snapshot pagination, a sample of "not deleted" reasons.
+ * On REAL Redis and BullMQ; without REDIS_TEST_URL the suite is skipped, and
+ * jest-assert-no-skipped fails the run.
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
 
-/** Поля, которые storeJob.lua BullMQ пишет в хэш задачи (кроме `timestamp`). */
+/** Fields storeJob.lua of BullMQ writes into a job hash (besides `timestamp`). */
 const JOB_SHAPE = { name: 'lost', data: '{}', opts: '{}', delay: '0', priority: '0' };
 
-/** Клиент, у которого методы подменены по имени, остальное — настоящее. */
+/** A client whose methods are replaced by name, the rest is real. */
 const patched = <T extends object>(target: T, overrides: Record<string, unknown>): T =>
   new Proxy(target, {
     get(inner, property, receiver) {
@@ -33,7 +33,7 @@ const patched = <T extends object>(target: T, overrides: Record<string, unknown>
     },
   });
 
-describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', () => {
+describeRedis('OrphanedJobsCleanup: run [needs REDIS_TEST_URL]', () => {
   let redis: Redis;
   let name: string;
   let queue: Queue;
@@ -52,7 +52,7 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
       connection: { host: hostname, port: Number(port), maxRetriesPerRequest: null },
     });
     await queue.waitUntilReady();
-    // Запись meta асинхронна — см. awaitQueueMeta.
+    // The meta write is asynchronous — see awaitQueueMeta.
     await awaitQueueMeta(redis, prefix());
   });
   afterEach(async () => {
@@ -67,13 +67,13 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
       ...fields,
     });
   };
-  /** Живая задача: хэш старше грейса и id в `completed`. */
+  /** A live job: a hash older than the grace and its id in `completed`. */
   const live = async (jobId: string) => {
     await orphan(jobId);
     await redis.zadd(`${prefix()}:completed`, 1, jobId);
   };
 
-  it('хэш вне индексов с живым :lock — «под локом», не удаляется; без лока — удаляется', async () => {
+  it('a hash outside the indexes with a live :lock is "locked" and not deleted; without the lock it is deleted', async () => {
     await orphan('held');
     await redis.set(`${prefix()}:held:lock`, 'worker-token', 'PX', 60_000);
     await orphan('lost');
@@ -85,18 +85,18 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
   });
 
   /**
-   * Одна порция SCAN, хэшей в ней больше `maxJobsPerRun`, и живые идут
-   * первыми — прежде каждый прогон начинал порцию с начала и упирался в те же
-   * живые: сироты дальше по порции не убирались никогда.
+   * One SCAN page with more hashes than `maxJobsPerRun`, with the live ones
+   * first — previously every run started the page from the beginning and hit the same
+   * live ones: orphans further along the page were never cleaned up.
    */
-  it('порция SCAN больше потолка хэшей: следующий прогон продолжает с места внутри порции', async () => {
+  it('a SCAN page larger than the hash cap: the next run continues from the position inside the page', async () => {
     for (let i = 0; i < 100; i += 1) {
       await live(`live-${i}`);
     }
     for (const id of ['lost-a', 'lost-b', 'lost-c']) {
       await orphan(id);
     }
-    // Контроль фикстуры: все ключи очереди приходят одной порцией.
+    // Fixture control: all keys of the queue come in one page.
     const [cursor] = await redis.scan('0', 'MATCH', `${prefix()}:*`, 'COUNT', 10_000);
     expect(cursor).toBe('0');
     const cleanup = new OrphanedJobsCleanup(redis, {
@@ -110,12 +110,12 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
       deleted += (await cleanup.run()).deleted;
     }
     expect(deleted).toBe(3);
-    // Прогонов не больше, чем нужно пройти порцию по 10: 103 хэша → 11.
+    // No more runs than needed to walk the page by 10: 103 hashes → 11.
     expect(runs).toBeLessThanOrEqual(11);
     expect(await redis.zcard(`${prefix()}:completed`)).toBe(100);
   });
 
-  it('scanClients функцией — зовётся в каждом прогоне (после failover обход идёт по новым узлам)', async () => {
+  it('scanClients as a function is called on every run (after a failover the walk goes over the new nodes)', async () => {
     await orphan('lost-1');
     let calls = 0;
     const nodes = (): CleanupScanner[] => {
@@ -131,7 +131,7 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
     await expect(none.run()).rejects.toThrow('scanClients');
   });
 
-  it('одновременные run() одного экземпляра — один прогон, один отчёт', async () => {
+  it('concurrent run() calls on one instance are one run with one report', async () => {
     await orphan('lost');
     let scans = 0;
     const counted = patched(redis, {
@@ -145,17 +145,17 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
     expect(second).toBe(first);
     expect(first.deleted).toBe(1);
     expect(scans).toBe(1);
-    // После завершения — новый прогон, а не прежний отчёт.
+    // After completion — a new run, not the previous report.
     const third = await cleanup.run();
     expect(third).not.toBe(first);
   });
 
   /**
-   * Срок лока прогона — `maxRunMs` плюс запас: прогон, дошедший до потолка
-   * длительности, ещё дорабатывает последний батч, и лок не должен истечь
-   * раньше — иначе стартовал бы второй прогон параллельно.
+   * The run lock TTL is `maxRunMs` plus a margin: a run that reached the duration
+   * cap still finishes its last batch, and the lock must not expire
+   * earlier — otherwise a second run would start in parallel.
    */
-  it('лок прогона держится дольше maxRunMs: срок — maxRunMs плюс запас', async () => {
+  it('the run lock lasts longer than maxRunMs: the TTL is maxRunMs plus a margin', async () => {
     await orphan('lost');
     const lockKey = `${prefix()}-cleanup-lock`;
     let pttl = 0;
@@ -175,15 +175,15 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
   });
 
   /**
-   * Отказ Redis без прототипа (или с бросающим `toString`): текст причины
-   * строится без `String()` в лоб, иначе сам разбор отказа бросал бы TypeError
-   * и ронял весь прогон — ровно то, от чего ветка отказа защищает. `evalsha`
-   * снят, чтобы скрипты шли через EVAL и отказ подставлялся по тексту скрипта.
+   * A Redis refusal without a prototype (or with a throwing `toString`): the reason text
+   * is built without a bare `String()`, otherwise handling the refusal itself would throw TypeError
+   * and fail the whole run — exactly what the refusal branch protects against. `evalsha`
+   * is removed so that scripts go through EVAL and the refusal is injected by script text.
    */
   const REASONS = [
-    ['без прототипа', (): unknown => Object.create(null)],
+    ['without a prototype', (): unknown => Object.create(null)],
     [
-      'с бросающим toString',
+      'with a throwing toString',
       (): unknown => ({
         toString: () => {
           throw new Error('toString');
@@ -203,7 +203,7 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
     });
 
   it.each(REASONS)(
-    'meta не читается, отказ %s: очередь — в unsupportedQueues, прогон не падает',
+    'meta is unreadable, refusal %s: the queue is in unsupportedQueues, the run does not fail',
     async (_l, reason) => {
       await orphan('lost');
       const report = await new OrphanedJobsCleanup(failingOn(CLEANUP_SCRIPTS.readQueueVersion, reason), {
@@ -212,12 +212,12 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
       }).run();
       expect(report.deleted).toBe(0);
       expect(report.unsupportedQueues).toHaveLength(1);
-      expect(report.unsupportedQueues[0]?.reason).toMatch(/^meta очереди не читается: \S/);
+      expect(report.unsupportedQueues[0]?.reason).toMatch(/^queue meta is unreadable: \S/);
     },
   );
 
   it.each(REASONS)(
-    'индексы не читаются, отказ %s: очередь — в unsupportedQueues, прогон не падает',
+    'indexes are unreadable, refusal %s: the queue is in unsupportedQueues, the run does not fail',
     async (_l, reason) => {
       await orphan('lost');
       const report = await new OrphanedJobsCleanup(
@@ -229,12 +229,12 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
       ).run();
       expect(report.deleted).toBe(0);
       expect(report.unsupportedQueues).toHaveLength(1);
-      expect(report.unsupportedQueues[0]?.reason).toMatch(/^индексы очереди не читаются: \S/);
+      expect(report.unsupportedQueues[0]?.reason).toMatch(/^queue indexes are unreadable: \S/);
     },
   );
 
   it.each(REASONS)(
-    'лок прогона не снят, отказ %s: предупреждение в журнал, отчёт возвращён',
+    'run lock not released, refusal %s: a warning in the log, the report is returned',
     async (_l, reason) => {
       await orphan('lost');
       const warnings: string[] = [];
@@ -246,12 +246,12 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
       }).run();
       expect(report.deleted).toBe(1);
       expect(warnings).toEqual([
-        expect.stringMatching(/^\[OrphanCleanup\] лок прогона не снят \(истечёт сам\): \S/),
+        expect.stringMatching(/^\[OrphanCleanup\] the run lock was not released \(it will expire\): \S/),
       ]);
     },
   );
 
-  it('ошибка в ответе пайплайна — «не смогли проверить» (errors), а не удалено', async () => {
+  it('an error in a pipeline reply means "could not check" (errors), not deleted', async () => {
     await orphan('lost-1');
     await orphan('lost-2');
     const broken = patched(redis, {
@@ -266,7 +266,7 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
             real.evalsha(...args);
             return wrapper;
           },
-          // Первый ответ — ошибка команды (скрипт исполнился у второго, не у первого).
+          // The first reply is a command error (the script ran for the second, not for the first).
           exec: async () => {
             const replies = (await real.exec()) ?? [];
             return replies.map((reply, index) =>
@@ -286,7 +286,7 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
     expect(report.keptKeys.errors).toHaveLength(1);
   });
 
-  it('снимок длиннее страницы читается целиком: задачи со второй страницы не становятся кандидатами', async () => {
+  it('a snapshot longer than a page is read whole: jobs from the second page do not become candidates', async () => {
     for (let i = 0; i < 5; i += 1) {
       await orphan(`w-${i}`);
       await redis.rpush(`${prefix()}:wait`, `w-${i}`);
@@ -299,16 +299,16 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
       graceMs: 0,
       snapshotPage: 2,
     }).run();
-    // Кандидатом не стал никто: alive — счёт скрипта, а до скрипта дошли бы только пропущенные снимком.
+    // Nobody became a candidate: alive is the script's count, and only those missed by the snapshot would reach the script.
     expect(report).toMatchObject({ scanned: 10, deleted: 0, kept: { alive: 0 } });
   });
 
   /**
-   * Скрипт проверки — ~2.5 КБ текста на каждого кандидата при EVAL. По SHA он
-   * идёт EVALSHA; после SCRIPT FLUSH (рестарт Redis, failover) — NOSCRIPT, и
-   * вызовы повторяются через EVAL, который заодно кладёт скрипт в кэш.
+   * The check script is ~2.5 KB of text per candidate with EVAL. By SHA it
+   * goes as EVALSHA; after SCRIPT FLUSH (Redis restart, failover) — NOSCRIPT, and
+   * the calls are retried via EVAL, which also puts the script into the cache.
    */
-  it('кандидаты — EVALSHA; после SCRIPT FLUSH — повтор через EVAL, следующий прогон снова по SHA', async () => {
+  it('candidates go via EVALSHA; after SCRIPT FLUSH — a retry via EVAL, the next run is by SHA again', async () => {
     const calls = { eval: 0, evalsha: 0 };
     const counted = patched(redis, {
       pipeline: (): CleanupPipeline => {
@@ -344,7 +344,7 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
     expect(calls).toEqual({ eval: 3, evalsha: 5 });
   });
 
-  it('батч удаления — по длине списков: «кандидатов × длина wait» не больше maxListWorkPerBatch', async () => {
+  it('the delete batch is by list length: "candidates × wait length" no more than maxListWorkPerBatch', async () => {
     await redis.rpush(`${prefix()}:wait`, ...Array.from({ length: 30 }, (_, i) => `foreign-${i}`));
     for (let i = 0; i < 5; i += 1) {
       await orphan(`lost-${i}`);
@@ -361,11 +361,11 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
       maxListWorkPerBatch: 60,
     }).run();
     expect(report.deleted).toBe(5);
-    // 60 / 30 = 2 кандидата на пайплайн: 5 кандидатов — 3 пайплайна (без потолка был бы один).
+    // 60 / 30 = 2 candidates per pipeline: 5 candidates — 3 pipelines (without the cap there would be one).
     expect(pipelines).toBe(3);
   });
 
-  it('потолок снимка списков по умолчанию — конечный: список длиннее не читается в память', () => {
+  it('the default list snapshot cap is finite: a longer list is not read into memory', () => {
     expect(CLEANUP_DEFAULTS.MAX_SNAPSHOT_LIST_SIZE).toBe(1_000_000);
     const withoutLlen = patched(redis as unknown as CleanupRedis, { llen: undefined });
     expect(() => new OrphanedJobsCleanup(withoutLlen, { queuePrefixes: [prefix()] })).toThrow('llen');
@@ -379,16 +379,16 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
   });
 
   /**
-   * Прогон, остановленный потолком во ВТОРОЙ очереди, следующий начинает с неё
-   * же: иначе первая очередь каждый раз съедала бы бюджет, и до второй уборка
-   * не доходила бы никогда.
+   * A run stopped by a cap in the SECOND queue starts the next one from that same
+   * queue: otherwise the first queue would eat up the budget every time, and the cleanup would never
+   * reach the second one.
    */
-  it('прогон, усечённый во второй очереди, продолжает с неё, а не с первой', async () => {
+  it('a run truncated in the second queue continues from it, not from the first', async () => {
     const second = `${prefix()}-second`;
     const version = await redis.hget(`${prefix()}:meta`, 'version');
     await redis.hset(`${second}:meta`, 'version', version as string);
     try {
-      // Первая очередь без задач, во второй две сироты: потолок 1 обрывает прогон во второй.
+      // The first queue has no jobs, the second has two orphans: cap 1 cuts the run off in the second.
       for (const id of ['lost-a', 'lost-b']) {
         await redis.hset(`${second}:${id}`, { ...JOB_SHAPE, timestamp: String(Date.now() - 600_000) });
       }
@@ -416,12 +416,12 @@ describeRedis('OrphanedJobsCleanup: прогон [нужен REDIS_TEST_URL]', (
     }
   });
 
-  it('клиент с keyPrefix — отказ в конструкторе: ключи, собранные в скрипте, его не получат', () => {
+  it('a client with keyPrefix is refused in the constructor: keys built in the script do not get it', () => {
     const prefixed = patched(redis, { options: { ...redis.options, keyPrefix: 'app:' } });
     expect(() => new OrphanedJobsCleanup(prefixed, { queuePrefixes: [prefix()] })).toThrow('keyPrefix');
   });
 
-  it('режим отчёта: dryRun с выборкой ключей по каждой причине «не удалили»', async () => {
+  it('report mode: dryRun with a key sample for each "not deleted" reason', async () => {
     await orphan('lost');
     await orphan('young', { timestamp: String(Date.now()) });
     await redis.hset(`${prefix()}:late-write`, 'progress', '50');

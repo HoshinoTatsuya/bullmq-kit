@@ -1,34 +1,34 @@
 import type { AcquireOutcome } from './acquire-outcome.type';
 import type { SlotSubscriber } from './slot-subscriber.type';
 
-/** Настройки потолка групп. */
+/** Group cap options. */
 export interface GroupConcurrencyOptions {
   /**
-   * Префикс ключей: `<prefix>:<группа>`. Свой у каждой системы, даже на разных
-   * инстансах Redis: один инстанс — вопрос времени, а совпадение ключей значит
-   * «чужие держатели занимают слоты системы». Для `acquireMany` в Redis Cluster
-   * префикс обязан нести хэш-тег (`{app}:slots`): ключи одного скрипта
-   * должны лежать в одном слоте, иначе Redis ответит `CROSSSLOT`.
+   * Key prefix: `<prefix>:<group>`. Each system has its own, even on different
+   * Redis instances: a single instance is a matter of time, and colliding keys mean
+   * "foreign holders take the system's slots". For `acquireMany` in Redis Cluster
+   * the prefix must carry a hash tag (`{app}:slots`): the keys of one script
+   * must live in one slot, otherwise Redis answers `CROSSSLOT`.
    */
   readonly prefix: string;
   /**
-   * Хук исхода каждого захвата (`acquire`, `reserve`, их `Detailed`-версии,
-   * `acquireMany`) — для метрик. Вызывается ПОСЛЕ ответа Redis; исключение и
-   * отклонённый промис хука глотаются: иначе слот, уже занятый в Redis, остался
-   * бы у вызывающего, который получил исключение и не знает, что держит его.
-   * У `acquireMany` при успехе — по разу на группу с её исходом, при отказе —
-   * по разу на каждую упёршуюся группу с `limit`.
+   * A hook for the outcome of every acquire (`acquire`, `reserve`, their `Detailed` versions,
+   * `acquireMany`) — for metrics. Called AFTER the Redis reply; an exception and a
+   * rejected promise of the hook are swallowed: otherwise a slot already taken in Redis would stay
+   * with a caller that got an exception and does not know it holds it.
+   * For `acquireMany` on success — once per group with its outcome, on refusal —
+   * once per group that hit the cap, with `limit`.
    */
   readonly onOutcome?: (group: string, outcome: AcquireOutcome) => unknown;
   /**
-   * Redis Cluster: префикс обязан нести хэш-тег `{…}`, иначе отказ в
-   * конструкторе. По умолчанию — по клиенту (`isCluster` у ioredis Cluster).
+   * Redis Cluster: the prefix must carry a hash tag `{…}`, otherwise the constructor
+   * refuses. By default it is taken from the client (`isCluster` on an ioredis Cluster).
    */
   readonly cluster?: boolean;
   /**
-   * Соединение-подписчик для ожидания слота (`acquireWaiting`, `withSlot(...,
-   * { timeoutMs })`): отдельное соединение (`redis.duplicate()`). Без него
-   * ожидание — отказ с причиной; остальное работает и так.
+   * A subscriber connection for waiting for a slot (`acquireWaiting`, `withSlot(...,
+   * { timeoutMs })`): a separate connection (`redis.duplicate()`). Without it
+   * waiting is refused with a reason; everything else works anyway.
    */
   readonly subscriber?: SlotSubscriber;
 }

@@ -2,12 +2,12 @@ import { INSPECT_STATUSES } from './inspect-statuses.constant';
 import type { QueueHealth } from './queue-health.type';
 
 /**
- * Снимок инспектора — текстом экспозиции Prometheus (без зависимости от
- * клиента метрик): отдать из `/metrics` как есть или переложить в свой реестр.
- * Неизвестное (`null`) не выводится: «ноль» и «не мерили» — разные ответы.
+ * An inspector snapshot as Prometheus exposition text (without depending on a
+ * metrics client): serve it from `/metrics` as is or move it into your own registry.
+ * Unknown (`null`) values are not emitted: "zero" and "not measured" are different answers.
  */
 export function toPrometheus(health: readonly QueueHealth[], metricPrefix = 'bullmq_queue'): string {
-  // Значение метки в формате экспозиции: `\`, `"` и перевод строки экранируются.
+  // A label value in the exposition format: `\`, `"` and newline are escaped.
   const label = (value: string): string =>
     value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
   const lines: string[] = [];
@@ -23,7 +23,7 @@ export function toPrometheus(health: readonly QueueHealth[], metricPrefix = 'bul
   const queue = (item: QueueHealth) => `queue="${label(item.prefix)}"`;
   metric(
     'jobs',
-    'Задач в индексе статуса.',
+    'Jobs in the status index.',
     'gauge',
     health.flatMap((item) =>
       INSPECT_STATUSES.map((status): [string, number] => [
@@ -34,25 +34,25 @@ export function toPrometheus(health: readonly QueueHealth[], metricPrefix = 'bul
   );
   metric(
     'paused',
-    'Очередь на паузе (1) или нет (0).',
+    'The queue is paused (1) or not (0).',
     'gauge',
     health.map((item) => [queue(item), item.paused ? 1 : 0]),
   );
   metric(
     'unexpected_type_keys',
-    'Индексов статусов не своего типа (не прочитаны; их счёт — не «пусто»).',
+    'Status indexes of the wrong type (not read; their count does not mean "empty").',
     'gauge',
     health.map((item) => [queue(item), item.unexpectedTypes.length]),
   );
   metric(
     'stuck_active',
-    'Активных задач без лока (лок истёк).',
+    'Active jobs without a lock (the lock expired).',
     'gauge',
     health.map((item) => [queue(item), item.stuckActive.count]),
   );
   metric(
     'oldest_wait_age_seconds',
-    'Возраст самой старой ждущей задачи.',
+    'Age of the oldest waiting job.',
     'gauge',
     health.flatMap((item) =>
       item.oldestWaitAgeMs === null ? [] : [[queue(item), item.oldestWaitAgeMs / 1000]],
@@ -60,7 +60,7 @@ export function toPrometheus(health: readonly QueueHealth[], metricPrefix = 'bul
   );
   metric(
     'delayed_overdue_seconds',
-    'Насколько самая ранняя отложенная задача опоздала проснуться.',
+    'How late the earliest delayed job is in waking up.',
     'gauge',
     health.flatMap((item) =>
       item.delayedOverdueMs === null ? [] : [[queue(item), item.delayedOverdueMs / 1000]],
@@ -68,7 +68,7 @@ export function toPrometheus(health: readonly QueueHealth[], metricPrefix = 'bul
   );
   metric(
     'orphans',
-    'Сирот (уборка в dryRun).',
+    'Orphans (cleanup in dryRun).',
     'gauge',
     health.flatMap((item) => (item.orphans === null ? [] : [[queue(item), item.orphans]])),
   );
