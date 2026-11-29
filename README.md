@@ -5,18 +5,7 @@
 
 [Russian version](./README.ru.md) · [Changelog](./CHANGELOG.md)
 
-Redis building blocks for BullMQ workers, each one written against a failure seen in real operation:
-
-- **`GroupConcurrency`** — at most N concurrent jobs per group (tenant, project, IP), shared by all replicas, with lease renewal, waiting instead of polling, and all-or-nothing capture of several groups;
-- **`GroupRateLimit`** — a token bucket per group (N starts per interval);
-- **`FairShare`** — one pool split fairly between groups by weight;
-- **`acquireOrDelay`** — at the limit, move the BullMQ job to `delayed` with exponential backoff instead of failing it or burning an attempt;
-- **`WorkerShutdown`** — drain a Worker within an orchestrator grace period, abort what does not finish, report what was interrupted;
-- **`attachDeadLetter` / `retryDeadLetter`** — copy jobs that failed for good into a dead-letter queue and replay them;
-- **`OrphanedJobsCleanup`** — delete job hashes that no status index references, with a BullMQ version gate and an atomic check-and-delete;
-- **`QueueInspector` / `toPrometheus`** — queue health (stuck active jobs, oldest waiting job, overdue delayed jobs, failed growth) as Prometheus text.
-
-Why not a plain `INCR`/`DECR` counter for the per-group limit? A release arrives from several places (each failed attempt, stalled-job recovery, a retry), and one extra `DECR` hands out a slot nobody freed. In a measurement on a live Redis a limit of 3 let 5 jobs run, with no log line. Here a group is a set of holders with deadlines: release is idempotent, a crashed holder frees its slot by deadline, and all decisions are atomic Lua scripts using the Redis server clock.
+A per-tenant limit for BullMQ built on a Redis `INCR`/`DECR` counter drifts silently: when the release of one job arrives three times (its failed attempt, stalled-job recovery, a retry), a limit of 3 lets 5 jobs run; here a group is a set of holders with deadlines, so a repeated release frees nothing and a crashed worker's slot comes back on its own.
 
 ## Install
 
@@ -25,6 +14,71 @@ npm install @hoshinotatsuya/bullmq-kit ioredis
 # for the /bullmq entry point (acquireOrDelay, WorkerShutdown, dead-letter queue):
 npm install bullmq
 ```
+
+## Example
+
+```ts
+import { GroupConcurrency } from '@hoshinotatsuya/bullmq-kit';
+import { acquireOrDelay } from '@hoshinotatsuya/bullmq-kit/bullmq';
+import { Worker } from 'bullmq';
+import { Redis } from 'ioredis';
+
+const slots = new GroupConcurrency(new Redis({ commandTimeout: 5_000 }), { prefix: 'myapp:tenant-slots' });
+const slot = { limit: 3, ttlMs: 60_000 }; // a crashed holder frees its slot after ttlMs
+
+export const worker = new Worker<{ tenantId: string }>(
+  'reports',
+  async (job, token) => {
+    const holder = `${job.queueName}:${job.id}`;
+    // At the limit the job moves to `delayed` with backoff: not failed, no attempt spent.
+    await acquireOrDelay(job, token, () => slots.acquireDetailed(job.data.tenantId, holder, slot));
+    try {
+      // ... the work; for work longer than ttlMs call slots.heartbeat(...) or use slots.withSlot
+    } finally {
+      await slots.release(job.data.tenantId, holder); // idempotent: a repeated release frees nothing
+    }
+  },
+  { connection: new Redis({ maxRetriesPerRequest: null }) },
+);
+```
+
+The limits work without BullMQ too: `GroupConcurrency` needs only a Redis client with `eval` ([Quick start](#quick-start)).
+
+## Why not X?
+
+| Approach | Per-group limit shared by all replicas | What to keep in mind |
+|---|---|---|
+| A hand-written `INCR`/`DECR` counter per group | yes, one string key | correct only if every release is delivered exactly once. [`examples/counter-vs-holders.ts`](./examples/counter-vs-holders.ts) delivers the release of one job three times against a real Redis and prints `{ counter: 5, groupConcurrency: 3 }`; [`group-concurrency.redis.spec.ts`](./src/group-concurrency/group-concurrency.redis.spec.ts) ("release is idempotent") holds the same case for this package. A worker that crashes never sends its `DECR`. It is simpler: one command per call, no scripts |
+| BullMQ [global concurrency](https://docs.bullmq.io/guide/queues/global-concurrency) and [rate limiter](https://docs.bullmq.io/guide/rate-limiting) | no: one value for the whole queue | built into open-source BullMQ, nothing extra to run; a rate-limited job stays in `wait`. Group keys in the rate limiter were removed in BullMQ 3.0 (same page) |
+| [BullMQ Pro groups](https://docs.bullmq.io/bullmq-pro/groups) | yes: [`group.concurrency`](https://docs.bullmq.io/bullmq-pro/groups/concurrency), global across workers; [per-group rate limit](https://docs.bullmq.io/bullmq-pro/groups/rate-limiting) | a [commercial](https://docs.bullmq.io/bullmq-pro/introduction) version from BullMQ's authors. It does more inside the queue: workers pick jobs from groups round-robin, groups can be paused, capped in size and prioritised within a group. Here a job at the limit is fetched first and then moved to `delayed`, which counts as another start (`attemptsStarted`); in exchange one capture can cover several groups (`acquireMany`) and a pool can be shared by weight (`FairShare`). This package is not tested on Pro, and its orphan cleanup must not run on Pro queues |
+| [bottleneck](https://github.com/SGrondin/bottleneck) `Group` with the Redis datastore | yes: `maxConcurrent` per key is shared through Redis | its README: queued jobs stay local to each process; the jobs of a crashed client are cleared only by `expiration`, and a job running longer than `expiration` is failed. It does more for rate shaping (`minTime`, `reservoir`, priorities) and is not tied to BullMQ. The latest npm release is 2.19.5 (2019-08-03) |
+
+The cells for BullMQ, BullMQ Pro and bottleneck come from their documentation as of 2026-11-29; the counter row comes from the reproduction and the test linked in it.
+
+## What it does
+
+- **`GroupConcurrency`** — at most N concurrent jobs per group (tenant, project, IP), shared by all replicas, with lease renewal, waiting instead of polling, and all-or-nothing capture of several groups. [GroupConcurrency](#groupconcurrency)
+- **`GroupRateLimit`** — a token bucket per group (N starts per interval). [GroupRateLimit](#groupratelimit)
+- **`FairShare`** — one pool split fairly between groups by weight. [FairShare](#fairshare)
+- **`acquireOrDelay`** — at the limit, move the BullMQ job to `delayed` with exponential backoff instead of failing it or burning an attempt. [acquireOrDelay](#acquireordelay-bullmq)
+- **`WorkerShutdown`** — drain a Worker within an orchestrator grace period, abort what does not finish, report what was interrupted. [WorkerShutdown](#workershutdown-and-shutdowndeadlineerror-bullmq)
+- **`attachDeadLetter` / `retryDeadLetter`** — copy jobs that failed for good into a dead-letter queue and replay them. [Dead-letter queue](#dead-letter-queue-bullmq)
+- **`OrphanedJobsCleanup`** — delete job hashes that no status index references, with a BullMQ version gate and an atomic check-and-delete. [OrphanedJobsCleanup](#orphanedjobscleanup-orphan-cleanup)
+- **`QueueInspector` / `toPrometheus`** — queue health (stuck active jobs, oldest waiting job, overdue delayed jobs, failed growth) as Prometheus text. [QueueInspector](#queueinspector-and-toprometheus-inspect)
+
+## Contents
+
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Entry points](#entry-points)
+- [Usage and API](#usage-and-api)
+- [Performance](#performance)
+- [Guarantees and limits](#guarantees-and-limits)
+- [Failure behavior](#failure-behavior)
+- [Compatibility](#compatibility)
+- [Testing and development](#testing-and-development)
+
+## Requirements
 
 | Peer dependency | Range | Needed by |
 |---|---|---|
@@ -74,7 +128,7 @@ All snippets in this README are excerpts from [`examples/`](./examples), which i
 | `@hoshinotatsuya/bullmq-kit/orphan-cleanup` | `OrphanedJobsCleanup`, `BULLMQ_KEYS`, `BULLMQ_SUPPORTED_VERSIONS`, `CLEANUP_DEFAULTS`, `CLEANUP_STOP_REASON`, `ORPHAN_VERDICT`, `unsupportedBullmqVersion`, types | `ioredis` (does not load `bullmq`) |
 | `@hoshinotatsuya/bullmq-kit/inspect` | `QueueInspector`, `toPrometheus`, `INSPECT_STATUSES`, type `QueueHealth` | `ioredis` (does not load `bullmq`) |
 
-`acquireOrDelay` is deliberately **not** exported from the root: `bullmq` is an optional peer, and the root entry must load in a project without it (a test loads the root with `bullmq` blocked). For `moduleResolution: node` the subpaths are also described in `typesVersions`. Every exported constant is deep-frozen.
+`acquireOrDelay` is deliberately **not** exported from the root: `bullmq` is an optional peer, and the root entry must load in a project without it (a test loads the root with `bullmq` blocked, and loading `/bullmq` then fails). A lazy `require('bullmq')` behind a root re-export would move the "bullmq is not installed" failure from process start to the first capture that hits the limit, that is, into production work under load. For `moduleResolution: node` the subpaths are also described in `typesVersions`. Every exported constant is deep-frozen.
 
 ## Usage and API
 
@@ -85,7 +139,7 @@ All snippets in this README are excerpts from [`examples/`](./examples), which i
 | Option | Default | Meaning |
 |---|---|---|
 | `prefix` | — (required) | key prefix, keys are `<prefix>:<group>`. Use a distinct prefix per system even on separate Redis instances. In Redis Cluster `acquireMany` and waiting need a hash tag (`{myapp}:slots`) |
-| `onOutcome(group, outcome)` | — | metrics hook, called after Redis answered each capture. Exceptions and rejected promises from the hook are swallowed (otherwise a slot already taken in Redis would leak to a caller that saw an exception). `group` is external input — use it as a Prometheus label only if the number of groups is bounded |
+| `onOutcome(group, outcome)` | — | metrics hook, called after Redis answered each capture (for `acquireMany`: each group with its outcome on success, each blocking group on refusal). Exceptions and rejected promises from the hook are swallowed (otherwise a slot already taken in Redis would leak to a caller that saw an exception). `group` is external input — use it as a Prometheus label only if the number of groups is bounded |
 | `cluster` | detected from the client (`isCluster`) | Redis Cluster mode: a prefix without a hash tag `{…}` is rejected in the constructor instead of surfacing as `CROSSSLOT` later |
 | `subscriber` | — | a dedicated connection (`redis.duplicate()`) for `acquireWaiting` and `withSlot(…, wait)`. Without it waiting is rejected; everything else works |
 
@@ -105,13 +159,56 @@ The client only needs `eval(script, numKeys, ...args)` (`GroupConcurrencyRedis`)
 | `holders(group)` | `{ holder, expiresInMs }[]` | live holders by deadline |
 | `clear(group)` | `number` | remove all holders (stuck slots after an incident). Running holders lose their slots and the limit is exceeded while they finish |
 
-`limit` is an integer ≥ 0 or `Infinity`: `0` closes the group, `Infinity` removes the limit (holders are still tracked). `ttlMs` is an integer in `(0, 2³¹ − 1]` (Node's timer limit; a larger value would silently become 1 ms). Compare outcomes with `ACQUIRE_OUTCOME.acquired | held | limit`, not with string literals.
+`limit` is an integer ≥ 0 or `Infinity`: `0` closes the group, `Infinity` removes the limit (holders are still tracked). `ttlMs` is an integer in `(0, 2³¹ − 1]` (Node's timer limit; a larger value would silently become 1 ms). Compare outcomes with `ACQUIRE_OUTCOME.acquired | held | limit`, not with string literals (a copy of the strings in the caller is a second vocabulary for the same thing). A Redis error is an exception, not `false`. An empty group or holder, `ttlMs ≤ 0` and a fractional or negative `limit` are rejected before Redis.
 
-**`withSlot` and slot loss.** The slot counts as lost if a renewal answers "no slot" **or** no renewal has been confirmed for `ttlMs − ttlMs/10` since the *send time* of the last confirmed one (its own timer, monotonic clock). A request into a frozen network answers neither success nor failure — with `maxRetriesPerRequest: null` (required by BullMQ) or with ioredis defaults — and measuring from the send time is the safe side: Redis set the deadline no earlier than the send. On loss the work's `signal` is aborted with `SlotLostError` (`group`, `holder`, `reason`). If the work returns a value anyway, `withSlot` **rejects** with `SlotLostDuringWorkError` (a subclass; the value is in `.value`, the loss in `.cause`): `acquired` means "all of the work ran under the slot". Renewals are single-flight (an offline queue does not accumulate them), and the release in `finally` is bounded by the slot's own lifetime. With outcome `held` (the same holder already held the slot) `withSlot` renews but does not release it.
+```ts
+  // The same with explicit acquire/release.
+  const outcome = await slots.acquire(tenantId, jobId, { limit: 3, ttlMs: 10 * 60_000 });
+  if (outcome === ACQUIRE_OUTCOME.limit) {
+    return;
+  }
+  try {
+    // ... work; renew long work with: await slots.heartbeat(tenantId, jobId, 10 * 60_000)
+  } finally {
+    await slots.release(tenantId, jobId);
+  }
+```
+
+#### Why a set of holders, not a counter
+
+An `INCR`/`DECR` counter cannot be made idempotent. A release arrives from several places (each failed attempt, stalled-job recovery, a retry), and one extra `DECR` hands out a slot nobody freed. In a measurement on a live Redis a limit of 3 let 5 jobs run, with no log line; [`examples/counter-vs-holders.ts`](./examples/counter-vs-holders.ts) reproduces it. A "do not go below zero" guard does not help: the counter stays at a valid value while the slots of two running jobs have already been handed out.
+
+Here a group is a ZSET of holders, and the score is the slot deadline:
+
+| Operation | Property |
+|---|---|
+| `acquire` | a repeated capture by the same holder returns `held` and spends no slot; expired holders are removed by the same call |
+| `release` | `ZREM` is idempotent: a repeat gives nothing away |
+| `heartbeat` | renews only a **live** slot (`XX`); after removal it returns `false` and does not take a slot past the limit |
+| a crashed holder | frees its slot by deadline, not never |
+| the group key | expires with its latest holder: groups come from external input, and without expiry the keys would accumulate |
+
+Time is the Redis server's `TIME`, not the replica's clock: replicas' clocks drift. All decisions are atomic Lua scripts.
+
+#### Retry hints: `acquireDetailed`, `reserveDetailed`
+
+At `limit`, `retryAfterMs` is the **worst case**: in how many ms a slot frees up if no holder releases or renews (Redis server time), that is, how long a slot takes to come back after its holders die. It is computed for the holder whose expiry actually opens a slot: with a limit below the number of holders (the limit was lowered at runtime) that is not the first holder but the `ZCARD − limit + 1`-th. With renewal (`withSlot`) the holder's deadline keeps moving `ttlMs` ahead, so the hint is almost always the full lease: measured (200 jobs, limit 10, 20 ms work, `ttlMs` 30 s), hint p50 29 996 ms while the actual wait for a slot was p50 560 ms. Waiting on the hint loses throughput by orders of magnitude; retry with exponential backoff from a small delay instead (`acquireOrDelay`). `null` means the outcome is not `limit` or the group is closed (`limit: 0`): it will never open by deadline. `acquire`/`reserve` return the plain outcome string.
+
+`reserve` holds a slot for preparation: like `acquire`, but it does **not** extend a slot the holder already holds (`held`, deadline unchanged). A reservation is shorter than the working lease, and extending with it would shorten the slot of running work (for example, a scheduler that reserves on every pass, including the group where work is already running). After preparation move the slot to the working lease with a normal `acquire`.
+
+#### `withSlot` and slot loss
+
+The slot counts as lost if a renewal answers "no slot" **or** no renewal has been confirmed for `ttlMs − ttlMs/10` since the *send time* of the last confirmed one (its own timer, monotonic clock `performance.now()`). A request into a frozen network answers neither success nor failure — with `maxRetriesPerRequest: null` (required by BullMQ) or with ioredis defaults — and measuring from the send time is the safe side: Redis set the deadline no earlier than the send, while the reply time is late by an RTT in the unsafe direction. An earlier check that ran only on a failed renewal never ran there: through a freezing TCP proxy it gave two holders with a limit of 1 ([`with-slot.partition.redis.spec.ts`](./src/group-concurrency/with-slot.partition.redis.spec.ts)). On loss the work's `signal` is aborted with `SlotLostError` (`group`, `holder`, `reason`). If the work returns a value anyway, `withSlot` **rejects** with `SlotLostDuringWorkError` (a subclass; the value is in `.value`, the loss in `.cause`): `acquired` means "all of the work ran under the slot". Renewals are single-flight (an offline queue does not accumulate them and does not fire them in a burst after the network returns), and the release in `finally` is bounded by the slot's own lifetime. With outcome `held` (the same holder already held the slot) `withSlot` renews but does not release it.
 
 **Holder ids must be unique system-wide.** Two queues with one prefix have overlapping job ids; use `` `${queue.name}:${job.id}` ``. A stalled job retried on a second worker while the first still runs is the same holder: the limit is exceeded by one for that time, and the first copy releases the second one's slot. If that is unacceptable, include the job's lock token in the holder.
 
-**Waiting instead of polling.** Waiters queue up in a ZSET per group; `release` publishes the name of the first *live* waiter, so one freed slot wakes one waiter. A slot freed by expiry or `clear` publishes nothing and is picked up by the fallback re-check (`pollMs`, default 1 000 ms, at most `2³¹ − 1`). A waiter registration lives three re-checks, so a dead waiter does not block the queue. A plain `acquire` does not respect the queue — mixing is allowed, but order then holds only among waiters. An already aborted `signal` returns `limit` without touching Redis.
+#### Waiting instead of polling
+
+Waiters queue up in a ZSET per group (arrival order); `release` publishes the name of the first *live* waiter (waiters with an expired registration are removed before the choice), so one freed slot wakes one waiter. A free slot goes to waiters in order: a holder takes it only if its place in the queue is below the number of free slots, so a later arrival does not overtake a waiter. A slot freed by expiry or `clear` publishes nothing and is picked up by the fallback re-check (`pollMs`, default 1 000 ms, at most `2³¹ − 1`, and not later than the hint). A waiter registration lives three re-checks, so a dead waiter does not block the queue. On `timeoutMs` or an aborted `signal` the outcome is `limit` and the waiter leaves the queue at once; an already aborted `signal` returns `limit` without touching Redis. A failed subscription (the `subscriber` disconnected) is not remembered: the next wait subscribes again.
+
+- `subscriber` is a separate connection (`redis.duplicate()`): a connection in subscribe mode accepts no other commands.
+- A plain `acquire` does not respect the queue — mixing is allowed, but order then holds only among waiters.
+- `release` is a script (remove and wake the first waiter), not a bare `ZREM`: the client needs only `eval`.
 
 ```ts
 // Waiting for a slot needs a dedicated subscriber connection.
@@ -128,7 +225,7 @@ export async function waitForSlot(group: string, holder: string): Promise<unknow
 }
 ```
 
-**Several groups at once.**
+#### Several groups at once
 
 ```ts
   // All or nothing: a refusal in one group changes nothing in the others.
@@ -142,7 +239,7 @@ export async function waitForSlot(group: string, holder: string): Promise<unknow
   );
 ```
 
-`retryAfterMs` of `acquireMany` is the maximum over the blocking groups (all of them must free up), `null` if one of them is closed. A repeated group in the list is rejected before Redis. In Redis Cluster the hash tag is checked by Redis's own rule (from the first `{` to the next `}`, empty means no tag), so `app{}{t}` is rejected.
+A refusal in any group changes **nothing** — no new slots, no deadlines of slots already held (otherwise the refused holder would keep slots in groups where it does not work). `blockedBy` lists the blocking groups; `retryAfterMs` is the maximum over them (all of them must free up), `null` if one of them is closed. A repeated group in the list is rejected before Redis. In Redis Cluster the keys of one script must be in one slot, so the prefix needs a hash tag (`{app}:project-slots`), otherwise Redis answers `CROSSSLOT`; every script of the package takes its keys only from `KEYS`. The tag is checked by Redis's own rule (from the first `{` to the next `}`, empty means no tag), so `app{}{t}` and `{}x{t}` are rejected in the constructor even though they contain `{t}`: Redis would hash the whole key.
 
 ### `GroupRateLimit`
 
@@ -176,7 +273,7 @@ export async function inPool(tenantId: string, jobId: string, weight: number): P
 }
 ```
 
-`acquire(pool, group, holder, { poolLimit, ttlMs, weight = 1, waitTtlMs = 60_000 })` → `{ outcome, retryAfterMs, share, held }`. A group's share is `max(1, ⌊poolLimit · weight / Σ weights of active groups⌋)`; active groups are those with holders and those that were refused recently (`waitTtlMs`). A group gets a slot if the pool is not full and it is below its share, or if no *waiting* group is below its share — free capacity is never idle, and one group may take the whole pool while nobody else needs it. There is no preemption: excess is given back as work finishes. Set `waitTtlMs` no lower than the retry interval of the group's jobs (`maxDelayMs` of `acquireOrDelay`), otherwise the group "disappears" between retries. Also `release(pool, group, holder)` and `holders(pool)`. In Redis Cluster the prefix needs a hash tag (one script uses three keys).
+`acquire(pool, group, holder, { poolLimit, ttlMs, weight = 1, waitTtlMs = 60_000 })` → `{ outcome, retryAfterMs, share, held }`. A group's share is `max(1, ⌊poolLimit · weight / Σ weights of active groups⌋)`; active groups are those with holders and those that were refused recently (`waitTtlMs`). A group gets a slot if the pool is not full and it is below its share, or if no *waiting* group is below its share — free capacity is never idle, and one group may take the whole pool while nobody else needs it. There is no preemption: excess is given back as work finishes. Set `waitTtlMs` no lower than the retry interval of the group's jobs (`maxDelayMs` of `acquireOrDelay`), otherwise the group "disappears" between retries and a big group takes the whole pool. Also `release(pool, group, holder)` and `holders(pool)`. In Redis Cluster the prefix needs a hash tag (one script uses three keys).
 
 ### `acquireOrDelay` (`/bullmq`)
 
@@ -190,7 +287,7 @@ export async function inPool(tenantId: string, jobId: string, weight: number): P
 
 `acquireOrDelay(job, token, acquire, options?)` accepts any capture with a hint (`acquireDetailed`, `reserveDetailed`, `acquireMany`, `GroupRateLimit.take`, `FairShare.acquire`) and returns the success outcome. At `limit` it calls `job.moveToDelayed(now + delay, token)` and throws BullMQ's `DelayedError`: the job is neither failed nor charged an attempt.
 
-The delay is `minDelayMs · 2ⁿ`, where `n` is the number of previous delays of this job (`attemptsStarted − attemptsMade − 1`), capped by the smaller of `maxDelayMs` and the hint (for a closed group: `closedGroupDelayMs`), plus a random jitter in `[0, max(jitterMs, delay · jitterFraction))`. An exact hint (`GroupRateLimit`) is used as is.
+The delay is `minDelayMs · 2ⁿ`, where `n` is the number of previous delays of this job (`attemptsStarted − attemptsMade − 1`), capped by the smaller of `maxDelayMs` and the hint (for a closed group: `closedGroupDelayMs`), plus a random jitter in `[0, max(jitterMs, delay · jitterFraction))`: the spread grows with the delay, otherwise the jobs of one wave would wake up together. An exact hint (`GroupRateLimit`) is used as is. Earlier versions used the hint itself as the delay, and with renewal the hint is about the full lease: every job at the limit waited about 30 s while slots were free within milliseconds (see [Performance](#performance)).
 
 | Option | Default (`DELAY_ON_LIMIT_DEFAULTS`) |
 |---|---|
@@ -203,9 +300,11 @@ The delay is `minDelayMs · 2ⁿ`, where `n` is the number of previous delays of
 | `now`, `random` | `Date.now`, `Math.random` (for tests) |
 
 - Every delay is a new *start* of the job: `attemptsStarted` grows, so a Worker's `maxStartedAttempts` counts delays too — leave room for them or do not set it. `attemptsMade` is not affected.
+- `maxTotalWaitMs` counts from creation: a job with `delay: 10 min` and a cap of 5 min fails at its first delay.
 - Invalid options and an empty `token` are rejected **before** the capture (without the token BullMQ would substitute `'0'` and `moveToDelayed` would skip the lock check). A failing `moveToDelayed` (lock lost) is rethrown as is.
 - `delayResolver(options)(retryAfterMs, delaysSoFar)` exposes the delay computation.
 - Redis calls have no deadline of their own: a client with `maxRetriesPerRequest: null`, required by BullMQ, holds commands forever while Redis is unreachable. Give the limiter its own client with `commandTimeout`.
+- The job is a structural type (`moveToDelayed`), not BullMQ's `Job`: the project has its own copy of bullmq.
 
 ### `WorkerShutdown` and `ShutdownDeadlineError` (`/bullmq`)
 
@@ -224,12 +323,12 @@ process.once('SIGTERM', () => {
 
 `track(processor)` wraps the processor (in-flight accounting and a `signal` that the shutdown deadline aborts, merged with BullMQ's own signal); `attach(worker)` binds the Worker; `inFlight()` lists running job ids; `close({ deadlineMs, abortGraceMs = 1000, handBackDelayMs = 1000 })` → `{ drained, interrupted, handedBack, durationMs }`:
 
-1. `pause(true)` — stop taking jobs without waiting for running ones;
+1. `pause(true)` — stop taking jobs without waiting for running ones (otherwise the Worker would take new jobs while draining);
 2. wait for started jobs until `deadlineMs` (tracked by the wrapper, not by events: a job delayed with `DelayedError` emits neither `completed` nor `failed`);
 3. on deadline abort their signals with `ShutdownDeadlineError`, give them `abortGraceMs`, then `close(true)`; otherwise a normal `close()`;
 4. report. Interrupted jobs will run again on another worker (stalled recovery) — that is why their ids are returned.
 
-A job that the Worker picked up after shutdown started (BullMQ's pause does not cancel a blocking fetch already in progress) is not run: it is handed back with `moveToDelayed(now + handBackDelayMs)` and listed in `handedBack`. All three durations must be numbers in `[0, 2³¹ − 1]`; otherwise `close` rejects before the first step, and the rejection is not cached. A second `close` returns the same report.
+BullMQ's own signal (job cancellation) is forwarded to the wrapper's signal by an event, not with `AbortSignal.any`: in BullMQ 5.72 it is not a native `AbortSignal`, and `AbortSignal.any` failed every job (found by the `test:oldest` run). A job that the Worker picked up after shutdown started (BullMQ's pause does not cancel a blocking fetch already in progress) is not run: it is handed back with `moveToDelayed(now + handBackDelayMs)` — not "now", or the same Worker would pick it up in a loop — and listed in `handedBack`. Keep `deadlineMs` below the pod's grace period with room for `close`: SIGKILL comes after it. All three durations must be numbers in `[0, 2³¹ − 1]` (Node silently turns larger values and `NaN` into 1 ms); otherwise `close` rejects before the first step, and the rejection is not cached, so a retry with valid options shuts down. A second `close` returns the same report.
 
 ### Dead-letter queue (`/bullmq`)
 
@@ -246,9 +345,16 @@ export async function replayDeadLetters(): Promise<void> {
 }
 ```
 
-`attachDeadLetter(worker, deadQueue, { onError? })` returns a detach function. A job is copied only when it failed **for good** — judged by the job state (`failed`), not by the event, which BullMQ emits on every failed attempt. The copy (`DeadLetterEntry`: `queue`, `jobId`, `name`, `data`, `opts`, `failedReason`, `stacktrace`, `attemptsMade`, `failedAt`) has a deterministic id (queue, job id, failure time), so a repeated event creates no duplicate. Write failures go to `onError` (otherwise they are ignored: an exception in a Worker event handler would crash the process).
+`attachDeadLetter(worker, deadQueue, { onError? })` returns a detach function. A job is copied only when it failed **for good** (attempts exhausted or `UnrecoverableError`) — judged by the job state (`failed`), not by the event, which BullMQ emits on every failed attempt. Without the copy a failed job is removed by the retention policy together with its reason. The copy (`DeadLetterEntry`: `queue`, `jobId`, `name`, `data`, `opts`, `failedReason`, `stacktrace`, `attemptsMade`, `failedAt`) has a deterministic id (queue, job id, failure time), so a repeated event creates no duplicate. Write failures go to `onError` (otherwise they are ignored: an exception in a Worker event handler would crash the process).
 
-`retryDeadLetter(entry, targetQueue)`: if the original is still in `failed` — `retry()` it (`'retried'`); if retention already removed it — add it again with the same id and safe options only (`DEAD_LETTER.RETRY_OPTS`: `attempts`, `backoff`, `priority`, `removeOnComplete`, `removeOnFail`, `lifo`) (`'readded'`); if it exists in another state — reject (a retry would duplicate it). Then the dead-letter entry is removed. A queue-name mismatch is rejected.
+`retryDeadLetter(entry, targetQueue)`: if the original is still in `failed` — `retry()` it (`'retried'`); if retention already removed it — add it again with the same id and safe options only (`DEAD_LETTER.RETRY_OPTS`: `attempts`, `backoff`, `priority`, `removeOnComplete`, `removeOnFail`, `lifo`; no `repeat`, `delay`, `parent`) (`'readded'`); if it exists in another state — reject (a retry would duplicate it). Then the dead-letter entry is removed. A queue-name mismatch is rejected.
+
+### Migrating from hand-written implementations
+
+- **Defects the package closes.** A `heartbeat` of an expired slot took it again past the limit (`ZADD` without `XX` revived the slot); "already holds" is checked before the limit (otherwise a repeat by a holder at a full limit was refused); a pre-check without extending a held slot is `reserve`.
+- **What the package does not have.** A mode without a holder deadline (the whole group key carries the deadline and activity extends it) for jobs that normally wait longer than any threshold; a second key with an index of addresses and giving a slot back through a cooldown; penalties and cooldowns per IP and host — a different mechanism.
+- **Use a new key prefix.** ZSET commands on an old string counter key answer `WRONGTYPE` on every call right after rollout, and the scores of earlier ZSETs are replica clock or capture time, not a deadline by the server's `TIME`. Old keys simply expire.
+- **Test on a real Redis, not on `ioredis-mock`:** its Lua uses 32-bit integers, `TIME × 1000` overflows into a negative "now", and slot deadlines do not work there at all.
 
 ### `OrphanedJobsCleanup` (`/orphan-cleanup`)
 
@@ -266,34 +372,60 @@ const cleanup = new OrphanedJobsCleanup(redis, {
 });
 ```
 
-**Version gate.** Before each queue the cleanup reads `<queue>:meta` field `version` (`bullmq:X.Y.Z`, written by every `new Queue`). A queue outside the tested ranges — or without the field — is **not cleaned** and is listed in `report.unsupportedQueues` with a reason. Tested ranges (`BULLMQ_SUPPORTED_VERSIONS.RANGES`): **5.72.0 … 5.81.x** and **6.0.0 … 6.7.x**; the full suite runs against each of the four bounds. Pre-releases are older than their release and are refused. `unsupportedBullmqVersion(raw)` returns the refusal reason or `null`.
+**Without a `logger` a refusal is silent:** a queue of an unknown BullMQ version or with a nested queue is not cleaned, and the report looks like "no orphans" (`scanned=0`). Pass a logger or read `report.unsupportedQueues`. An empty list of queues is rejected in the constructor: `:*` from an empty prefix would walk all of Redis. For a first run on an unfamiliar installation use `dryRun: true`: `orphanKeys` (what would be deleted) and `keptKeys` (what stayed and why) by category, nothing deleted.
 
-**One script per candidate.** A candidate (absent from the index snapshot) is checked and deleted by one Lua script, so a job cannot enter an index between check and delete. The script keeps the hash if: it is not a hash; a prefix before any `:` in the job id is itself a BullMQ queue (`kept.nested`); the job has a live `:lock` (`kept.locked`); the id is in any status index — `prioritized`, `delayed`, `completed`, `failed`, `waiting-children`, `stalled`, `wait`, `active`, `paused` (an index of an unexpected type → `kept.unverifiable`); it is younger than `graceMs` by its `timestamp` against the Redis clock; it lacks `name` and `opts` (`kept.notJob`); it has no `timestamp` (`kept.untimestamped`, unless `deleteUntimestamped`); a pending deduplicated job (`dn:`) points at it. Otherwise it deletes the hash and the same tails BullMQ deletes (`:logs`, `:dependencies`, `:processed`, `:failed`, `:unsuccessful`) and a deduplication key `de:` that points at it. `:lock` is never deleted.
+**Version gate.** The cleanup deletes keys and knows BullMQ's key layout, so before each queue it reads `<queue>:meta` field `version` (`bullmq:X.Y.Z`, written by every `new Queue`). A queue outside the tested ranges — or without the field — is **not cleaned** and is listed in `report.unsupportedQueues` with a reason and in the log: "could not determine" does not mean "familiar layout". Tested ranges (`BULLMQ_SUPPORTED_VERSIONS.RANGES`, one per tested major): **5.72.0 … 5.81.x** and **6.0.0 … 6.7.x** (`MIN` is the lower bound, `MAX_MINOR` the last tested minor; patches inside it are accepted). All four bounds are tested, not declared: `pnpm test` runs the full suite against each of them (aliases in devDependencies). Below 5.72.0 there is no `keepLastIfActive` (the `dn:` key), and the suite is red on 5.71.1. The upper bound is a minor, not a major: BullMQ introduces service keys in minors (`dn:` in 5.72, `repeat:` job schedulers in 5.16, relay in 6.x). A test keeps each bound equal to the version of the alias the suite runs against, so raising a devDependency without raising the bound is red. A major outside the list (7, 4) is refused. Pre-releases are older than their release and are refused (`5.72.0-beta.1`, `6.0.0-beta.1`). `unsupportedBullmqVersion(raw)` returns the refusal reason or `null`.
+
+**BullMQ 6 versus 5** — compared by source (Lua and `QueueKeys` of installed 5.81, 6.0 and 6.7) and by running the suite: names and types of queue keys are the same, and the job hash, `de:`/`dn:` and tails are written with the same fields. Differences the cleanup accounts for:
+
+- pause no longer moves `wait` into the `paused` list: jobs of a paused queue stay in `wait`. The `paused` list is a leftover of queues paused under BullMQ 5 (BullMQ 6 moves it back to `wait` on `resume`); the cleanup still checks it — the jobs in it are alive;
+- BullMQ 6 relay keeps its keys in `<prefix>::relay:{<ns>}:…` — with an EMPTY segment after the prefix, outside the queue space `<prefix>:<name>:…`. But if the relay prefix equals a queue prefix (`bull:orders`), its keys lie INSIDE that queue's space, and node and held-message hashes (without `timestamp`) would be deleted on the second sighting with `deleteUntimestamped` (probed on 6.7.7). So a key with an empty segment right after the queue prefix (`<queue>::…`) never becomes a candidate.
+
+The key vocabulary is checked against the installed BullMQ's `QueueKeys.getKeys()` in every run (BullMQ's own `Queue.removeOrphanedJobs` is built on it), and the status indexes against the keys of a real queue holding job ids in every state: a new index in BullMQ is a red test, not deleted live jobs.
+
+| | This package | Why |
+|---|---|---|
+| `waiting-children` among indexes | included | without it the hash of a flow parent waiting for its children is deleted as an orphan |
+| job id with `:` | allowed; service tails are recognised by a pattern | skipping any suffix with `:` would hide orphans with such ids |
+| TTL on live hashes | **none** | with unbounded waiting in the queue a TTL loses the job body |
+| several queues with a shared budget | yes | one run does not grow with the number of queues |
+| confirmation before delete | check and delete in one Lua script per hash | a job cannot enter an index between check and delete |
+| a queue whose prefix is nested in the cleaned one | **the whole queue is refused**, plus a check in the script for each candidate | a BullMQ prefix may contain `:`: queue `x` with prefix `bull:jobs` lives in keys `bull:jobs:x:*`, and its live jobs are indistinguishable from orphans by the indexes of `bull:jobs` |
+| a hash without `timestamp` | **not deleted** (option `deleteUntimestamped`) | a service hash of a BullMQ version the cleanup does not know looks the same |
+| a key `<queue>::…` (empty segment after the prefix) | **not a candidate** | that is how BullMQ 6 separates relay; with a relay prefix equal to the queue prefix its hashes are inside the queue space. A job whose id starts with `:` is merely not cleaned |
+
+About TTL: if waiting in the queue is not bounded, a TTL on the hash loses the job body in production. If the project bounds waiting by design, a TTL (for example 24 h) is safe — then it stays a separate mechanism of the project. The package sets no TTL: a safe deadline is knowledge of the project, not of the cleanup.
+
+**One script per candidate.** A candidate (absent from the index snapshot) is checked and deleted by one Lua script, and the scripts of a batch go in one pipeline, so a job cannot enter an index between check and delete. The script keeps the hash if: it is not a hash (`TYPE` inside the script); a prefix before any `:` in the job id is itself a BullMQ queue — a hash `P:meta` with `version` or `opts.maxLenEvents`, or a string `P:id` (`kept.nested`; a full scan that sees `P:meta`/`P:id` refuses the whole queue before deleting); the job has a live `:lock` (`kept.locked`); the id is in any status index — `prioritized`, `delayed`, `completed`, `failed`, `waiting-children` (`ZSCORE`), `stalled` (`SISMEMBER`), then `wait`, `active`, `paused` (`LPOS`; lists go last because `LPOS` of an absent id walks the whole list — 15 ms per million items on Redis 7.4; an index of an unexpected type → `kept.unverifiable`); it is younger than `graceMs` by its `timestamp` against the Redis clock (a timestamp from the future is young too; a non-numeric one means unknown age and the hash stays); it lacks `name` and `opts`, which `storeJob.lua` writes in the same `HMSET` (`kept.notJob`); it has no `timestamp` (`kept.untimestamped`, unless `deleteUntimestamped`, then on the second sighting and not before `graceMs`); a pending deduplicated job (`dn:`) points at it. Otherwise it deletes the hash and the same tails BullMQ deletes (`:logs`, `:dependencies`, `:processed`, `:failed`, `:unsuccessful`, as in `removeJobKeys.lua`) and a deduplication key `de:` that points at it, together with `dn:` — otherwise the deduplication id would stay taken forever and every new job would silently "deduplicate" into a job that does not exist. `:lock` is never deleted: a lock means a worker may still hold the job; it expires on its own.
+
+Keys known in advance go in `KEYS`; `de:`/`dn:` are built by the script from the queue prefix (the deduplication id is known only inside), as BullMQ itself does. In Redis Cluster BullMQ works only with a hash tag in the prefix, so these keys are in the same slot. A probe on Redis 7.4 in cluster mode: the script reads and deletes an undeclared key of the same slot (with and without a `#!lua` shebang); only a key of another slot or another node is refused. Dragonfly rejects undeclared keys by default, but BullMQ itself requires `--default_lua_flags=allow-undeclared-keys` there.
+
+**Flow.** BullMQ 5.81 creates no `:children` and `:parent` keys: the link is the fields `parentKey`/`parent` in the child hash and the parent's tails `:dependencies`, `:processed`, `:failed`, `:unsuccessful`. Every hash of the tree is in a status index (the parent in `waiting-children`, the children in theirs). A test on a real tree (grandchild and child completed, second child delayed) checks that among all keys of the queue the filter makes exactly the four tree hashes candidates.
 
 | Option | Default (`CLEANUP_DEFAULTS`) | Meaning |
 |---|---|---|
 | `queuePrefixes` | — (required, non-empty) | `bull:<name>` per queue. An empty list is rejected: `:*` from an empty prefix would walk all of Redis |
-| `dryRun` | `false` | delete nothing; `orphanKeys` lists what would be deleted |
-| `deleteUntimestamped` | `false` | delete hashes without `timestamp` on the second sighting, not earlier than `graceMs` |
+| `dryRun` | `false` | delete nothing; `orphanKeys` lists what would be deleted, and the orphan share is computed from it |
+| `deleteUntimestamped` | `false` | delete hashes without `timestamp` on the second sighting, not earlier than `graceMs`. In plain BullMQ late writes check `EXISTS` first, so such orphans hardly occur, while the risk of deleting a service hash is high |
 | `graceMs` | 60 000 | a younger hash is never deleted |
 | `maxJobsPerRun` | 5 000 | job hashes checked per run |
-| `maxScannedKeysPerRun` | 200 000 | keys returned by SCAN per run, tails included |
-| `maxRunMs` | 60 000 | run duration cap (checked between batches) |
-| `maxSnapshotZsetSize` | 100 000 | larger sorted sets are not snapshotted; their jobs are checked by `ZSCORE` in the script |
-| `maxSnapshotListSize` | 1 000 000 | a longer status list skips the queue for this run (`unsnapshottedIndexes`); `Infinity` disables the cap (the client then needs no `llen`) |
-| `maxListScan` | 1 000 000 | `LPOS … MAXLEN` per candidate; a longer list without the id near its start → `kept.unverifiable`. `Infinity` — no cap; `0` is rejected |
-| `maxListWorkPerBatch` | 1 000 000 | shrink delete batches so that candidates × list length stays below this |
+| `maxScannedKeysPerRun` | 200 000 | keys returned by SCAN per run, tails included (there can be many times more tails than jobs) |
+| `maxRunMs` | 60 000 | run duration cap (checked between batches): SCAN with MATCH over tens of millions of keys walks all of them with few matches |
+| `maxSnapshotZsetSize` | 100 000 | larger sorted sets are not snapshotted (`completed` without `removeOnComplete` holds millions of ids); their jobs are checked by `ZSCORE` in the script. Lists are always snapshotted: a list check is `LPOS`, O(N) per id |
+| `maxSnapshotListSize` | 1 000 000 | a longer status list skips the queue for this run (`unsnapshottedIndexes`): the snapshot holds ids in process memory, and 10 M ids in `wait` are hundreds of MB. `Infinity` disables the cap (the client then needs no `llen`) |
+| `maxListScan` | 1 000 000 (since 0.9.0; previously `Infinity`) | `LPOS … MAXLEN` per candidate; a longer list without the id near its start → `kept.unverifiable`, and the orphans of such a queue wait until the list shrinks. The default comes from the measurement in [Performance](#performance). `Infinity` — no cap; `0` is rejected (Redis reads `MAXLEN 0` as "the whole list") |
+| `maxListWorkPerBatch` | 1 000 000 | shrink delete batches so that candidates × list length stays below this: Redis runs a pipeline in a row, and 100 orphans with a million-item `wait` would hold it for 1.5 s |
 | `scanCount`, `batchSize`, `snapshotPage` | 500, 100, 10 000 | SCAN `COUNT`, candidates per pipeline, snapshot page; `0` is rejected |
 | `highOrphanShare` | 0.1 | share of orphans that sets `report.highOrphanShare` |
 | `reportKeysLimit` | 100 | keys returned in `orphanKeys` and per reason in `keptKeys` |
-| `logger` | — | `{ log, warn, debug? }` (works with `console` and Nest `Logger`) |
-| `scanClients` | the main client | Redis Cluster: SCAN covers one node — pass the masters, as a list or a function (`() => cluster.nodes('master')`, called every run, so failover is followed) |
-| `runLockKey` | — | `SET NX PX` run lock for `maxRunMs` + 30 s; taken → `lockedOut: true` |
+| `logger` | — | `{ log, warn, debug? }` (works with `console` and Nest `Logger`): a line per orphan (debug), the summary (log), truncation, unverifiable and large indexes (warn) |
+| `scanClients` | the main client | Redis Cluster: SCAN covers one node — pass the masters, as a list or a function (`() => cluster.nodes('master')`, called every run, so failover is followed). The cursor is kept per node object; check and delete go through the main client. An empty list is rejected |
+| `runLockKey` | — | `SET NX PX` run lock for `maxRunMs` + 30 s; taken → `lockedOut: true`; only its own lock is released |
 | `now` | `Date.now` | for tests |
 
-`run()` → `CleanupReport`: `scanned`, `scannedKeys`, `deleted`, `durationMs`, `orphans`, `orphanKeys`, `highOrphanShare`, `dryRun`, `kept` (`alive`, `locked`, `young`, `unknownAge`, `notHash`, `unverifiable`, `untimestamped`, `notJob`, `nested`, `errors`), `keptKeys`, `truncatedBy` (`CLEANUP_STOP_REASON`: `jobs` | `keys` | `time` | `null`), `unsnapshottedIndexes`, `unsupportedQueues`, `lockedOut`. Concurrent `run()` calls on one instance share one run. Scripts run by SHA (`EVALSHA`, falling back to `EVAL` on `NOSCRIPT`). Between batches the process yields with `setImmediate`. `ORPHAN_VERDICT` names the script's per-candidate answers; `BULLMQ_KEYS` is the key vocabulary (checked against BullMQ's own `QueueKeys.getKeys()` in every test run). `OrphanedJobsCleanup.isJobKeySuffix(suffix)` says whether a key suffix after the queue prefix is a job hash (not a service key, a per-job tail or a nested space).
+`run()` → `CleanupReport`: `scanned`, `scannedKeys`, `deleted`, `durationMs`, `orphans`, `orphanKeys`, `highOrphanShare`, `dryRun`, `kept` (`alive`, `locked`, `young`, `unknownAge`, `notHash`, `unverifiable`, `untimestamped`, `notJob`, `nested`, `errors` — a command error in a pipeline reply counts as `errors`, not as deleted), `keptKeys`, `truncatedBy` (`CLEANUP_STOP_REASON`: `jobs` | `keys` | `time` | `null`), `unsnapshottedIndexes`, `unsupportedQueues`, `lockedOut`. Concurrent `run()` calls on one instance share one run; between replicas use `runLockKey`. Scripts run by SHA (`EVALSHA`; the check script is about 2.5 KB of text), falling back to `EVAL` on `NOSCRIPT` (Redis restart, `SCRIPT FLUSH`, failover); a client without `evalsha` uses `EVAL`. The stop position at a cap is the SCAN cursor plus the number of keys already seen in that batch, so a batch with more hashes than `maxJobsPerRun` does not restart from its beginning every run. Between SCAN batches, snapshot pages and delete batches the process yields with `setImmediate` (not `await Promise.resolve()`, which lets neither timers nor I/O run). `ORPHAN_VERDICT` names the script's per-candidate answers; `BULLMQ_KEYS` is the key vocabulary. `OrphanedJobsCleanup.isJobKeySuffix(suffix)` says whether a key suffix after the queue prefix is a job hash (not a service key, a per-job tail or a nested space).
 
-**Not supported:** BullMQ Pro groups (their jobs live in group keys the cleanup does not know and would look orphaned — do not run it on Pro queues); a client with ioredis `keyPrefix` (rejected in the constructor; BullMQ does not support it either). The cleanup sets no TTL on live hashes: a safe TTL depends on how long your jobs may wait.
+**Not supported:** BullMQ Pro groups (by Pro's description their jobs live in group keys, not in `wait`; the cleanup does not know those indexes and would see the jobs as orphans — not tested on Pro, do not run it on Pro queues); a client with ioredis `keyPrefix` (rejected in the constructor; BullMQ does not support it either).
 
 ### `QueueInspector` and `toPrometheus` (`/inspect`)
 
@@ -314,14 +446,77 @@ createServer((_request, response) => {
 |---|---|
 | `counts` | size of each index in `INSPECT_STATUSES` (`wait`, `active`, `paused`, `delayed`, `prioritized`, `waiting-children`, `completed`, `failed`) |
 | `paused` | `meta.paused` (BullMQ 5 and 6) |
-| `unexpectedTypes` | status keys of a wrong type — not read; their count `0` means "not read" |
-| `stuckActive` | `{ count, scanned, sample }`: the `maxActiveScan` **oldest** active jobs without `:lock` |
+| `unexpectedTypes` | status keys of a wrong type — not read; their count `0` means "not read", and the other queues' snapshots do not fail |
+| `stuckActive` | `{ count, scanned, sample }`: the `maxActiveScan` **oldest** active jobs (from the tail of the list: a worker puts a new job at the head) without `:lock` — the lock expired, so the worker died or does not renew |
 | `oldestWaitAgeMs` | age of the oldest waiting job over `wait` and `paused`; `null` — none |
-| `delayedOverdueMs` | how late the earliest delayed job is; `null` — none |
+| `delayedOverdueMs` | how late the earliest delayed job is (growing means nobody moves delayed jobs to wait); `null` — none |
 | `failedIncrease` | growth of `failed` since this instance's previous snapshot; `null` on the first |
 | `orphans` | orphan count via a dry-run cleanup with `orphans: true` (or cleanup options); a SCAN of the whole queue space — run it rarely; `null` otherwise |
 
-`toPrometheus(health, metricPrefix = 'bullmq_queue')` renders gauges `_jobs{queue,state}`, `_paused`, `_unexpected_type_keys`, `_stuck_active`, `_oldest_wait_age_seconds`, `_delayed_overdue_seconds`, `_orphans`. Unknown values are omitted rather than rendered as `0`. Labels are escaped; the only label besides `state` is the queue prefix. On BullMQ 6 a paused queue keeps its jobs in `wait`, so exclude `bullmq_queue_paused == 1` from alerts on wait age.
+`toPrometheus(health, metricPrefix = 'bullmq_queue')` renders gauges `_jobs{queue,state}`, `_paused`, `_unexpected_type_keys`, `_stuck_active`, `_oldest_wait_age_seconds`, `_delayed_overdue_seconds`, `_orphans`. Unknown values are omitted rather than rendered as `0`: "zero" and "not measured" are different answers. Labels are escaped; the only label besides `state` is the queue prefix. On BullMQ 6 a paused queue keeps its jobs in `wait` (`counts.wait` grows, `counts.paused` is zero, and `oldestWaitAgeMs` grows as in a queue without workers), so exclude `bullmq_queue_paused == 1` from alerts on wait age; on BullMQ 5 the same rule works unchanged.
+
+## Performance
+
+### `GroupConcurrency`
+
+Measured with `bench/capacity.cjs` (`pnpm build && scripts/with-redis.sh node bench/capacity.cjs`): Redis 7.4 in docker on a laptop, ioredis clients in one process. A pair is `acquire` + `release` (a `limit` refusal is one script).
+
+| callers | one group, limit 10 | 10 k groups, limit 10 |
+|---|---|---|
+| 1 | 2.6 k pairs/s, p99 1.3 ms | 2.7 k/s, p99 1.1 ms |
+| 8 | 8.2 k/s, p99 2.7 ms | 8.6 k/s, p99 2.2 ms |
+| 32 | 24 k/s, p99 4.1 ms | 19 k/s, p99 4.4 ms |
+| 128 | 42 k/s, p99 7.3 ms | 36 k/s, p99 7.2 ms |
+
+- **The number of holders in a group does not affect the cost:** a capture with 0, 1 000 and 100 000 holders — p50 0.18 ms, p99 up to 0.9 ms (ZSET: removing expired holders and `ZCARD` are logarithmic). The exception is the moment all holders of a big group expire at once: the next call removes them, a one-off O(N).
+- **Memory:** 141 bytes per group with one holder (100 k groups — 13 MB). Groups keyed by external input live no longer than their latest holder, so memory is bounded by the rate of new groups × `ttlMs`, not by their total number.
+- **The ceiling is one Redis thread:** all decisions are scripts on one node. In Redis Cluster a prefix with a hash tag puts ALL groups on one shard, so a cluster does not raise the ceiling; several prefixes (several `GroupConcurrency` instances) on different shards do.
+- Each work in `withSlot` adds a renewal every `ttlMs / 3`: 10 k concurrent works with `ttlMs` 30 s are another 1 k scripts/s.
+
+**Retrying at the limit: the hint versus backoff and waiting.** One hot group, limit 10, 20 ms work, `ttlMs` 30 s, 200 jobs — exactly the case where the `retryAfterMs` hint (the worst case) is almost the slot lease.
+
+| path | total | slot wait p50 / max | Redis scripts |
+|---|---|---|---|
+| `acquireOrDelay` 0.5.1 (delay = hint), BullMQ 5.81, Worker concurrency 50 | 90.9 s | 60.2 s / 90.7 s | 497 captures + 2 184 BullMQ |
+| `acquireOrDelay` 0.6.0 (backoff from 100 ms) | 2.5 s | 0.57 s / 2.3 s | 771 captures + 1 543 BullMQ |
+| `withSlot`, retry by polling min(50 ms, hint) (0.5.1 and 0.6.0 alike; hint p50 29 997 ms) | 1.06 s | 0.56 s / 1.04 s | 2 100 (1 900 `limit` refusals) |
+| `withSlot(..., { timeoutMs })` 0.6.0 — waiting for a release | 0.47 s | 0.24 s / 0.45 s | 590 |
+
+Measured with `bench/acquire-or-delay-load.cjs` and `bench/slot-wait-load.cjs` (`pnpm build && scripts/with-redis.sh node bench/<script> <dist> 200 10 20 30000 [poll|wait]`), Redis 7.4 in docker on a laptop. The ideal is 400 ms (200 / 10 × 20). The first version of waiting woke the FIRST waiter on every release, and several releases at once woke the same one: 3.3 s with a re-check every second. Now the taker wakes the next waiters by the number of free slots left.
+
+### Orphan cleanup
+
+Measured with `bench/orphan-cleanup.cjs` (`pnpm build && scripts/with-redis.sh node bench/orphan-cleanup.cjs`): Redis 7.4 in docker on a laptop; a queue of 100 k job hashes (90 k in `completed`, 10 k orphans) next to 1 M unrelated keys; Redis latency is measured by PING from another connection during the run.
+
+| scenario | run | hashes/s | neighbour PING p50 / p99 / max |
+|---|---|---|---|
+| empty status lists | 1.3 s | 78 k | 0.36 / 3.3 / 5.4 ms |
+| `wait` with 100 k | 12.1 s | 8.2 k | 9.9 / 15 / 41 ms |
+
+- Unrelated keys are almost free: SCAN with MATCH walked 1.1 M keys and the run took 1.3 s.
+- **The cost is orphans × length of the status lists.** The orphan check in the script runs `LPOS` over `wait`, `active`, `paused`, and an absent id walks a list fully: about 1 ms per orphan per 100 k items (here 10 k orphans × 100 k = +10.8 s). All that time Redis is busy with scripts and neighbouring commands wait: PING p50 grew 27×.
+- When it is dangerous: a queue with a long `wait` (a processing backlog) and a mass desync at the same time — that is, exactly during an incident. `maxListScan` caps it (orphans with a long list stay until it shrinks, `kept.unverifiable`), or a lower `maxJobsPerRun` (the cost is split over runs).
+
+**The `maxListScan` cap — the measurement behind the default** (`node bench/orphan-cleanup.cjs list-scan` and `list-scan-beyond` under `scripts/with-redis.sh`, Redis 7.4 in docker on a laptop, 2026-11-21). 20 k hashes, 2 k of them orphans; no orphan is in `wait`, so every `LPOS` goes up to the cap — the worst case. PING from a neighbouring connection every 2 ms; three repetitions per point, the p99 column is the spread across repetitions.
+
+| `wait` length | `maxListScan` | run | deleted / unverified | PING p50 | PING p99 |
+|---|---|---|---|---|---|
+| 10 k | `Infinity` | 0.3 s | 2000 / 0 | 0.9–1.4 ms | 8.8–12.2 ms |
+| 10 k | 1 M | 0.3 s | 2000 / 0 | 0.9–1.2 ms | 8.0–8.8 ms |
+| 100 k | `Infinity` | 2.4 s | 2000 / 0 | 8.5–9.3 ms | 11.3–13.3 ms |
+| 100 k | 1 M | 2.3 s | 2000 / 0 | 8.7–8.9 ms | 10.4–11.4 ms |
+| 100 k | 10 k | 0.3 s | 0 / 2000 | 1.8–1.9 ms | 3.6–4.6 ms |
+| 1 M | `Infinity` | 22 s | 2000 / 0 | 8.2–8.3 ms | 9.8–12.1 ms |
+| 1 M | 1 M | 22 s | 2000 / 0 | 8.3–8.6 ms | 12.4–14.0 ms |
+| 1 M | 100 k | 2.9 s | 0 / 2000 | 1.1 ms | 5.0–5.3 ms |
+| 1 M | 10 k | 0.8 s | 0 / 2000 | 1.8–2.0 ms | 5.5–8.5 ms |
+| 3 M, `maxSnapshotListSize: Infinity` | `Infinity` | 11 s (300 orphans) | 300 / 0 | 27.6 ms | 31.2 ms (max 51 ms) |
+| 3 M, `maxSnapshotListSize: Infinity` | 1 M | 4.9 s | 0 / 300 | 7.7 ms | 9.5 ms (max 16 ms) |
+
+- Up to a million, the neighbour's p99 does not depend on the cap: the delete pipeline is already bounded by `maxListWorkPerBatch` (about 15 ms of work per pipeline), and Redis answers others between pipelines. The cost of a long `wait` is the run duration and p50 (Redis is busy almost the whole run), not p99.
+- Only ONE script is not split by anything: `LPOS` over a list longer than a million runs fully in one command. That is visible only with the snapshot cap lifted (`maxSnapshotListSize` defaults to a million too): with 3 M and no cap the neighbour's p99 is 31 ms, max 51 ms.
+- Hence the default of 1 M: within the default snapshot cap the behavior is the same as without a cap (all orphans are deleted), and a lifted snapshot cap no longer opens an unbounded script. A cap of 100 k lowered p99 with a million-item `wait` from about 12 to about 5 ms but left ALL orphans of any queue with a backlog above 100 k uncleaned; if p99 matters more to you than cleaning during a backlog, set it explicitly.
+- **Why not "search only near the ends of the list".** New jobs enter `wait` at the head (`LPUSH`) or the tail (`RPUSH` with `lifo`), so a window near the ends looks sufficient. But the snapshot of a long list is read page by page, not atomically: an `LREM` in the middle of the list during the read (job removal, `promote`, `changePriority`) shifts items from the unread part into the read part. A job that has been in the middle for a long time is missed by the snapshot, its `timestamp` is old, the grace period does not protect it, and only the full `LPOS` in the delete script finds it. So the full `LPOS` is a safeguard, not an inefficiency; `maxListScan` and `maxJobsPerRun` bound its cost.
 
 ## Guarantees and limits
 
@@ -330,8 +525,9 @@ createServer((_request, response) => {
 - **Bounded key space:** group keys expire with their latest holder; rate buckets expire when full; waiter queues expire with their registrations. Memory is bounded by the rate of new groups × `ttlMs`, not by their total number (≈ 141 bytes per group with one holder).
 - **Throughput ceiling:** one Redis thread. On a laptop with Redis 7.4 in docker: 2.6 k acquire+release pairs/s for one caller, 42 k/s for 128 callers (p99 7.3 ms); cost does not depend on the number of holders in a group. A hash tag puts all groups of one prefix on one cluster shard — use several prefixes to scale out.
 - **`retryAfterMs` is a worst case**, not a schedule: with renewal it is almost always the full `ttlMs`. Waiting on it loses throughput by orders of magnitude (measured: 200 jobs, limit 10, 20 ms work, `ttlMs` 30 s — 91 s with the hint as delay, 2.5 s with exponential backoff, 0.47 s with waiting).
-- **Orphan cleanup cost** is orphans × length of the status lists (`LPOS` walks a list fully for an absent id): about 1 ms per orphan per 100 k list items, during which Redis serves others more slowly. `maxListScan`, `maxListWorkPerBatch` and `maxJobsPerRun` bound it; numbers in [`bench/`](./bench).
-- **The dead-letter copy is best effort:** it is made by an event in the worker process; a process that dies between the failure and the copy does not make it.
+- **Orphan cleanup cost** is orphans × length of the status lists (`LPOS` walks a list fully for an absent id): about 1 ms per orphan per 100 k list items, during which Redis serves others more slowly. `maxListScan`, `maxListWorkPerBatch` and `maxJobsPerRun` bound it; numbers in [Performance](#performance) and [`bench/`](./bench).
+- **The dead-letter copy is best effort:** it is made by an event in the worker process; a process that dies between the failure and the copy does not make it. It is a debugging aid, not a delivery guarantee.
+- **A job at the limit is fetched, then delayed:** with `acquireOrDelay` the worker takes the job first and moves it to `delayed`; each delay is a new start (`attemptsStarted`).
 - **Not provided:** a wrapper over the whole BullMQ API, a scheduler of repeatable jobs (BullMQ has job schedulers), slot holders without a deadline, preemption in `FairShare`.
 - **Messages:** error messages, log lines and Prometheus `HELP` texts are in English. Programmatic fields (`outcome`, `reason`, report fields, error classes) are stable; do not parse message texts.
 
@@ -357,8 +553,6 @@ The package fails closed — "could not determine" never means "allowed":
 
 Do not test against `ioredis-mock`: its Lua uses 32-bit integers, `TIME × 1000` overflows, and slot deadlines do not work there at all. Dragonfly rejects undeclared keys by default (BullMQ itself requires `--default_lua_flags=allow-undeclared-keys` there).
 
-**Migrating from a hand-written counter:** use a new key prefix. ZSET commands on an old string key answer `WRONGTYPE` right after rollout; old keys simply expire.
-
 ## Testing and development
 
 ```sh
@@ -370,17 +564,27 @@ pnpm run test:consumers  # the packed tarball in throwaway projects; needs netwo
 pnpm run build
 ```
 
-`pnpm test` runs the suite five times through `jest-groups` (groups of at most 300 tests, at most 2 workers, one group after another), each time against a throwaway Redis in docker, and fails if any test was skipped:
+`pnpm test` runs the suite five times through `jest-groups` (groups of at most 300 tests, at most 2 workers, one group after another), each time against a throwaway Redis in docker, and fails if any test was skipped (a suite without Redis is red, not green):
 
 | Script | BullMQ | ioredis | Redis |
 |---|---|---|---|
-| `test:latest` | latest 6 | 6 | 8 |
-| `test:bullmq5` | latest 5 | 6 | 7.4 |
-| `test:bullmq6-oldest` | 6.0.0 | 5 | 8 |
-| `test:oldest` | 5.72.0 | 5 | 7.4 |
-| `test:cluster` | latest 6 | 6 | Redis Cluster 7.4 (docker, or local `redis-server` processes) |
+| `test:latest` | latest 6 (devDependency) | 6 | 8 |
+| `test:bullmq5` | latest 5 (`bullmq-5`) | 6 | 7.4 |
+| `test:bullmq6-oldest` | 6.0.0 (`bullmq-6-oldest`) | 5 (`ioredis-5`) | 8 |
+| `test:oldest` | 5.72.0 (`bullmq-oldest`) | 5 (`ioredis-5`) | 7.4 |
+| `test:cluster` | latest 6 | 6 | Redis Cluster 7.4, three masters (docker, or local `redis-server` processes) |
 
-Set `REDIS_TEST_URL` / `REDIS_CLUSTER_TEST_NODES` to use an existing Redis instead of docker. Failures are injected for real: a freezing TCP proxy (socket open, no bytes), failed renewals, `SCRIPT FLUSH`, malformed script replies, pipeline errors. Benchmarks are in [`bench/`](./bench) (`pnpm build && scripts/with-redis.sh node bench/<script>.cjs`).
+The substitution is jest's `moduleNameMapper` (`BULLMQ_UNDER_TEST`, `IOREDIS_UNDER_TEST`): it applies to the whole module graph, including ioredis inside BullMQ 6 (a peer there). Set `REDIS_TEST_URL` / `REDIS_CLUSTER_TEST_NODES` to use an existing Redis instead of docker.
+
+`pnpm run test:consumers` is the consumer matrix (`scripts/consumer-matrix.sh`): the packed tarball is installed with `npm install` WITHOUT `--legacy-peer-deps` (a too narrow peer would be `ERESOLVE` for every consumer) into projects with ioredis 5/6, BullMQ 5/6 and without BullMQ, TypeScript 5.9, 6.0 and 7, CJS and ESM; each runs tsc over code that passes REAL `Redis`/`Cluster`/`Worker`/`Queue`/`Job` objects to the package API and loads every entry point. `src/consumer-types.spec.ts` compiles the same client pairs inside the suite.
+
+- Everything that depends on Redis runs against a real Redis and a real BullMQ: atomicity, slot deadlines, server time; the key layout is written by BullMQ itself.
+- Failures are injected for real: a freezing TCP proxy (`src/testing/freezing-tcp-proxy.ts`: socket open, no bytes) in both ioredis client modes, failed renewals, `SCRIPT FLUSH` (`NOSCRIPT`), malformed script replies, pipeline errors.
+- Assertions about time use the order of events and values from Redis, not the test's clock (gate `specsDoNotTimeWithWallClock`): "A noticed the loss" before "B took the slot"; a waiter got a slot with a re-check once a minute, so the publication woke it.
+- Every change of 0.6.0 was checked by mutation, counted by failed tests: a removed change must turn a test red. That found and closed weak tests: a nested queue without `meta` (the `id` sign), deleting hashes without `timestamp` "by default" (the test passed the option explicitly), a Worker pause with one slot, a race of BullMQ's blocking fetch after pause.
+- The key vocabulary is checked against the installed BullMQ's `QueueKeys.getKeys()` in every run and against the keys of a real queue holding job ids in every state.
+
+Benchmarks are in [`bench/`](./bench) (`pnpm build && scripts/with-redis.sh node bench/<script>.cjs`).
 
 ## License
 

@@ -10,6 +10,10 @@ minor version may break the API (each such version has a **Migration** section).
 ### Changed (breaking)
 - All messages are now in English: error texts, log lines, Prometheus `HELP` texts, `reason` strings in reports (`unsupportedQueues[].reason`, `SlotLostError.reason`), code comments and test names. This is breaking for anyone who matches message text; match error classes and programmatic fields (`outcome`, report fields, codes) instead.
 
+### Documentation
+- README first screen: the problem in one sentence, install, a short BullMQ Worker example (`examples/first-screen.ts`), a "Why not X?" table comparing a hand-written `INCR`/`DECR` counter, BullMQ global concurrency and rate limiter, BullMQ Pro groups and bottleneck (each cell sourced from their documentation, a reproduction or a test in this repo), and a short list of what the package does. The reference material follows below with a contents list; the Russian-only details (benchmark tables, BullMQ 6 vs 5 notes, cleanup behavior table, migration notes) are now in the English README too, and `README.ru.md` mirrors `README.md`.
+- `examples/counter-vs-holders.ts`: a type-checked reproduction of the counter defect against a real Redis — the release of one job delivered three times; with a limit of 3 it prints `{ counter: 5, groupConcurrency: 3 }`.
+
 ### Migration
 - Replace assertions or filters on Russian message texts with the error class, the `outcome`/report fields, or the new English texts.
 
