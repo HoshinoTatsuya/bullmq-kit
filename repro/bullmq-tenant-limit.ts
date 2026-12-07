@@ -244,7 +244,10 @@ async function main(): Promise<number> {
           ? `; exceeded the limit in ${exceeded} of ${ROUNDS} rounds`
           : `; did not exceed the limit in any of ${ROUNDS} rounds`;
     const stuck = stuckRounds.get(side) ?? 0;
-    const stuckVerdict = stuck > 0 ? `; got stuck in ${stuck} of ${ROUNDS} rounds (the killed process's slots never came back)` : '';
+    const stuckVerdict =
+      stuck > 0
+        ? `; got stuck in ${stuck} of ${ROUNDS} rounds (the killed process's slots never came back)`
+        : '';
     console.log(
       `${side.label}: peak per round ${sidePeaks.join(', ')} (limit ${LIMIT})${verdict}${stuckVerdict}`,
     );
