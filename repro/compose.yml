@@ -26,6 +26,7 @@ services:
       REPRO_ROUNDS: ${REPRO_ROUNDS:-5}
       REPRO_RELEASES: ${REPRO_RELEASES:-}
       REPRO_FAILING: ${REPRO_FAILING:-1}
+      REPRO_VICTIM: ${REPRO_VICTIM:-}
     volumes:
       - ..:/repo:ro,z
     command: ["sh", "/repo/repro/container/run-all.sh"]

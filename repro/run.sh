@@ -4,8 +4,10 @@
 # compose.yml), runs the scripts, removes the containers, and exits with the scripts' exit code.
 set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
+# A project name of its own per run: two runs on one machine do not share containers or networks.
+PROJECT="bullmq-kit-repro-$$"
 compose() {
-  docker compose -f "${DIR}/compose.yml" "$@"
+  docker compose -p "${PROJECT}" -f "${DIR}/compose.yml" "$@"
 }
 REPRO_SCRIPTS="$*"
 export REPRO_SCRIPTS

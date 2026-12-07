@@ -1,8 +1,11 @@
 // One worker process of the scenario. Started by bullmq-tenant-limit.ts with REPRO_MODE, REPRO_RUN,
 // REPRO_QUEUE, REDIS_URL and, for BEFORE, REPRO_RELEASES (where the counter releases); it reports every
 // admitted attempt to the parent, which kills one process.
+
+import { readFileSync } from 'node:fs';
 import { GroupConcurrency } from '@hoshinotatsuya/bullmq-kit';
 import { acquireOrDelay } from '@hoshinotatsuya/bullmq-kit/bullmq';
+
 import { DelayedError, Job, Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 
@@ -66,12 +69,16 @@ async function work(job: Job<JobData>): Promise<void> {
 
 const count = (event: string) => redis.hincrby(keys.events, event, 1);
 
-/** 1 if a killed process (KEYS[1]) admitted job ARGV[1] and it is still in KEYS[2], the holding set. */
-const STALLED_HELD = `
-for _, pid in ipairs(redis.call('SMEMBERS', KEYS[1])) do
-  if redis.call('SISMEMBER', KEYS[2], pid .. ':' .. ARGV[1]) == 1 then return 1 end
-end
-return 0`;
+/**
+ * BEFORE: every counter call runs in a script together with its bookkeeping (tenant-limit/counter/*.lua),
+ * so a kill cannot fall between a call and its record. Each script's only effect on the counter is the
+ * one INCR or DECR it names; the rest is read by the report, never by the limiter.
+ */
+const lua = (name: string) => readFileSync(new URL(`./counter/${name}.lua`, import.meta.url), 'utf8');
+const TAKE = lua('take');
+const UNDO = lua('undo');
+const RELEASE = lua('release');
+const STALLED = lua('stalled');
 
 /** Event handlers run detached; the process finishes them before it exits, so the counts are complete. */
 const pending = new Set<Promise<unknown>>();
@@ -84,34 +91,50 @@ function detached(task: Promise<unknown>): void {
 // BEFORE: the plain way. INCR on start; DECR in the places named by REPRO_RELEASES.
 // Each DECR covers a real case on its own; together they can deliver the release of one attempt more
 // than once, and a counter cannot tell a duplicate from a real release.
-async function release(tenant: string, source: ReleaseSource): Promise<void> {
-  if (!releases.has(source)) {
-    return;
-  }
-  await redis.decr(keys.counter(tenant));
-  await count(`decr:${source}`);
-}
+/** INCR (take.lua); the member records that this attempt's INCR has no DECR yet. */
+const incr = (tenant: string, member: string) =>
+  redis.eval(
+    TAKE,
+    4,
+    keys.counter(tenant),
+    keys.holding,
+    keys.over,
+    keys.events,
+    member,
+    LIMIT,
+  ) as Promise<number>;
+/** DECR that undoes an INCR over the limit (undo.lua). */
+const undo = (tenant: string, member: string) =>
+  redis.eval(UNDO, 3, keys.counter(tenant), keys.over, keys.events, member);
+/** DECR if the variant releases at `source` (release.lua); `finally` also ends the member's holding. */
+const release = (tenant: string, source: ReleaseSource, member = '') =>
+  redis.eval(
+    RELEASE,
+    3,
+    keys.counter(tenant),
+    keys.holding,
+    keys.events,
+    member,
+    source,
+    releases.has(source) ? '1' : '0',
+  );
 
 async function plainProcessor(job: Job<JobData>, token?: string): Promise<void> {
-  const key = keys.counter(job.data.tenant);
+  const member = `${process.pid}:${job.id}`;
   if (job.attemptsMade > 0) {
     // "a previous attempt may have died while holding the slot": give it back before taking a new one.
     // attemptsMade > 0 is also true when a retried job was postponed at the limit and comes back.
     await release(job.data.tenant, 'retry');
   }
-  if ((await redis.incr(key)) > LIMIT) {
-    await redis.decr(key); // over the limit: undo and come back later, like acquireOrDelay does
+  if ((await incr(job.data.tenant, member)) > LIMIT) {
+    await undo(job.data.tenant, member); // over the limit: undo and come back later, like acquireOrDelay does
     await job.moveToDelayed(Date.now() + 100 + Math.floor(Math.random() * 100), token);
     throw new DelayedError();
   }
-  // The measurement, not the limiter: which jobs hold a slot right now (read by the stalled handler).
-  const holding = `${process.pid}:${job.id}`;
-  await redis.multi().hincrby(keys.events, 'incr:admitted', 1).sadd(keys.holding, holding).exec();
   try {
     await work(job);
   } finally {
-    await redis.srem(keys.holding, holding);
-    await release(job.data.tenant, 'finally');
+    await release(job.data.tenant, 'finally', member);
   }
 }
 
@@ -151,16 +174,26 @@ worker.on('failed', (job) => {
 worker.on('stalled', (jobId) => {
   detached(count('stalled'));
   if (mode === MODE.before) {
-    // The measurement: BullMQ reports every job that was active on the dead process, including jobs
-    // that were fetched and never took a slot (they were at the limit, about to be delayed).
-    // A job held a slot if the killed process admitted it and it never reached its finally.
+    // "the worker died holding the slot: free it" (it never reached its finally). BullMQ reports every
+    // job that was active on the dead process, including jobs it had fetched and not admitted (at the
+    // limit, about to be delayed): stalled.lua records whether the job had an INCR without a DECR.
     detached(
-      redis
-        .eval(STALLED_HELD, 2, keys.dead, keys.holding, jobId)
-        .then((held) => count(held === 1 ? 'stalled:holder' : 'stalled:non-holder')),
+      Job.fromId<JobData>(queue, jobId).then(
+        (job) =>
+          job &&
+          redis.eval(
+            STALLED,
+            5,
+            keys.dead,
+            keys.holding,
+            keys.over,
+            keys.counter(job.data.tenant),
+            keys.events,
+            jobId,
+            releases.has('stalled') ? '1' : '0',
+          ),
+      ),
     );
-    // "the worker died holding the slot: free it" (it never reached its finally)
-    detached(Job.fromId<JobData>(queue, jobId).then((job) => job && release(job.data.tenant, 'stalled')));
   }
 });
 worker.on('error', (error) => console.error(`worker ${process.pid}: ${String(error)}`));

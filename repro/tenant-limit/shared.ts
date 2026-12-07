@@ -15,8 +15,24 @@ export const WORK_MS = 300;
  */
 export const FAIL_EVERY = 4;
 export const FAIL_REMAINDER = 1;
-/** The worker process running this job is killed with SIGKILL while the job works. */
-export const VICTIM_JOB = 'job-2';
+/**
+ * The worker process running this job is killed with SIGKILL as soon as the job starts its work.
+ * `job-2` starts in the first fetch burst, while its process still holds jobs it fetched and has not
+ * admitted yet (they are at the limit, on their way to `delayed`); a later job (REPRO_VICTIM=job-10)
+ * starts when a process holds few or none. That moment decides how many stalled jobs had no slot.
+ */
+export const DEFAULT_VICTIM_JOB = 'job-2';
+
+export function parseVictim(value: string | undefined): string {
+  if (value === undefined || value === '') {
+    return DEFAULT_VICTIM_JOB;
+  }
+  const index = /^job-(\d+)$/.exec(value)?.[1];
+  if (index === undefined || Number(index) >= JOBS) {
+    throw new Error(`REPRO_VICTIM must be job-0 to job-${JOBS - 1}, got "${value}"`);
+  }
+  return value;
+}
 /** BullMQ lock and stalled check: short, so stalled recovery comes within seconds. */
 export const LOCK_DURATION_MS = 2_000;
 export const STALLED_INTERVAL_MS = 1_000;
@@ -73,13 +89,14 @@ export function keysOf(run: string) {
     /** Pids of killed processes: their attempts no longer run, whatever is left in `running`. */
     dead: `repro:${run}:dead`,
     /**
-     * Counts of events and of DECR calls by source. A count is a separate command after the one it
-     * counts, so a process killed between the two leaves that call uncounted: the counts do not always
-     * add up to the counter's final value.
+     * Counts of events, and of INCR and DECR calls by source. Every counter call is counted in the same
+     * script as the call (tenant-limit/counter/*.lua), so the counts add up to the counter's final value.
      */
     events: `repro:${run}:events`,
     /** BEFORE: `<pid>:<jobId>` of attempts that took a slot and have not reached `finally` (measurement only). */
     holding: `repro:${run}:holding`,
+    /** BEFORE: `<pid>:<jobId>` of attempts whose INCR went over the limit and is not undone yet (measurement only). */
+    over: `repro:${run}:over`,
     /** BEFORE: the INCR/DECR counter of a tenant. */
     counter: (tenant: string) => `repro:${run}:counter:${tenant}`,
     /** AFTER: the GroupConcurrency prefix. */

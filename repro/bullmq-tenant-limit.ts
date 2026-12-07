@@ -1,5 +1,6 @@
 // Defect 1, the full form: a per-tenant limit of 3 in real BullMQ 6 workers, with attempts that fail
-// and are retried and a worker process killed mid-job, so stalled-job recovery kicks in.
+// and are retried and a worker process killed mid-job, so stalled-job recovery kicks in. REPRO_VICTIM
+// picks the job whose start triggers the kill (job-2 by default: the first fetch burst).
 //   BEFORE: the plain way: INCR on start, DECR in `finally` and in the `stalled` handler; a second
 //           variant adds a DECR in the `failed` handler and before a retry (REPRO_RELEASES overrides).
 //   AFTER:  GroupConcurrency + acquireOrDelay, a `finally` release and nothing else.
@@ -26,17 +27,18 @@ import {
   MODE,
   type Mode,
   parseReleases,
+  parseVictim,
   type ReleaseSource,
   TENANT,
   type ToChild,
   type ToParent,
-  VICTIM_JOB,
   WORKERS,
 } from './tenant-limit/shared.ts';
 
 const url = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 const ROUNDS = Number(process.env.REPRO_ROUNDS ?? '5');
 const FAILING = process.env.REPRO_FAILING !== '0';
+const VICTIM_JOB = parseVictim(process.env.REPRO_VICTIM);
 const BEFORE_VARIANTS: readonly (readonly ReleaseSource[])[] =
   (process.env.REPRO_RELEASES ?? '') === ''
     ? DEFAULT_BEFORE_VARIANTS
@@ -182,19 +184,30 @@ async function runRound(redis: Redis, side: Side, round: number): Promise<RoundR
 
 function describe(side: Side, round: number, result: RoundResult): string {
   const event = (name: string) => Number(result.events[name] ?? '0');
-  // BEFORE only: how many of the stalled jobs never took a slot (fetched at the limit, not yet delayed).
+  // BEFORE only: how many of the stalled jobs had no INCR without a DECR when their process was killed
+  // (fetched, but not admitted: at the limit, on their way to `delayed`); their DECR frees nothing.
   const nonHolders =
-    side.mode === MODE.after ? '' : ` (${event('stalled:non-holder')} of them never took a slot)`;
+    side.mode === MODE.after ? '' : ` (${event('stalled:no-slot')} of them had no slot to give back)`;
   const stuck = result.stuck ? ` (stuck: no job finished for ${BEFORE_STALL_MS / 1000} s)` : '';
   const common = `peak ${result.peak} running (limit ${LIMIT}); failed attempts ${event('failed')}, stalled ${event('stalled')}${nonHolders}; ${result.completed}/${JOBS} completed${stuck}`;
   if (side.mode === MODE.after) {
     return `round ${round}  ${side.label}: ${common}`;
   }
   const decr = side.releases.map((source) => `${source} ${event(`decr:${source}`)}`);
+  // Every call is counted in the script that makes it, so these add up to the counter's final value.
   return (
     `round ${round}  ${side.label}: ${common}; ` +
-    `INCR ${event('incr:admitted')}, DECR ${decr.join(', ')}; counter at the end ${result.counterAtEnd ?? 0}`
+    `INCR ${event('incr:admitted')} admitted + ${event('incr:over-limit')} over the limit, ` +
+    `DECR ${event('decr:undo')} undo, ${decr.join(', ')}; counter at the end ${result.counterAtEnd ?? 0}`
   );
+}
+
+/** BEFORE: the counter's final value minus what the counted calls add up to; 0 when nothing was missed. */
+function unaccounted(side: Side, result: RoundResult): number {
+  const event = (name: string) => Number(result.events[name] ?? '0');
+  const decr = side.releases.reduce((sum, source) => sum + event(`decr:${source}`), 0);
+  const expected = event('incr:admitted') + event('incr:over-limit') - event('decr:undo') - decr;
+  return Number(result.counterAtEnd ?? '0') - expected;
 }
 
 async function main(): Promise<number> {
@@ -204,12 +217,12 @@ async function main(): Promise<number> {
   const stuckRounds = new Map<Side, number>(SIDES.map((side) => [side, 0]));
   try {
     console.log(
-      `BullMQ workers: ${WORKERS} processes x concurrency ${CONCURRENCY} (${(WORKERS - 1) * CONCURRENCY} BullMQ slots ` +
-        `after the kill), ${JOBS} jobs of one tenant, limit ${LIMIT}; ` +
+      `BullMQ workers: ${WORKERS} processes x concurrency ${CONCURRENCY} (${WORKERS * CONCURRENCY} BullMQ slots ` +
+        `before the kill, ${(WORKERS - 1) * CONCURRENCY} after), ${JOBS} jobs of one tenant, limit ${LIMIT}; ` +
         (FAILING
           ? `every ${FAIL_EVERY}th job fails once and is retried`
           : 'no attempt fails (REPRO_FAILING=0)') +
-        `; the process running ${VICTIM_JOB} is killed mid-job`,
+        `; the process running ${VICTIM_JOB} is killed when that job starts its work`,
     );
     for (let round = 1; round <= ROUNDS; round++) {
       for (const side of SIDES) {
@@ -218,6 +231,8 @@ async function main(): Promise<number> {
         if (result.stuck) stuckRounds.set(side, (stuckRounds.get(side) ?? 0) + 1);
         console.log(describe(side, round, result));
         if (side.mode !== MODE.after) {
+          const mismatch = unaccounted(side, result);
+          if (mismatch !== 0) problems.push(`round ${round}: BEFORE counts miss ${mismatch} counter calls`);
           continue;
         }
         if (result.peak > LIMIT) problems.push(`round ${round}: AFTER ran ${result.peak} at once`);

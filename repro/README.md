@@ -14,18 +14,19 @@ sh repro/run.sh bullmq-tenant-limit     # one script
 REPRO_ROUNDS=10 sh repro/run.sh bullmq-tenant-limit
 REPRO_FAILING=0 sh repro/run.sh bullmq-tenant-limit          # the control run: no attempt fails
 REPRO_RELEASES='finally;finally,stalled' sh repro/run.sh bullmq-tenant-limit   # BEFORE variants to compare
+REPRO_VICTIM=job-10 sh repro/run.sh bullmq-tenant-limit      # kill the worker later in the run
 ```
 
-`REPRO_RELEASES` lists BEFORE variants separated by `;`, each a comma-separated set of the places where the counter releases: `finally`, `failed`, `stalled`, `retry`. The default is `finally,stalled;finally,failed,stalled,retry`.
+`REPRO_RELEASES` lists BEFORE variants separated by `;`, each a comma-separated set of the places where the counter releases: `finally`, `failed`, `stalled`, `retry`. The default is `finally,stalled;finally,failed,stalled,retry`. `REPRO_VICTIM` names the job whose start triggers the kill, `job-0` to `job-23` (default `job-2`, see below why the moment matters).
 
-`run.sh` is `docker compose -f repro/compose.yml up --attach repro --abort-on-container-exit --exit-code-from repro` followed by `docker compose down`; its exit code is the scripts' exit code. It starts Redis 8.12.0 and Node.js 24.11.0 (`redis:8.12.0-alpine` and `node:24.11.0-alpine`, both pinned by digest in [`compose.yml`](./compose.yml), so a rerun gets the same images as the output below). The repository is mounted read-only, with `:z` so that SELinux hosts (Fedora, RHEL) relabel it; elsewhere the flag does nothing. Inside the container [`container/run-all.sh`](./container/run-all.sh):
+`run.sh` is `docker compose -p bullmq-kit-repro-<pid> -f repro/compose.yml up --attach repro --abort-on-container-exit --exit-code-from repro` followed by `docker compose down`; its exit code is the scripts' exit code. The project name carries the shell's pid, so two runs on one machine do not share containers. It starts Redis 8.12.0 and Node.js 24.11.0 (`redis:8.12.0-alpine` and `node:24.11.0-alpine`, both pinned by digest in [`compose.yml`](./compose.yml), so a rerun gets the same images as the output below). The repository is mounted read-only, with `:z` so that SELinux hosts (Fedora, RHEL) relabel it; elsewhere the flag does nothing. Inside the container [`container/run-all.sh`](./container/run-all.sh):
 
 1. installs this folder's [`package.json`](./package.json) with `npm ci` (exact versions, its own lockfile: BullMQ 6.7.7, ioredis 6.0.0, TypeScript 5.9.3);
 2. builds the library from `../src` with the same `tsconfig.build.json` as `pnpm build`, packs it with `npm pack` and unpacks the tarball into `node_modules`, so the scripts import `@hoshinotatsuya/bullmq-kit` the way a consumer does, from what this checkout would publish;
 3. type-checks the scripts against that package (`tsc -p repro/tsconfig.json`);
 4. runs each script with Node 24 (type stripping, no build step for the scripts).
 
-A full run took 77 s on the machine below; the control run alone about as long.
+A full run of both scripts took 69 s on the machine below (2026-12-08); `bullmq-tenant-limit` alone 60 to 95 s, depending on the kill moment.
 
 ## The scripts
 
@@ -40,24 +41,26 @@ Fails if `GroupConcurrency` does not end with exactly 3 running.
 
 ### `bullmq-tenant-limit.ts`: the full BullMQ scenario
 
-Real BullMQ 6 workers in three separate processes (BullMQ concurrency 4 each, so 12 BullMQ slots, 8 after the kill), 24 jobs of one tenant, a limit of 3 per tenant. Every 4th job fails its first attempt and is retried (`attempts: 3`). The process running `job-2` is killed with `SIGKILL` while the job works, so its jobs stall and BullMQ's stalled-job recovery (lock 2 s, check every 1 s) hands them to the other workers. Five rounds; every round runs each side once.
+Real BullMQ 6 workers in three separate processes (BullMQ concurrency 4 each, so 12 BullMQ slots, 8 after the kill), 24 jobs of one tenant, a limit of 3 per tenant. Every 4th job fails its first attempt and is retried (`attempts: 3`). The process running `job-2` (or `REPRO_VICTIM`) is killed with `SIGKILL` the moment that job starts its work, so its jobs stall and BullMQ's stalled-job recovery (lock 2 s, check every 1 s) hands them to the other workers. Five rounds; every round runs each side once.
 
-- BEFORE ([`tenant-limit/worker.ts`](./tenant-limit/worker.ts), `plainProcessor`): `INCR` on start (over the limit: `DECR` and `moveToDelayed`), and a `DECR` in the places the variant names. Two variants by default:
+**The moment of the kill matters, and the default is chosen on purpose.** `job-2` starts in the first fetch burst: the three processes fetch 12 jobs at once, 3 are admitted, and the process running `job-2` is still taking its other fetched jobs through `INCR`, `DECR` and `moveToDelayed` when it dies. That is the condition under which `finally` + `stalled` exceeds the limit (below). Killed later (`REPRO_VICTIM=job-10` and others), the process usually holds few or none of those jobs, and the same counter often keeps the limit: see [the kill-moment runs](#the-moment-of-the-kill).
+
+- BEFORE ([`tenant-limit/worker.ts`](./tenant-limit/worker.ts), `plainProcessor`): `INCR` on start (over the limit: `DECR` and `moveToDelayed`), and a `DECR` in the places the variant names. Each `INCR` and `DECR` runs in a small Lua script ([`tenant-limit/counter/`](./tenant-limit/counter)) together with its record for the report, so a kill cannot fall between a call and its record; the limiter's only effect on the counter is that one `INCR` or `DECR`. Two variants by default:
   - `finally` + `stalled`: success and ordinary failure, plus the crash (the killed worker never reaches `finally`). This is what a careful hand-written limiter does.
   - `finally` + `failed` + `stalled` + `retry`: adds the Worker's `failed` event (it fires after every failed attempt, including the ones that will be retried) and a guard at the start of a retry ("a previous attempt may have died holding the slot"; the check is `attemptsMade > 0`, so it also fires when a retried job was postponed at the limit and comes back, which is why `retry` is sometimes more than the 6 failed attempts).
 - AFTER (`slotProcessor`): `acquireOrDelay` + `GroupConcurrency.acquireDetailed` with the job as the holder, and a `release` in `finally`, as in the main README. Nothing else releases: the killed process's slots expire after `ttlMs` (3 s), and a recovered job is the same holder, so it takes no second slot.
 
-What is measured does not come from any limiter: each admitted attempt adds itself to a Redis set when it starts working and removes itself when it stops; attempts of the killed process are excluded from the moment it is killed. The peak is the largest size of that set, computed atomically in Redis. For BEFORE the script also records which jobs held a counter slot, so the output says how many of the stalled jobs never took one.
+What is measured does not come from any limiter: each admitted attempt adds itself to a Redis set when it starts working and removes itself when it stops; attempts of the killed process are excluded from the moment just before it is killed (its pid is marked dead, then the signal is sent). The peak is the largest size of that set, computed atomically in Redis. For BEFORE the scripts also record which attempts have an `INCR` without a `DECR` yet: admitted and not yet past `finally`, or over the limit and not yet undone. When a job stalls, that says whether it had a slot to give back; the output counts the stalled jobs that had none, whose `DECR` frees a slot nobody held.
 
-A BEFORE round in which no job finishes for 20 s is reported as stuck, not as an error. The script fails if, in any round, the AFTER side ran more than 3 at once, never reached 3 (the scenario did not load the limit), did not complete all 24 jobs, had no stalled job, or had no failed attempt (with `REPRO_FAILING=0`: had any). BEFORE exceeding the limit is reported, not required.
+A BEFORE round in which no job finishes for 20 s is reported as stuck, not as an error. The script fails if, in any round, the AFTER side ran more than 3 at once, never reached 3 (the scenario did not load the limit), did not complete all 24 jobs, had no stalled job, or had no failed attempt (with `REPRO_FAILING=0`: had any), and if the BEFORE counts do not add up to the counter's final value. BEFORE exceeding the limit is reported, not required.
 
-**Where the extra releases come from.** BullMQ's stalled-job check marks every job in `active` and later reports each one whose lock is gone ([`moveStalledJobsToWait-9.lua`](https://github.com/taskforcesh/bullmq/blob/v6.7.7/src/commands/moveStalledJobsToWait-9.lua#L59-L118), [`worker.ts`](https://github.com/taskforcesh/bullmq/blob/v6.7.7/src/classes/worker.ts#L1629-L1647)). The killed process had fetched more jobs than it had admitted: the others were at the limit, about to be delayed. They stall too, and the `stalled` handler releases a slot for each of them. In the run below 3 of the 4 stalled jobs never took a slot in most rounds, so `finally` + `stalled` alone exceeded the limit in 4 of 5 rounds (peaks 4, 5, 5, 3, 6), and the control run without any failing attempt did the same (peaks 6, 3, 6, 5, 6). A job that BullMQ marks stalled while it still runs (a processor that keeps the CPU busy and misses its lock renewal, per the [BullMQ docs](https://docs.bullmq.io/guide/workers/stalled-jobs)) would be released twice more; this scenario does not include that case. The `failed` and `retry` releases add the path of a failed attempt, where one release arrives from three places: 7 or 8 in every round, and 8 is every BullMQ slot left after the kill, so in those rounds the counter limited nothing. With a set of holders the extra releases are harmless, so there is no need to decide which single place is "the" release.
+**Where the extra releases come from.** BullMQ's stalled-job check marks every job in `active` and later reports each one whose lock is gone ([`moveStalledJobsToWait-9.lua`](https://github.com/taskforcesh/bullmq/blob/v6.7.7/src/commands/moveStalledJobsToWait-9.lua#L59-L118), [`worker.ts`](https://github.com/taskforcesh/bullmq/blob/v6.7.7/src/classes/worker.ts#L1629-L1647)). A process killed in the first fetch burst had fetched more jobs than it had admitted: the others were at the limit, on their way to `delayed`, and had no `INCR` left without a `DECR`. They stall too, and the `stalled` handler releases a slot for each of them. In the default run below 2 or 3 of the 3 or 4 stalled jobs per round had no slot to give back, and the peak of `finally` + `stalled` was exactly 3 plus that number in every round (6, 6, 6, 5, 5). The remaining stalled job did need its `DECR`, so the same event is a needed release for one job and a spurious one for the next. A job that BullMQ marks stalled while it still runs (a processor that keeps the CPU busy and misses its lock renewal, per the [BullMQ docs](https://docs.bullmq.io/guide/workers/stalled-jobs)) would be released twice more; this scenario does not include that case. The `failed` and `retry` releases add the path of a failed attempt, where one release arrives from three places: 6 to 8 in the default run and up to 12 when the worker dies later, out of 12 BullMQ slots before the kill and 8 after. With a set of holders the extra releases are harmless, so there is no need to decide which single place is "the" release.
 
-The counts in the output are `DECR` calls by source. A count is a separate command after the call it counts, so a process killed between the two leaves that call uncounted, and the counts do not always add up to the counter's final value.
+Every `INCR` and `DECR` of the counter is counted in the same Lua script that makes it ([`tenant-limit/counter/`](./tenant-limit/counter)), so the counts in the output add up to the counter's final value, and the run fails if they do not. Until 0.11.1 the counts and the holder records were separate commands after the call: a process killed between the two left the call uncounted, and a job killed between an over-limit `INCR` and its undo was labeled "never took a slot" although its `stalled` release was needed. [`src/repro-counter-scripts.redis.spec.ts`](../src/repro-counter-scripts.redis.spec.ts) holds the classification and the accounting against a real Redis.
 
 ## Expected output
 
-A real run (2026-12-07, Apple M4, 10 cores, macOS 27.0.1, Docker Desktop 29.9.3 with 10 CPUs and 8 GB):
+A real run (2026-12-08, Apple M4, 10 cores, macOS 27.0.1, Docker Desktop 29.9.3 with 10 CPUs and 8 GB; the version printed is the package code, 0.11.0, unchanged in 0.11.1):
 
 ```text
 versions: node v24.11.0, bullmq 6.7.7, ioredis 6.0.0, redis 8.12.0, @hoshinotatsuya/bullmq-kit 0.11.0 (built from this checkout)
@@ -69,85 +72,125 @@ AFTER   GroupConcurrency:   3 jobs running
 OK
 
 === bullmq-tenant-limit
-BullMQ workers: 3 processes x concurrency 4 (8 BullMQ slots after the kill), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-2 is killed mid-job
-round 1  BEFORE  INCR/DECR, DECR in finally+stalled: peak 4 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, stalled 4; counter at the end -1
-round 1  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 7 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, failed 6, stalled 4, retry 6; counter at the end -15
-round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
-round 2  BEFORE  INCR/DECR, DECR in finally+stalled: peak 5 running (limit 3); failed attempts 6, stalled 3 (2 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, stalled 3; counter at the end -2
-round 2  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 8 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, failed 6, stalled 4, retry 8; counter at the end -17
-round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 1; 24/24 completed
-round 3  BEFORE  INCR/DECR, DECR in finally+stalled: peak 5 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, stalled 4; counter at the end -2
-round 3  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 8 running (limit 3); failed attempts 6, stalled 3 (2 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, failed 6, stalled 3, retry 6; counter at the end -14
-round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
-round 4  BEFORE  INCR/DECR, DECR in finally+stalled: peak 3 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, stalled 4; counter at the end 0
-round 4  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 7 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, failed 6, stalled 4, retry 6; counter at the end -15
-round 4  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 3; 24/24 completed
-round 5  BEFORE  INCR/DECR, DECR in finally+stalled: peak 6 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, stalled 4; counter at the end -3
-round 5  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 8 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30, failed 6, stalled 4, retry 7; counter at the end -16
-round 5  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
-BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 4, 5, 5, 3, 6 (limit 3); exceeded the limit in 4 of 5 rounds
-BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 7, 8, 8, 7, 8 (limit 3); exceeded the limit in 5 of 5 rounds
-AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
-OK: AFTER never ran more than 3
-
-repro OK: counter-vs-holders bullmq-tenant-limit
-```
-
-The counter went negative because more releases arrived than slots were ever taken. BEFORE peaks vary between runs: an earlier run of the same code that day gave 6, 5, 5, 6, 3 for `finally` + `stalled` and 8 in all five rounds for the four places. The AFTER peak was 3 in every round of every run.
-
-The control run, `REPRO_FAILING=0 sh repro/run.sh bullmq-tenant-limit`, right after it (same machine, same images):
-
-```text
-BullMQ workers: 3 processes x concurrency 4 (8 BullMQ slots after the kill), 24 jobs of one tenant, limit 3; no attempt fails (REPRO_FAILING=0); the process running job-2 is killed mid-job
-round 1  BEFORE  INCR/DECR, DECR in finally+stalled: peak 6 running (limit 3); failed attempts 0, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, stalled 4; counter at the end -3
-round 1  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 5 running (limit 3); failed attempts 0, stalled 3 (2 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, failed 0, stalled 3, retry 0; counter at the end -2
-round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 4; 24/24 completed
-round 2  BEFORE  INCR/DECR, DECR in finally+stalled: peak 3 running (limit 3); failed attempts 0, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, stalled 4; counter at the end 0
-round 2  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 3 running (limit 3); failed attempts 0, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, failed 0, stalled 4, retry 0; counter at the end 0
-round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 3; 24/24 completed
-round 3  BEFORE  INCR/DECR, DECR in finally+stalled: peak 6 running (limit 3); failed attempts 0, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, stalled 4; counter at the end -3
-round 3  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 4 running (limit 3); failed attempts 0, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, failed 0, stalled 4, retry 0; counter at the end -1
-round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 3; 24/24 completed
-round 4  BEFORE  INCR/DECR, DECR in finally+stalled: peak 5 running (limit 3); failed attempts 0, stalled 3 (2 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, stalled 3; counter at the end -2
-round 4  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 6 running (limit 3); failed attempts 0, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, failed 0, stalled 4, retry 0; counter at the end -3
-round 4  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 3; 24/24 completed
-round 5  BEFORE  INCR/DECR, DECR in finally+stalled: peak 6 running (limit 3); failed attempts 0, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, stalled 4; counter at the end -3
-round 5  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 4 running (limit 3); failed attempts 0, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 25, DECR finally 24, failed 0, stalled 4, retry 0; counter at the end -1
-round 5  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 4; 24/24 completed
-BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 6, 3, 6, 5, 6 (limit 3); exceeded the limit in 4 of 5 rounds
-BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 5, 3, 4, 6, 4 (limit 3); exceeded the limit in 4 of 5 rounds
-AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
-OK: AFTER never ran more than 3
-
-repro OK: counter-vs-holders bullmq-tenant-limit
-```
-
-Without failing attempts the `failed` and `retry` places never fire, so both BEFORE variants are `finally` + `stalled`, and both exceeded the limit through the jobs that stalled without a slot.
-
-The counter that releases only in `finally`, `REPRO_RELEASES=finally sh repro/run.sh bullmq-tenant-limit` (same machine, same images, same evening):
-
-```text
-BullMQ workers: 3 processes x concurrency 4 (8 BullMQ slots after the kill), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-2 is killed mid-job
-round 1  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30; counter at the end 1
-round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
-round 2  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30; counter at the end 1
-round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 3; 24/24 completed
-round 3  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 1, stalled 4 (3 of them never took a slot); 1/24 completed (stuck: no job finished for 20 s); INCR 3, DECR finally 2; counter at the end 4
-round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
-round 4  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 1, stalled 4 (3 of them never took a slot); 1/24 completed (stuck: no job finished for 20 s); INCR 3, DECR finally 2; counter at the end 3
+BullMQ workers: 3 processes x concurrency 4 (12 BullMQ slots before the kill, 8 after), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-2 is killed when that job starts its work
+round 1  BEFORE  INCR/DECR, DECR in finally+stalled: peak 6 running (limit 3); failed attempts 6, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 215 over the limit, DECR 215 undo, finally 30, stalled 4; counter at the end -3
+round 1  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 7 running (limit 3); failed attempts 6, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 84 over the limit, DECR 84 undo, finally 30, failed 6, stalled 4, retry 7; counter at the end -16
+round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 3; 24/24 completed
+round 2  BEFORE  INCR/DECR, DECR in finally+stalled: peak 6 running (limit 3); failed attempts 6, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 211 over the limit, DECR 211 undo, finally 30, stalled 4; counter at the end -3
+round 2  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 6 running (limit 3); failed attempts 6, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 90 over the limit, DECR 90 undo, finally 30, failed 6, stalled 3, retry 6; counter at the end -14
+round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
+round 3  BEFORE  INCR/DECR, DECR in finally+stalled: peak 6 running (limit 3); failed attempts 6, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 210 over the limit, DECR 210 undo, finally 30, stalled 4; counter at the end -3
+round 3  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 7 running (limit 3); failed attempts 6, stalled 4 (2 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 95 over the limit, DECR 94 undo, finally 30, failed 6, stalled 4, retry 6; counter at the end -14
+round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 3; 24/24 completed
+round 4  BEFORE  INCR/DECR, DECR in finally+stalled: peak 5 running (limit 3); failed attempts 6, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 223 over the limit, DECR 223 undo, finally 30, stalled 3; counter at the end -2
+round 4  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 8 running (limit 3); failed attempts 6, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 82 over the limit, DECR 82 undo, finally 30, failed 6, stalled 4, retry 7; counter at the end -16
 round 4  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
-round 5  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 1, stalled 4 (3 of them never took a slot); 1/24 completed (stuck: no job finished for 20 s); INCR 3, DECR finally 2; counter at the end 4
+round 5  BEFORE  INCR/DECR, DECR in finally+stalled: peak 5 running (limit 3); failed attempts 6, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 214 over the limit, DECR 214 undo, finally 30, stalled 3; counter at the end -2
+round 5  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 8 running (limit 3); failed attempts 6, stalled 4 (0 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 114 over the limit, DECR 111 undo, finally 30, failed 6, stalled 4, retry 9; counter at the end -15
 round 5  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
-BEFORE  INCR/DECR, DECR in finally: peak per round 3, 3, 3, 3, 3 (limit 3); did not exceed the limit in any of 5 rounds; got stuck in 3 of 5 rounds (the killed process's slots never came back)
+BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 6, 6, 6, 5, 5 (limit 3); exceeded the limit in 5 of 5 rounds
+BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 7, 6, 7, 8, 8 (limit 3); exceeded the limit in 5 of 5 rounds
 AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
 OK: AFTER never ran more than 3
 
-repro OK: bullmq-tenant-limit
+repro OK: counter-vs-holders bullmq-tenant-limit
 ```
 
-It never exceeds the limit, and it fails the other way: when the killed process held all three slots, their `DECR`s never come, the counter stays at the limit, and the tenant stops (the round is reported as stuck after no job finished for 20 s). An earlier run of the same command got stuck in 2 of 5 rounds.
+The counter went negative because more releases arrived than slots were ever taken. BEFORE peaks vary between runs and depend on when the worker dies (next section). The AFTER peak was 3 in every round of every run.
 
-The checks were themselves checked by breaking the library (0.10.1, 2026-12-07): with the acquire script admitting at `ZCARD > limit` instead of `>= limit`, both scripts failed (`AFTER GroupConcurrency: 4 jobs running`; `AFTER ran 4 at once` in all three rounds); with it admitting one fewer, both failed too (`2 jobs running`; `AFTER never reached 3`); with no failing attempts in the scenario, `bullmq-tenant-limit` failed with `no attempt failed`.
+### The moment of the kill
+
+The same scenario with the worker killed when a later job starts (`REPRO_VICTIM=job-6`, `job-10`, `job-14`, `job-18`; same machine, same images, same evening). The summary lines of each run:
+
+```text
+BullMQ workers: 3 processes x concurrency 4 (12 BullMQ slots before the kill, 8 after), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-6 is killed when that job starts its work
+BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 3, 5, 4, 4, 4 (limit 3); exceeded the limit in 4 of 5 rounds
+BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 8, 8, 8, 8, 8 (limit 3); exceeded the limit in 5 of 5 rounds
+AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
+
+BullMQ workers: 3 processes x concurrency 4 (12 BullMQ slots before the kill, 8 after), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-10 is killed when that job starts its work
+BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 3, 3, 3, 4, 3 (limit 3); exceeded the limit in 1 of 5 rounds
+BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 8, 8, 11, 12, 7 (limit 3); exceeded the limit in 5 of 5 rounds
+AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
+
+BullMQ workers: 3 processes x concurrency 4 (12 BullMQ slots before the kill, 8 after), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-14 is killed when that job starts its work
+BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 3, 3, 3, 4, 3 (limit 3); exceeded the limit in 1 of 5 rounds
+BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 5, 8, 8, 9, 9 (limit 3); exceeded the limit in 5 of 5 rounds
+AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
+
+BullMQ workers: 3 processes x concurrency 4 (12 BullMQ slots before the kill, 8 after), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-18 is killed when that job starts its work
+BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 3, 3, 3, 3, 3 (limit 3); did not exceed the limit in any of 5 rounds
+BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 11, 11, 11, 8, 11 (limit 3); exceeded the limit in 5 of 5 rounds
+AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
+```
+
+| killed when this job starts | `finally` + `stalled`: peak per round | stalled jobs with no slot to give back (5 rounds) | all four places: peak per round |
+|---|---|---|---|
+| `job-2` (default) | 6, 6, 6, 5, 5 | 13 of 18 | 7, 6, 7, 8, 8 |
+| `job-6` | 3, 5, 4, 4, 4 | 5 of 15 | 8, 8, 8, 8, 8 |
+| `job-10` | 3, 3, 3, 4, 3 | 1 of 9 | 8, 8, 11, 12, 7 |
+| `job-14` | 3, 3, 3, 4, 3 | 1 of 8 | 5, 8, 8, 9, 9 |
+| `job-18` | 3, 3, 3, 3, 3 | 0 of 7 | 11, 11, 11, 8, 11 |
+
+In every round of these runs the peak of `finally` + `stalled` was at most 3 plus the stalled jobs that had no slot to give back, and it kept the limit when there were none. It exceeds the limit whenever a worker dies while it holds jobs it fetched and has not admitted; how often that happens depends on how much a tenant at its limit cycles jobs through fetch-and-delay (210 to 223 over-limit `INCR`s per round for 24 jobs in the default run). The four places exceeded the limit in every round at every moment: their extra releases come from failed attempts, not from the kill.
+
+### The control run
+
+`REPRO_FAILING=0 sh repro/run.sh bullmq-tenant-limit`, right after the default run (same machine, same images):
+
+```text
+BullMQ workers: 3 processes x concurrency 4 (12 BullMQ slots before the kill, 8 after), 24 jobs of one tenant, limit 3; no attempt fails (REPRO_FAILING=0); the process running job-2 is killed when that job starts its work
+round 1  BEFORE  INCR/DECR, DECR in finally+stalled: peak 5 running (limit 3); failed attempts 0, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 164 over the limit, DECR 164 undo, finally 24, stalled 3; counter at the end -2
+round 1  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 5 running (limit 3); failed attempts 0, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 180 over the limit, DECR 180 undo, finally 24, failed 0, stalled 3, retry 0; counter at the end -2
+round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 4; 24/24 completed
+round 2  BEFORE  INCR/DECR, DECR in finally+stalled: peak 4 running (limit 3); failed attempts 0, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 148 over the limit, DECR 148 undo, finally 24, stalled 4; counter at the end -3
+round 2  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 6 running (limit 3); failed attempts 0, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 149 over the limit, DECR 149 undo, finally 24, failed 0, stalled 4, retry 0; counter at the end -3
+round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 4; 24/24 completed
+round 3  BEFORE  INCR/DECR, DECR in finally+stalled: peak 4 running (limit 3); failed attempts 0, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 162 over the limit, DECR 162 undo, finally 24, stalled 3; counter at the end -2
+round 3  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 6 running (limit 3); failed attempts 0, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 147 over the limit, DECR 147 undo, finally 24, failed 0, stalled 4, retry 0; counter at the end -3
+round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 3; 24/24 completed
+round 4  BEFORE  INCR/DECR, DECR in finally+stalled: peak 5 running (limit 3); failed attempts 0, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 166 over the limit, DECR 166 undo, finally 24, stalled 3; counter at the end -2
+round 4  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 4 running (limit 3); failed attempts 0, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 165 over the limit, DECR 165 undo, finally 24, failed 0, stalled 3, retry 0; counter at the end -2
+round 4  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 4; 24/24 completed
+round 5  BEFORE  INCR/DECR, DECR in finally+stalled: peak 5 running (limit 3); failed attempts 0, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 163 over the limit, DECR 163 undo, finally 24, stalled 3; counter at the end -2
+round 5  BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak 4 running (limit 3); failed attempts 0, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 25 admitted + 164 over the limit, DECR 164 undo, finally 24, failed 0, stalled 4, retry 0; counter at the end -3
+round 5  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 0, stalled 4; 24/24 completed
+BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 5, 4, 4, 5, 5 (limit 3); exceeded the limit in 5 of 5 rounds
+BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 5, 6, 6, 4, 4 (limit 3); exceeded the limit in 5 of 5 rounds
+AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
+OK: AFTER never ran more than 3
+```
+
+Without failing attempts the `failed` and `retry` places never fire, so both BEFORE variants are `finally` + `stalled`, and both exceeded the limit through the stalled jobs that had no slot to give back. Here the peak was below 3 plus those releases in some rounds: a freed slot shows in the peak only if a job is there to take it.
+
+### Releasing only in `finally`
+
+`REPRO_RELEASES=finally sh repro/run.sh bullmq-tenant-limit` (same machine, same images, same evening):
+
+```text
+BullMQ workers: 3 processes x concurrency 4 (12 BullMQ slots before the kill, 8 after), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-2 is killed when that job starts its work
+round 1  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 6, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 239 over the limit, DECR 239 undo, finally 30; counter at the end 1
+round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
+round 2  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 6, stalled 4 (2 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 479 over the limit, DECR 478 undo, finally 30; counter at the end 2
+round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 3; 24/24 completed
+round 3  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 6, stalled 3 (2 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 238 over the limit, DECR 238 undo, finally 30; counter at the end 1
+round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
+round 4  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 6, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 223 over the limit, DECR 223 undo, finally 30; counter at the end 1
+round 4  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 3; 24/24 completed
+round 5  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 6, stalled 4 (3 of them had no slot to give back); 24/24 completed; INCR 31 admitted + 233 over the limit, DECR 233 undo, finally 30; counter at the end 1
+round 5  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 3; 24/24 completed
+BEFORE  INCR/DECR, DECR in finally: peak per round 3, 3, 3, 3, 3 (limit 3); did not exceed the limit in any of 5 rounds
+AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
+OK: AFTER never ran more than 3
+```
+
+It never exceeds the limit, and it fails the other way: the killed process's `INCR`s never get their `DECR`, so the counter ended at 1 or 2, and from then on the tenant can run 2 or 1 jobs at once. When the killed process held all three slots the tenant stopped: two runs of the 0.11.0 repro on 2026-12-07 got stuck after 1 of 24 jobs in 3 of 5 and in 2 of 5 rounds (a round with no job finished for 20 s is reported as stuck).
+
+### Earlier runs and CI
+
+Two runs of the 0.11.0 repro on 2026-12-07 (same machine, the bookkeeping described above as the old one) gave 4, 5, 5, 3, 6 and 6, 5, 5, 6, 3 for `finally` + `stalled`, and 7, 8, 8, 7, 8 and 8 in all five rounds for the four places. CI on GitHub's hosted runner for the 0.11.0 commit ([run 47848770537](https://github.com/HoshinoTatsuya/bullmq-kit/actions/runs/47848770537)) gave 5, 5, 5, 6, 6 and 8, 11, 8, 8, 8.
+
+The checks were themselves checked by breaking the library (0.10.1, 2026-12-07): with the acquire script admitting at `ZCARD > limit` instead of `>= limit`, both scripts failed (`AFTER GroupConcurrency: 4 jobs running`; `AFTER ran 4 at once` in all three rounds); with it admitting one fewer, both failed too (`2 jobs running`; `AFTER never reached 3`); with no failing attempts in the scenario, `bullmq-tenant-limit` failed with `no attempt failed`. The counter scripts of the BEFORE side are held by `src/repro-counter-scripts.redis.spec.ts`, checked by mutation in 0.11.1: without the over-limit record in `take.lua`, without the over-limit check in `stalled.lua`, or without the count in `release.lua`, one of its tests fails.
 
 ## Benchmark: the cost of a slot
 

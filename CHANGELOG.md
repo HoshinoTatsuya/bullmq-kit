@@ -5,6 +5,21 @@ All notable changes to this package are documented here. The format follows
 [semantic versioning](https://semver.org/) with the pre-1.0 convention that a
 minor version may break the API (each such version has a **Migration** section).
 
+## [0.11.1] — 2026-12-08
+
+No change to the package code (`src/` outside the specs is the same as in 0.11.0).
+
+### Benchmarks and reproductions
+- `repro/bullmq-tenant-limit.ts`: `REPRO_VICTIM` names the job whose start triggers the kill (default `job-2`, which starts in the first fetch burst). The moment decides whether `finally` + `stalled` exceeds the limit: it does when the dead worker holds jobs it fetched and has not admitted. The header prints the BullMQ slots before and after the kill (12 and 8), not only after.
+- The BEFORE counter's every `INCR` and `DECR` runs in a Lua script together with its record (`repro/tenant-limit/counter/*.lua`), so the counts add up to the counter's final value, and the run fails if they do not. A stalled job is reported as having "no slot to give back" only if its process left no `INCR` without a `DECR`: until now a job killed between an over-limit `INCR` and its undo was labeled "never took a slot", and a call killed before its separate count went uncounted. Held by `src/repro-counter-scripts.redis.spec.ts`.
+- `repro/run.sh` gives every run its own Compose project name, so two runs on one machine no longer share containers.
+- New numbers in `repro/README.md`: the default run, the four other kill moments, the control run and `finally` alone (2026-12-08).
+
+### Documentation
+- README "Why not X?" and "Reproduce it yourself": the counter's peaks with the kill moment named.
+- README "Performance": the retry-at-the-limit row of 0.5.1 is remeasured on the same machine and BullMQ 6.7.7 as the current build (120.8 s against 1.54 s, 5 runs each, interleaved), replacing a single run on another machine with BullMQ 5.81; memory per group names the key and holder lengths it was measured with.
+- Compatibility: Valkey, Dragonfly and BullMQ Pro are named as not tested.
+
 ## [0.11.0] — 2026-12-07
 
 ### Changed
