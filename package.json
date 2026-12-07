@@ -1,6 +1,6 @@
 {
   "name": "@hoshinotatsuya/bullmq-kit",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Redis-backed concurrency, rate and fair-share limits per group for BullMQ workers, plus orphaned job cleanup, queue inspection, graceful Worker shutdown and a dead-letter queue.",
   "keywords": [
     "bullmq",

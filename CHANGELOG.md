@@ -5,6 +5,11 @@ All notable changes to this package are documented here. The format follows
 [semantic versioning](https://semver.org/) with the pre-1.0 convention that a
 minor version may break the API (each such version has a **Migration** section).
 
+## [0.10.1] — 2026-12-07
+
+### Documentation
+- repro/ folder with a real BullMQ 6 scenario (plain INCR/DECR limit of 3 peaks at 7-9 running jobs, GroupConcurrency stays at 3) and a 'Reproduce it yourself' link in both READMEs; a flaky orphan-cleanup spec (server-wide SCRIPT FLUSH racing a parallel spec) fixed.
+
 ## [0.10.0] - 2026-11-29
 
 ### Changed (breaking)
