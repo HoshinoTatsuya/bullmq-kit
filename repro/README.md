@@ -27,7 +27,7 @@ A full run takes about a minute.
 
 ### `counter-vs-holders.ts`: the smallest form
 
-The release of ONE job arrives three times: from its failed attempt, from stalled-job recovery and from a retry. Three jobs take slots, one of them is released three times, three more jobs try to start. No BullMQ: the same calls in the same order, so the result is exact on every run.
+The release of ONE failed attempt arrives three times: from the attempt's `finally`, from the Worker's `failed` handler and from a guard that frees the slot before the retry (the three places the full scenario below releases a failed attempt). Three jobs take slots, one of them is released three times, three more jobs try to start. No BullMQ: the same calls in the same order, so the result is exact on every run.
 
 - BEFORE: a counter (`INCR` to take, `DECR` to give back) admits 5 with a limit of 3. Two extra `DECR`s handed out two slots nobody freed.
 - AFTER: `GroupConcurrency` admits 3. A group is a set of holders; releasing a holder that is no longer there frees nothing.
@@ -45,7 +45,7 @@ What is measured does not come from either limiter: each admitted attempt adds i
 
 The script fails if, in any round, the AFTER side ran more than 3 at once, never reached 3 (the scenario did not load the limit), did not complete all 24 jobs, or the round had no failed attempt or no stalled job (the scenario did not contain what it is meant to show). BEFORE exceeding the limit is reported, not required: if it does not reproduce on some machine, the script says so and still passes.
 
-Which DECRs cause the excess: in a control run with no failing attempts (only `finally` and the `stalled` hook fire), BEFORE stayed at 3 and the counter ended at 0. The drift in the output below comes from the `failed` and retry hooks, i.e. from the release of a failed attempt being delivered from more than one place. That is the pattern this package removes: with a set of holders the extra releases are harmless, so there is no need to decide which single place is "the" release.
+Which DECRs cause the excess: in a control run with no failing attempts (only `finally` and the `stalled` hook fire), BEFORE stayed at 3 and the counter ended at 0, so the killed process and stalled-job recovery alone did not push it over the limit. The drift in the output below comes from the path of a failed attempt: `finally`, the `failed` hook and the retry hook each release it, i.e. the release of one attempt is delivered from more than one place. The `stalled` hook double-releases only when BullMQ marks a job stalled while it is still running (a processor that keeps the CPU busy and misses its lock renewal, per the [BullMQ docs](https://docs.bullmq.io/guide/workers/stalled-jobs)): that job also reaches its `finally`. This scenario does not include that case, so it is not measured here. That is the pattern this package removes: with a set of holders the extra releases are harmless, so there is no need to decide which single place is "the" release.
 
 ## Expected output
 
@@ -94,4 +94,4 @@ The checks were themselves checked by breaking the library: with the acquire scr
 - Acquire with 0, 1 000 and 100 000 holders in the group: p50 0.17 ms, p99 0.31 / 0.39 / 0.49 ms, nothing in the slowlog.
 - Memory: 100 000 groups with one holder each took 11 MB, 116 bytes per group.
 
-With one hot group and 32 or more callers, part of the pairs are cheap `limit` refusals, so that column is not pure acquire + release throughput.
+With one hot group and 32 or more callers, most calls are cheap `limit` refusals (4 733 of 8 000 and 7 332 of 8 064), so those rows are not acquire + release throughput; in the 10 k-group column every pair used its own group and nothing was refused. A rerun on the same machine later the same day (15:35 +07, same code) gave 10% to 68% more in the 10 k-group column (3 012 to 47 073 pairs/s, p99 0.54 to 6.05 ms), so treat the table as orders of magnitude.

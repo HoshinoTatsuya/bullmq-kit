@@ -5,6 +5,14 @@ All notable changes to this package are documented here. The format follows
 [semantic versioning](https://semver.org/) with the pre-1.0 convention that a
 minor version may break the API (each such version has a **Migration** section).
 
+## [0.10.2] — 2026-12-07
+
+### Documentation
+- README "Performance" and "Guarantees and limits": the `bench/capacity.cjs` numbers of 2026-12-07 (Apple M4, Redis 8.12.0 in docker, Node.js 24.22.1, ioredis 6.0.0; 116 bytes per group) replace the old Redis 7.4 numbers; the one-group rows at 32 and 128 callers are marked as mostly limit refusals, and the variance of a same-day rerun (10-68% higher) is stated.
+- Where the extra releases come from, in README and repro/README.md: the failed-attempt path (`finally`, the Worker's `failed` handler, the guard before a retry); `finally` plus the `stalled` handler alone kept the limit at 3; the `stalled` handler double-releases only on a false stall, which the repro does not measure.
+- "Why not X?": a redis-semaphore row, from its README as of 2026-12-07.
+- No code changes.
+
 ## [0.10.1] — 2026-12-07
 
 ### Documentation

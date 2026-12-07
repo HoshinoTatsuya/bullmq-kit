@@ -5,7 +5,7 @@
 
 [Russian version](./README.ru.md) · [Changelog](./CHANGELOG.md)
 
-A per-tenant limit for BullMQ built on a Redis `INCR`/`DECR` counter drifts silently: when the release of one job arrives three times (its failed attempt, stalled-job recovery, a retry), a limit of 3 lets 5 jobs run; here a group is a set of holders with deadlines, so a repeated release frees nothing and a crashed worker's slot comes back on its own.
+A per-tenant limit for BullMQ built on a Redis `INCR`/`DECR` counter drifts silently: when the release of one failed attempt arrives three times (from its `finally`, from the Worker's `failed` handler and from a guard that frees the slot before the retry), a limit of 3 lets 5 jobs run; here a group is a set of holders with deadlines, so a repeated release frees nothing and a crashed worker's slot comes back on its own.
 
 ## Install
 
@@ -52,8 +52,9 @@ The limits work without BullMQ too: `GroupConcurrency` needs only a Redis client
 | BullMQ [global concurrency](https://docs.bullmq.io/guide/queues/global-concurrency) and [rate limiter](https://docs.bullmq.io/guide/rate-limiting) | no: one value for the whole queue | built into open-source BullMQ, nothing extra to run; a rate-limited job stays in `wait`. Group keys in the rate limiter were removed in BullMQ 3.0 (same page) |
 | [BullMQ Pro groups](https://docs.bullmq.io/bullmq-pro/groups) | yes: [`group.concurrency`](https://docs.bullmq.io/bullmq-pro/groups/concurrency), global across workers; [per-group rate limit](https://docs.bullmq.io/bullmq-pro/groups/rate-limiting) | a [commercial](https://docs.bullmq.io/bullmq-pro/introduction) version from BullMQ's authors. It does more inside the queue: workers pick jobs from groups round-robin, groups can be paused, capped in size and prioritised within a group. Here a job at the limit is fetched first and then moved to `delayed`, which counts as another start (`attemptsStarted`); in exchange one capture can cover several groups (`acquireMany`) and a pool can be shared by weight (`FairShare`). This package is not tested on Pro, and its orphan cleanup must not run on Pro queues |
 | [bottleneck](https://github.com/SGrondin/bottleneck) `Group` with the Redis datastore | yes: `maxConcurrent` per key is shared through Redis | its README: queued jobs stay local to each process; the jobs of a crashed client are cleared only by `expiration`, and a job running longer than `expiration` is failed. It does more for rate shaping (`minTime`, `reservoir`, priorities) and is not tied to BullMQ. The latest npm release is 2.19.5 (2019-08-03) |
+| [redis-semaphore](https://github.com/swarthy/redis-semaphore) `Semaphore` | yes: a semaphore on a Redis sorted set, shared through Redis | a general-purpose library for Node.js, not tied to BullMQ: it also has a mutex and a multi-permit semaphore, and refreshes held locks automatically. Its README asks for `lockTimeout` above the clock difference between nodes, and a waiting `acquire` retries every `retryInterval` (10 ms by default). Here deadlines use the Redis server's `TIME`, a waiter is woken by `release` (with a re-check every second as a fallback), a job at the limit can be moved to `delayed` (`acquireOrDelay`), and one capture can cover several groups (`acquireMany`) |
 
-The cells for BullMQ, BullMQ Pro and bottleneck come from their documentation as of 2026-11-29; the counter row comes from the reproduction and the test linked in it.
+The cells for BullMQ, BullMQ Pro and bottleneck come from their documentation as of 2026-11-29, the redis-semaphore cells from its README as of 2026-12-07; the counter row comes from the reproduction and the test linked in it.
 
 ## Reproduce it yourself
 
@@ -180,7 +181,7 @@ The client only needs `eval(script, numKeys, ...args)` (`GroupConcurrencyRedis`)
 
 #### Why a set of holders, not a counter
 
-An `INCR`/`DECR` counter cannot be made idempotent. A release arrives from several places (each failed attempt, stalled-job recovery, a retry), and one extra `DECR` hands out a slot nobody freed. In a measurement on a live Redis a limit of 3 let 5 jobs run, with no log line; [`repro/counter-vs-holders.ts`](./repro/counter-vs-holders.ts) reproduces it. A "do not go below zero" guard does not help: the counter stays at a valid value while the slots of two running jobs have already been handed out.
+An `INCR`/`DECR` counter cannot be made idempotent. The release of a failed attempt arrives from several places (its `finally`, the Worker's `failed` handler, a guard that frees the slot before the retry), and one extra `DECR` hands out a slot nobody freed. In the full BullMQ scenario of [`repro/`](./repro/README.md) the excess came from that failed-attempt path: in a control run with no failing attempts, where only `finally` and the `stalled` handler release, the counter stayed at 3 and ended at 0. A `stalled` handler double-releases only when BullMQ marks a job stalled while it is still running (a processor that keeps the CPU busy and misses its lock renewal, per the [BullMQ docs](https://docs.bullmq.io/guide/workers/stalled-jobs)); the repro does not measure that case. In a measurement on a live Redis a limit of 3 let 5 jobs run, with no log line; [`repro/counter-vs-holders.ts`](./repro/counter-vs-holders.ts) reproduces it. A "do not go below zero" guard does not help: the counter stays at a valid value while the slots of two running jobs have already been handed out.
 
 Here a group is a ZSET of holders, and the score is the slot deadline:
 
@@ -463,17 +464,20 @@ createServer((_request, response) => {
 
 ### `GroupConcurrency`
 
-Measured with `bench/capacity.cjs` (`pnpm build && scripts/with-redis.sh node bench/capacity.cjs`): Redis 7.4 in docker on a laptop, ioredis clients in one process. A pair is `acquire` + `release` (a `limit` refusal is one script).
+Measured with `bench/capacity.cjs` on 2026-12-07 (`pnpm build && REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh node bench/capacity.cjs`): Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 29.9.3 (linux/arm64), Redis 8.12.0 in docker, Node.js 24.22.1 on the host, ioredis 6.0.0, bullmq-kit 0.10.0 (the code is unchanged up to 0.10.2). All callers run in one Node.js process over at most 8 connections, so the numbers describe that setup, not the ceiling of Redis. A pair is `acquire` + `release`; a `limit` refusal is one script and counts as a pair. The same run is in [`repro/README.md`](./repro/README.md#benchmark-the-cost-of-a-slot).
 
-| callers | one group, limit 10 | 10 k groups, limit 10 |
+| callers | 10 k groups, limit 10 | one group, limit 10 |
 |---|---|---|
-| 1 | 2.6 k pairs/s, p99 1.3 ms | 2.7 k/s, p99 1.1 ms |
-| 8 | 8.2 k/s, p99 2.7 ms | 8.6 k/s, p99 2.2 ms |
-| 32 | 24 k/s, p99 4.1 ms | 19 k/s, p99 4.4 ms |
-| 128 | 42 k/s, p99 7.3 ms | 36 k/s, p99 7.2 ms |
+| 1 | 2 735 pairs/s, p50 0.34 ms, p99 0.97 ms | 1 846/s, p50 0.37 ms, p99 2.44 ms |
+| 8 | 9 869/s, p50 0.76 ms, p99 2.54 ms | 8 396/s, p50 0.83 ms, p99 3.96 ms |
+| 32 | 17 729/s, p50 1.57 ms, p99 5.80 ms | 29 645/s, p50 0.88 ms, p99 4.03 ms (4 733 limit refusals) |
+| 128 | 28 050/s, p50 4.09 ms, p99 12.29 ms | 55 445/s, p50 2.01 ms, p99 5.81 ms (7 332 limit refusals) |
 
-- **The number of holders in a group does not affect the cost:** a capture with 0, 1 000 and 100 000 holders — p50 0.18 ms, p99 up to 0.9 ms (ZSET: removing expired holders and `ZCARD` are logarithmic). The exception is the moment all holders of a big group expire at once: the next call removes them, a one-off O(N).
-- **Memory:** 141 bytes per group with one holder (100 k groups — 13 MB). Groups keyed by external input live no longer than their latest holder, so memory is bounded by the rate of new groups × `ttlMs`, not by their total number.
+- **10 k groups:** every pair used its own group, so no call was refused; this column is acquire + release throughput.
+- **One group, 32 and 128 callers:** most calls were refusals at the limit (4 733 of 8 000 and 7 332 of 8 064). A refusal is one script, so these two rows are mostly the cost of a refusal, not of a pair, and are not comparable with the 10 k-group column.
+- **Variance between runs:** a rerun on the same machine later the same day (15:35 +07, same code) gave 10% to 68% more in the 10 k-group column: 3 012 to 47 073 pairs/s, p99 0.54 to 6.05 ms. Treat the table as orders of magnitude.
+- **The number of holders in a group barely changes the cost:** an acquire with 0, 1 000 and 100 000 holders — p50 0.17 ms, p99 0.31 / 0.39 / 0.49 ms, nothing in the slowlog (same run; ZSET: removing expired holders and `ZCARD` are logarithmic). The exception is the moment all holders of a big group expire at once: the next call removes them, a one-off O(N).
+- **Memory:** 116 bytes per group with one holder (100 k groups — 11 MB; same run). Groups keyed by external input live no longer than their latest holder, so memory is bounded by the rate of new groups × `ttlMs`, not by their total number.
 - **The ceiling is one Redis thread:** all decisions are scripts on one node. In Redis Cluster a prefix with a hash tag puts ALL groups on one shard, so a cluster does not raise the ceiling; several prefixes (several `GroupConcurrency` instances) on different shards do.
 - Each work in `withSlot` adds a renewal every `ttlMs / 3`: 10 k concurrent works with `ttlMs` 30 s are another 1 k scripts/s.
 
@@ -526,8 +530,8 @@ Measured with `bench/orphan-cleanup.cjs` (`pnpm build && scripts/with-redis.sh n
 
 - **Atomicity:** every decision of `GroupConcurrency`, `GroupRateLimit`, `FairShare` and every orphan check-and-delete is one Lua script; time is the Redis server's `TIME`, not the replica's clock.
 - **Idempotent release:** `release` is a `ZREM`; repeating it changes nothing. A crashed holder frees its slot after `ttlMs`.
-- **Bounded key space:** group keys expire with their latest holder; rate buckets expire when full; waiter queues expire with their registrations. Memory is bounded by the rate of new groups × `ttlMs`, not by their total number (≈ 141 bytes per group with one holder).
-- **Throughput ceiling:** one Redis thread. On a laptop with Redis 7.4 in docker: 2.6 k acquire+release pairs/s for one caller, 42 k/s for 128 callers (p99 7.3 ms); cost does not depend on the number of holders in a group. A hash tag puts all groups of one prefix on one cluster shard — use several prefixes to scale out.
+- **Bounded key space:** group keys expire with their latest holder; rate buckets expire when full; waiter queues expire with their registrations. Memory is bounded by the rate of new groups × `ttlMs`, not by their total number (≈ 116 bytes per group with one holder; Redis 8.12.0, 2026-12-07).
+- **Throughput ceiling:** one Redis thread. Measured on 2026-12-07 (Apple M4, Redis 8.12.0 in docker, all callers in one Node.js process), 10 k groups: 2.7 k acquire+release pairs/s for one caller, 28 k/s for 128 callers (p99 12.3 ms); a rerun the same day was 10–68% higher; the number of holders in a group barely changes the cost. A hash tag puts all groups of one prefix on one cluster shard — use several prefixes to scale out.
 - **`retryAfterMs` is a worst case**, not a schedule: with renewal it is almost always the full `ttlMs`. Waiting on it loses throughput by orders of magnitude (measured: 200 jobs, limit 10, 20 ms work, `ttlMs` 30 s — 91 s with the hint as delay, 2.5 s with exponential backoff, 0.47 s with waiting).
 - **Orphan cleanup cost** is orphans × length of the status lists (`LPOS` walks a list fully for an absent id): about 1 ms per orphan per 100 k list items, during which Redis serves others more slowly. `maxListScan`, `maxListWorkPerBatch` and `maxJobsPerRun` bound it; numbers in [Performance](#performance) and [`bench/`](./bench).
 - **The dead-letter copy is best effort:** it is made by an event in the worker process; a process that dies between the failure and the copy does not make it. It is a debugging aid, not a delivery guarantee.
