@@ -307,9 +307,16 @@ describeRedis('OrphanedJobsCleanup: run [needs REDIS_TEST_URL]', () => {
    * The check script is ~2.5 KB of text per candidate with EVAL. By SHA it
    * goes as EVALSHA; after SCRIPT FLUSH (Redis restart, failover) — NOSCRIPT, and
    * the calls are retried via EVAL, which also puts the script into the cache.
+   *
+   * The script cache is global to the Redis server, and specs in the other jest worker run the
+   * same script: between a real SCRIPT FLUSH and `run()` they could put it back, and EVALSHA
+   * would succeed (a flaky red). So "the cache lost the script" is a SHA nobody can load: the
+   * server answers it with the same NOSCRIPT, every time.
    */
   it('candidates go via EVALSHA; after SCRIPT FLUSH — a retry via EVAL, the next run is by SHA again', async () => {
+    const NEVER_LOADED_SHA = '0'.repeat(40);
     const calls = { eval: 0, evalsha: 0 };
+    let flushed = false;
     const counted = patched(redis, {
       pipeline: (): CleanupPipeline => {
         const real = redis.pipeline();
@@ -319,9 +326,9 @@ describeRedis('OrphanedJobsCleanup: run [needs REDIS_TEST_URL]', () => {
             real.eval(...args);
             return wrapper;
           },
-          evalsha: (...args) => {
+          evalsha: (sha, ...args) => {
             calls.evalsha += 1;
-            real.evalsha(...args);
+            real.evalsha(flushed ? NEVER_LOADED_SHA : sha, ...args);
             return wrapper;
           },
           exec: () => real.exec() as Promise<Array<[Error | null, unknown]>>,
@@ -333,9 +340,10 @@ describeRedis('OrphanedJobsCleanup: run [needs REDIS_TEST_URL]', () => {
     for (const id of ['a', 'b', 'c']) {
       await orphan(id);
     }
-    await redis.script('FLUSH');
+    flushed = true;
     expect((await cleanup.run()).deleted).toBe(3);
     expect(calls).toEqual({ eval: 3, evalsha: 3 });
+    flushed = false;
 
     for (const id of ['d', 'e']) {
       await orphan(id);

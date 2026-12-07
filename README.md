@@ -48,12 +48,16 @@ The limits work without BullMQ too: `GroupConcurrency` needs only a Redis client
 
 | Approach | Per-group limit shared by all replicas | What to keep in mind |
 |---|---|---|
-| A hand-written `INCR`/`DECR` counter per group | yes, one string key | correct only if every release is delivered exactly once. [`examples/counter-vs-holders.ts`](./examples/counter-vs-holders.ts) delivers the release of one job three times against a real Redis and prints `{ counter: 5, groupConcurrency: 3 }`; [`group-concurrency.redis.spec.ts`](./src/group-concurrency/group-concurrency.redis.spec.ts) ("release is idempotent") holds the same case for this package. A worker that crashes never sends its `DECR`. It is simpler: one command per call, no scripts |
+| A hand-written `INCR`/`DECR` counter per group | yes, one string key | correct only if every release is delivered exactly once. [`repro/counter-vs-holders.ts`](./repro/counter-vs-holders.ts) delivers the release of one job three times against a real Redis and prints 5 jobs running for the counter and 3 for `GroupConcurrency`; [`group-concurrency.redis.spec.ts`](./src/group-concurrency/group-concurrency.redis.spec.ts) ("release is idempotent") holds the same case for this package. A worker that crashes never sends its `DECR`. It is simpler: one command per call, no scripts |
 | BullMQ [global concurrency](https://docs.bullmq.io/guide/queues/global-concurrency) and [rate limiter](https://docs.bullmq.io/guide/rate-limiting) | no: one value for the whole queue | built into open-source BullMQ, nothing extra to run; a rate-limited job stays in `wait`. Group keys in the rate limiter were removed in BullMQ 3.0 (same page) |
 | [BullMQ Pro groups](https://docs.bullmq.io/bullmq-pro/groups) | yes: [`group.concurrency`](https://docs.bullmq.io/bullmq-pro/groups/concurrency), global across workers; [per-group rate limit](https://docs.bullmq.io/bullmq-pro/groups/rate-limiting) | a [commercial](https://docs.bullmq.io/bullmq-pro/introduction) version from BullMQ's authors. It does more inside the queue: workers pick jobs from groups round-robin, groups can be paused, capped in size and prioritised within a group. Here a job at the limit is fetched first and then moved to `delayed`, which counts as another start (`attemptsStarted`); in exchange one capture can cover several groups (`acquireMany`) and a pool can be shared by weight (`FairShare`). This package is not tested on Pro, and its orphan cleanup must not run on Pro queues |
 | [bottleneck](https://github.com/SGrondin/bottleneck) `Group` with the Redis datastore | yes: `maxConcurrent` per key is shared through Redis | its README: queued jobs stay local to each process; the jobs of a crashed client are cleared only by `expiration`, and a job running longer than `expiration` is failed. It does more for rate shaping (`minTime`, `reservoir`, priorities) and is not tied to BullMQ. The latest npm release is 2.19.5 (2019-08-03) |
 
 The cells for BullMQ, BullMQ Pro and bottleneck come from their documentation as of 2026-11-29; the counter row comes from the reproduction and the test linked in it.
+
+## Reproduce it yourself
+
+[`repro/`](./repro/README.md) runs the counter defect against a real Redis with one command, `sh repro/run.sh` (docker only): the smallest form, and a full BullMQ 6 scenario with failing attempts, retries and a worker killed mid-job, where a hand-written `INCR`/`DECR` limit of 3 ran 7–9 jobs at once and `GroupConcurrency` ran 3. CI runs it on every push to main and every pull request.
 
 ## What it does
 
@@ -176,7 +180,7 @@ The client only needs `eval(script, numKeys, ...args)` (`GroupConcurrencyRedis`)
 
 #### Why a set of holders, not a counter
 
-An `INCR`/`DECR` counter cannot be made idempotent. A release arrives from several places (each failed attempt, stalled-job recovery, a retry), and one extra `DECR` hands out a slot nobody freed. In a measurement on a live Redis a limit of 3 let 5 jobs run, with no log line; [`examples/counter-vs-holders.ts`](./examples/counter-vs-holders.ts) reproduces it. A "do not go below zero" guard does not help: the counter stays at a valid value while the slots of two running jobs have already been handed out.
+An `INCR`/`DECR` counter cannot be made idempotent. A release arrives from several places (each failed attempt, stalled-job recovery, a retry), and one extra `DECR` hands out a slot nobody freed. In a measurement on a live Redis a limit of 3 let 5 jobs run, with no log line; [`repro/counter-vs-holders.ts`](./repro/counter-vs-holders.ts) reproduces it. A "do not go below zero" guard does not help: the counter stays at a valid value while the slots of two running jobs have already been handed out.
 
 Here a group is a ZSET of holders, and the score is the slot deadline:
 

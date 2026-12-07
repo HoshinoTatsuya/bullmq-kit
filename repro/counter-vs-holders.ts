@@ -1,7 +1,8 @@
-// Reproduction: with a limit of 3, an INCR/DECR counter lets 5 jobs run when the release of ONE job
-// arrives three times (its failed attempt, stalled-job recovery, a retry). GroupConcurrency keeps 3.
-// Run against a throwaway Redis: copy it as counter-vs-holders.mts next to node_modules with the package
-// and ioredis, then REDIS_URL=redis://127.0.0.1:6379 node counter-vs-holders.mts (Node 24 strips the types).
+// Defect 1, the smallest form: the release of ONE job arrives three times (its failed attempt,
+// stalled-job recovery, a retry). With a limit of 3 an INCR/DECR counter then lets 5 jobs run;
+// GroupConcurrency keeps 3, because a group is a set of holders and a repeated release frees nothing.
+// No BullMQ here: the same calls in the same order, so the numbers are exact on every run.
+// Run: sh repro/run.sh counter-vs-holders (or REDIS_URL=redis://... node counter-vs-holders.ts).
 import { ACQUIRE_OUTCOME, GroupConcurrency } from '@hoshinotatsuya/bullmq-kit';
 import { Redis } from 'ioredis';
 
@@ -50,11 +51,27 @@ export async function reproduce(redis: Redis): Promise<{ counter: number; groupC
   return { counter: counterRunning.size, groupConcurrency: slotsRunning.size };
 }
 
-if (process.env.REDIS_URL !== undefined && process.argv[1]?.includes('counter-vs-holders') === true) {
-  const redis = new Redis(process.env.REDIS_URL);
-  void reproduce(redis).then((running) => {
-    // Prints { counter: 5, groupConcurrency: 3 }: jobs running at once with a limit of 3.
-    console.log(running);
+async function main(): Promise<number> {
+  const redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379');
+  try {
+    const running = await reproduce(redis);
+    console.log(`limit ${LIMIT}; the release of one job delivered 3 times`);
+    console.log(`BEFORE  INCR/DECR counter:  ${running.counter} jobs running`);
+    console.log(`AFTER   GroupConcurrency:   ${running.groupConcurrency} jobs running`);
+    if (running.groupConcurrency !== LIMIT) {
+      console.log(`FAIL: GroupConcurrency must run exactly ${LIMIT}`);
+      return 1;
+    }
+    if (running.counter <= LIMIT) {
+      console.log('note: the counter did not exceed the limit in this run');
+    }
+    console.log('OK');
+    return 0;
+  } finally {
     redis.disconnect();
-  });
+  }
+}
+
+if (process.argv[1]?.endsWith('counter-vs-holders.ts') === true) {
+  process.exitCode = await main();
 }

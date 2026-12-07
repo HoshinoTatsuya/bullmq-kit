@@ -1,0 +1,27 @@
+# Reproductions against a throwaway Redis. Run from the repository root:
+#   sh repro/run.sh                      (all scripts; exit code of the run)
+#   docker compose -f repro/compose.yml up --abort-on-container-exit --exit-code-from repro
+# The repository is mounted read-only; everything is installed and built inside the container.
+name: bullmq-kit-repro
+services:
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--loglevel", "warning", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+  repro:
+    image: node:24.11.0-alpine
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379
+      NPM_CONFIG_UPDATE_NOTIFIER: "false"
+      REPRO_SCRIPTS: ${REPRO_SCRIPTS:-}
+      REPRO_ROUNDS: ${REPRO_ROUNDS:-3}
+    volumes:
+      - ..:/repo:ro
+    command: ["sh", "/repo/repro/container/run-all.sh"]
