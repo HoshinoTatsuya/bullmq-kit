@@ -49,7 +49,7 @@ Real BullMQ 6 workers in three separate processes (BullMQ concurrency 4 each, so
 
 What is measured does not come from any limiter: each admitted attempt adds itself to a Redis set when it starts working and removes itself when it stops; attempts of the killed process are excluded from the moment it is killed. The peak is the largest size of that set, computed atomically in Redis. For BEFORE the script also records which jobs held a counter slot, so the output says how many of the stalled jobs never took one.
 
-The script fails if, in any round, the AFTER side ran more than 3 at once, never reached 3 (the scenario did not load the limit), did not complete all 24 jobs, had no stalled job, or had no failed attempt (with `REPRO_FAILING=0`: had any). BEFORE exceeding the limit is reported, not required.
+A BEFORE round in which no job finishes for 20 s is reported as stuck, not as an error. The script fails if, in any round, the AFTER side ran more than 3 at once, never reached 3 (the scenario did not load the limit), did not complete all 24 jobs, had no stalled job, or had no failed attempt (with `REPRO_FAILING=0`: had any). BEFORE exceeding the limit is reported, not required.
 
 **Where the extra releases come from.** BullMQ's stalled-job check marks every job in `active` and later reports each one whose lock is gone ([`moveStalledJobsToWait-9.lua`](https://github.com/taskforcesh/bullmq/blob/v6.7.7/src/commands/moveStalledJobsToWait-9.lua#L59-L118), [`worker.ts`](https://github.com/taskforcesh/bullmq/blob/v6.7.7/src/classes/worker.ts#L1629-L1647)). The killed process had fetched more jobs than it had admitted: the others were at the limit, about to be delayed. They stall too, and the `stalled` handler releases a slot for each of them. In the run below 3 of the 4 stalled jobs never took a slot in most rounds, so `finally` + `stalled` alone exceeded the limit in 4 of 5 rounds (peaks 4, 5, 5, 3, 6), and the control run without any failing attempt did the same (peaks 6, 3, 6, 5, 6). A job that BullMQ marks stalled while it still runs (a processor that keeps the CPU busy and misses its lock renewal, per the [BullMQ docs](https://docs.bullmq.io/guide/workers/stalled-jobs)) would be released twice more; this scenario does not include that case. The `failed` and `retry` releases add the path of a failed attempt, where one release arrives from three places: 7 or 8 in every round, and 8 is every BullMQ slot left after the kill, so in those rounds the counter limited nothing. With a set of holders the extra releases are harmless, so there is no need to decide which single place is "the" release.
 
@@ -123,6 +123,29 @@ repro OK: counter-vs-holders bullmq-tenant-limit
 ```
 
 Without failing attempts the `failed` and `retry` places never fire, so both BEFORE variants are `finally` + `stalled`, and both exceeded the limit through the jobs that stalled without a slot.
+
+The counter that releases only in `finally`, `REPRO_RELEASES=finally sh repro/run.sh bullmq-tenant-limit` (same machine, same images, same evening):
+
+```text
+BullMQ workers: 3 processes x concurrency 4 (8 BullMQ slots after the kill), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-2 is killed mid-job
+round 1  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30; counter at the end 1
+round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
+round 2  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 6, stalled 4 (3 of them never took a slot); 24/24 completed; INCR 31, DECR finally 30; counter at the end 1
+round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 3; 24/24 completed
+round 3  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 1, stalled 4 (3 of them never took a slot); 1/24 completed (stuck: no job finished for 20 s); INCR 3, DECR finally 2; counter at the end 4
+round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
+round 4  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 1, stalled 4 (3 of them never took a slot); 1/24 completed (stuck: no job finished for 20 s); INCR 3, DECR finally 2; counter at the end 3
+round 4  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
+round 5  BEFORE  INCR/DECR, DECR in finally: peak 3 running (limit 3); failed attempts 1, stalled 4 (3 of them never took a slot); 1/24 completed (stuck: no job finished for 20 s); INCR 3, DECR finally 2; counter at the end 4
+round 5  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed
+BEFORE  INCR/DECR, DECR in finally: peak per round 3, 3, 3, 3, 3 (limit 3); did not exceed the limit in any of 5 rounds; got stuck in 3 of 5 rounds (the killed process's slots never came back)
+AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
+OK: AFTER never ran more than 3
+
+repro OK: bullmq-tenant-limit
+```
+
+It never exceeds the limit, and it fails the other way: when the killed process held all three slots, their `DECR`s never come, the counter stays at the limit, and the tenant stops (the round is reported as stuck after no job finished for 20 s). An earlier run of the same command got stuck in 2 of 5 rounds.
 
 The checks were themselves checked by breaking the library (0.10.1, 2026-12-07): with the acquire script admitting at `ZCARD > limit` instead of `>= limit`, both scripts failed (`AFTER GroupConcurrency: 4 jobs running`; `AFTER ran 4 at once` in all three rounds); with it admitting one fewer, both failed too (`2 jobs running`; `AFTER never reached 3`); with no failing attempts in the scenario, `bullmq-tenant-limit` failed with `no attempt failed`.
 

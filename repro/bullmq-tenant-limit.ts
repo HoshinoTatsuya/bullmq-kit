@@ -53,6 +53,11 @@ const SIDES: readonly Side[] = [
   { mode: MODE.after, releases: [], label: 'AFTER   GroupConcurrency' },
 ];
 const ROUND_TIMEOUT_MS = 90_000;
+/**
+ * A BEFORE round with no job finishing for this long is stuck: a counter that never got the DECRs of
+ * the killed process has no free slot left. That is a result (the counter lost slots), not an error.
+ */
+const BEFORE_STALL_MS = 20_000;
 const WORKER_FILE = fileURLToPath(new URL('./tenant-limit/worker.ts', import.meta.url));
 
 type RoundResult = {
@@ -61,6 +66,8 @@ type RoundResult = {
   readonly failedForGood: number;
   readonly events: Record<string, string>;
   readonly counterAtEnd: string | null;
+  /** BEFORE only: the round stopped making progress (the killed process's slots never came back). */
+  readonly stuck: boolean;
 };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -129,7 +136,14 @@ async function runRound(redis: Redis, side: Side, round: number): Promise<RoundR
 
   const deadline = Date.now() + ROUND_TIMEOUT_MS;
   let counts = await queue.getJobCounts('completed', 'failed');
-  while ((counts.completed ?? 0) + (counts.failed ?? 0) < JOBS) {
+  let finished = (counts.completed ?? 0) + (counts.failed ?? 0);
+  let progressAt = Date.now();
+  let stuck = false;
+  while (finished < JOBS) {
+    if (mode === MODE.before && Date.now() - progressAt > BEFORE_STALL_MS) {
+      stuck = true;
+      break;
+    }
     if (Date.now() > deadline) {
       throw new Error(
         `${mode} round ${round}: not finished in ${ROUND_TIMEOUT_MS} ms: ${JSON.stringify(counts)}`,
@@ -137,6 +151,11 @@ async function runRound(redis: Redis, side: Side, round: number): Promise<RoundR
     }
     await sleep(100);
     counts = await queue.getJobCounts('completed', 'failed');
+    const now = (counts.completed ?? 0) + (counts.failed ?? 0);
+    if (now !== finished) {
+      finished = now;
+      progressAt = Date.now();
+    }
   }
   await Promise.all(children.map(stopWorker));
 
@@ -146,6 +165,7 @@ async function runRound(redis: Redis, side: Side, round: number): Promise<RoundR
     failedForGood: counts.failed ?? 0,
     events: await redis.hgetall(keys.events),
     counterAtEnd: await redis.get(keys.counter(TENANT)),
+    stuck,
   };
   await queue.obliterate({ force: true });
   await queue.close();
@@ -165,7 +185,8 @@ function describe(side: Side, round: number, result: RoundResult): string {
   // BEFORE only: how many of the stalled jobs never took a slot (fetched at the limit, not yet delayed).
   const nonHolders =
     side.mode === MODE.after ? '' : ` (${event('stalled:non-holder')} of them never took a slot)`;
-  const common = `peak ${result.peak} running (limit ${LIMIT}); failed attempts ${event('failed')}, stalled ${event('stalled')}${nonHolders}; ${result.completed}/${JOBS} completed`;
+  const stuck = result.stuck ? ` (stuck: no job finished for ${BEFORE_STALL_MS / 1000} s)` : '';
+  const common = `peak ${result.peak} running (limit ${LIMIT}); failed attempts ${event('failed')}, stalled ${event('stalled')}${nonHolders}; ${result.completed}/${JOBS} completed${stuck}`;
   if (side.mode === MODE.after) {
     return `round ${round}  ${side.label}: ${common}`;
   }
@@ -180,6 +201,7 @@ async function main(): Promise<number> {
   const redis = new Redis(url);
   const problems: string[] = [];
   const peaks = new Map<Side, number[]>(SIDES.map((side) => [side, []]));
+  const stuckRounds = new Map<Side, number>(SIDES.map((side) => [side, 0]));
   try {
     console.log(
       `BullMQ workers: ${WORKERS} processes x concurrency ${CONCURRENCY} (${(WORKERS - 1) * CONCURRENCY} BullMQ slots ` +
@@ -193,6 +215,7 @@ async function main(): Promise<number> {
       for (const side of SIDES) {
         const result = await runRound(redis, side, round);
         peaks.get(side)?.push(result.peak);
+        if (result.stuck) stuckRounds.set(side, (stuckRounds.get(side) ?? 0) + 1);
         console.log(describe(side, round, result));
         if (side.mode !== MODE.after) {
           continue;
@@ -220,7 +243,11 @@ async function main(): Promise<number> {
         : exceeded > 0
           ? `; exceeded the limit in ${exceeded} of ${ROUNDS} rounds`
           : `; did not exceed the limit in any of ${ROUNDS} rounds`;
-    console.log(`${side.label}: peak per round ${sidePeaks.join(', ')} (limit ${LIMIT})${verdict}`);
+    const stuck = stuckRounds.get(side) ?? 0;
+    const stuckVerdict = stuck > 0 ? `; got stuck in ${stuck} of ${ROUNDS} rounds (the killed process's slots never came back)` : '';
+    console.log(
+      `${side.label}: peak per round ${sidePeaks.join(', ')} (limit ${LIMIT})${verdict}${stuckVerdict}`,
+    );
   }
   if (problems.length > 0) {
     console.log(`FAIL: ${problems.join('; ')}`);
