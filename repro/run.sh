@@ -1,7 +1,7 @@
 #!/bin/sh
 # One command for the reproductions: sh repro/run.sh [script ...]
-# Needs only docker (with compose). Starts redis:8-alpine and node:24.11.0-alpine, runs the scripts,
-# removes the containers, and exits with the scripts' exit code.
+# Needs only docker (with compose). Starts Redis 8.12.0 and Node.js 24.11.0 (images pinned by digest in
+# compose.yml), runs the scripts, removes the containers, and exits with the scripts' exit code.
 set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 compose() {

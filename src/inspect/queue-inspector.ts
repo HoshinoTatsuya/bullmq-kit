@@ -1,4 +1,5 @@
 import { clientKeyPrefix } from '../group-concurrency/client-key-prefix';
+import { LuaScript } from '../lua-script';
 import { OrphanedJobsCleanup } from '../orphan-cleanup/orphaned-jobs-cleanup';
 import type { OrphanedJobsCleanupOptions } from '../orphan-cleanup/types/cleanup-options.type';
 import type { CleanupRedis } from '../orphan-cleanup/types/cleanup-redis.type';
@@ -64,7 +65,8 @@ export class QueueInspector {
   }
 
   private async _inspectQueue(prefix: string): Promise<QueueHealth> {
-    const reply = await this._redis.eval(
+    const reply = await LuaScript.run(
+      this._redis,
       INSPECT_SCRIPTS.queueHealth,
       INSPECT_STATUSES.length,
       ...INSPECT_STATUSES.map((status) => `${prefix}:${status}`),

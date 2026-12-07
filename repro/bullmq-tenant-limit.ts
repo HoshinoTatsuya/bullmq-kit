@@ -1,10 +1,11 @@
 // Defect 1, the full form: a per-tenant limit of 3 in real BullMQ 6 workers, with attempts that fail
 // and are retried and a worker process killed mid-job, so stalled-job recovery kicks in.
-//   BEFORE: the plain way: INCR on start, DECR in `finally`, on `failed`, on `stalled` and on a retry.
+//   BEFORE: the plain way: INCR on start, DECR in `finally` and in the `stalled` handler; a second
+//           variant adds a DECR in the `failed` handler and before a retry (REPRO_RELEASES overrides).
 //   AFTER:  GroupConcurrency + acquireOrDelay, a `finally` release and nothing else.
-// The number of attempts of one tenant running at the same moment is measured separately from both
+// The number of attempts of one tenant running at the same moment is measured separately from all
 // limiters (tenant-limit/worker.ts). Exit code 1 if AFTER ever runs more than 3, never reaches 3, or the
-// round did not contain the failures it is meant to contain.
+// round did not contain the failures it is meant to contain (REPRO_FAILING=0: no failing attempts).
 // Run: sh repro/run.sh bullmq-tenant-limit
 import { type ChildProcess, fork } from 'node:child_process';
 import { once } from 'node:events';
@@ -15,6 +16,7 @@ import { Redis } from 'ioredis';
 
 import {
   CONCURRENCY,
+  DEFAULT_BEFORE_VARIANTS,
   FAIL_EVERY,
   FAIL_REMAINDER,
   JOBS,
@@ -23,6 +25,8 @@ import {
   LIMIT,
   MODE,
   type Mode,
+  parseReleases,
+  type ReleaseSource,
   TENANT,
   type ToChild,
   type ToParent,
@@ -31,7 +35,23 @@ import {
 } from './tenant-limit/shared.ts';
 
 const url = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
-const ROUNDS = Number(process.env.REPRO_ROUNDS ?? '3');
+const ROUNDS = Number(process.env.REPRO_ROUNDS ?? '5');
+const FAILING = process.env.REPRO_FAILING !== '0';
+const BEFORE_VARIANTS: readonly (readonly ReleaseSource[])[] =
+  (process.env.REPRO_RELEASES ?? '') === ''
+    ? DEFAULT_BEFORE_VARIANTS
+    : (process.env.REPRO_RELEASES as string).split(';').map(parseReleases);
+
+/** One side of a round: a BEFORE variant (where the counter releases) or AFTER. */
+type Side = { readonly mode: Mode; readonly releases: readonly ReleaseSource[]; readonly label: string };
+const SIDES: readonly Side[] = [
+  ...BEFORE_VARIANTS.map((releases) => ({
+    mode: MODE.before,
+    releases,
+    label: `BEFORE  INCR/DECR, DECR in ${releases.join('+')}`,
+  })),
+  { mode: MODE.after, releases: [], label: 'AFTER   GroupConcurrency' },
+];
 const ROUND_TIMEOUT_MS = 90_000;
 const WORKER_FILE = fileURLToPath(new URL('./tenant-limit/worker.ts', import.meta.url));
 
@@ -45,9 +65,16 @@ type RoundResult = {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function startWorker(mode: Mode, run: string, queueName: string): Promise<ChildProcess> {
+async function startWorker(side: Side, run: string, queueName: string): Promise<ChildProcess> {
   const child = fork(WORKER_FILE, [], {
-    env: { ...process.env, REDIS_URL: url, REPRO_MODE: mode, REPRO_RUN: run, REPRO_QUEUE: queueName },
+    env: {
+      ...process.env,
+      REDIS_URL: url,
+      REPRO_MODE: side.mode,
+      REPRO_RELEASES: side.releases.join(','),
+      REPRO_RUN: run,
+      REPRO_QUEUE: queueName,
+    },
   });
   const [message] = (await once(child, 'message')) as [ToParent];
   if (message.type !== 'ready') {
@@ -67,7 +94,8 @@ async function stopWorker(child: ChildProcess): Promise<void> {
   clearTimeout(timer);
 }
 
-async function runRound(redis: Redis, mode: Mode, round: number): Promise<RoundResult> {
+async function runRound(redis: Redis, side: Side, round: number): Promise<RoundResult> {
+  const mode = side.mode;
   const run = `${mode}-${round}-${process.pid}-${Date.now()}`;
   const keys = keysOf(run);
   const queueName = `tenant-limit-${run}`;
@@ -75,7 +103,7 @@ async function runRound(redis: Redis, mode: Mode, round: number): Promise<RoundR
     connection: redis.duplicate({ maxRetriesPerRequest: null }),
   });
   const children = await Promise.all(
-    Array.from({ length: WORKERS }, () => startWorker(mode, run, queueName)),
+    Array.from({ length: WORKERS }, () => startWorker(side, run, queueName)),
   );
 
   // Kill the process that runs the victim job, while the job works: no finally, no failed event.
@@ -94,7 +122,7 @@ async function runRound(redis: Redis, mode: Mode, round: number): Promise<RoundR
   await queue.addBulk(
     Array.from({ length: JOBS }, (_, index) => ({
       name: 'report',
-      data: { tenant: TENANT, failAttempts: index % FAIL_EVERY === FAIL_REMAINDER ? 1 : 0 },
+      data: { tenant: TENANT, failAttempts: FAILING && index % FAIL_EVERY === FAIL_REMAINDER ? 1 : 0 },
       opts: { jobId: `job-${index}`, attempts: 3, backoff: { type: 'fixed', delay: 100 } },
     })),
   );
@@ -132,39 +160,50 @@ async function runRound(redis: Redis, mode: Mode, round: number): Promise<RoundR
   return result;
 }
 
-function describe(mode: Mode, round: number, result: RoundResult): string {
+function describe(side: Side, round: number, result: RoundResult): string {
   const event = (name: string) => Number(result.events[name] ?? '0');
-  const common = `peak ${result.peak} running (limit ${LIMIT}); failed attempts ${event('failed')}, stalled ${event('stalled')}; ${result.completed}/${JOBS} completed`;
-  if (mode === MODE.after) {
-    return `round ${round}  AFTER   GroupConcurrency   ${common}`;
+  // BEFORE only: how many of the stalled jobs never took a slot (fetched at the limit, not yet delayed).
+  const nonHolders =
+    side.mode === MODE.after ? '' : ` (${event('stalled:non-holder')} of them never took a slot)`;
+  const common = `peak ${result.peak} running (limit ${LIMIT}); failed attempts ${event('failed')}, stalled ${event('stalled')}${nonHolders}; ${result.completed}/${JOBS} completed`;
+  if (side.mode === MODE.after) {
+    return `round ${round}  ${side.label}: ${common}`;
   }
-  const decr = ['finally', 'failed', 'stalled', 'retry'].map(
-    (source) => `${source} ${event(`decr:${source}`)}`,
+  const decr = side.releases.map((source) => `${source} ${event(`decr:${source}`)}`);
+  return (
+    `round ${round}  ${side.label}: ${common}; ` +
+    `INCR ${event('incr:admitted')}, DECR ${decr.join(', ')}; counter at the end ${result.counterAtEnd ?? 0}`
   );
-  return `round ${round}  BEFORE  INCR/DECR counter  ${common}; INCR ${event('incr:admitted')}, DECR ${decr.join(', ')}; counter at the end ${result.counterAtEnd ?? 0}`;
 }
 
 async function main(): Promise<number> {
   const redis = new Redis(url);
   const problems: string[] = [];
-  const peaks: Record<Mode, number[]> = { before: [], after: [] };
+  const peaks = new Map<Side, number[]>(SIDES.map((side) => [side, []]));
   try {
     console.log(
-      `BullMQ workers: ${WORKERS} processes x concurrency ${CONCURRENCY}, ${JOBS} jobs of one tenant, limit ${LIMIT}; ` +
-        `every ${FAIL_EVERY}th job fails once and is retried; the process running ${VICTIM_JOB} is killed mid-job`,
+      `BullMQ workers: ${WORKERS} processes x concurrency ${CONCURRENCY} (${(WORKERS - 1) * CONCURRENCY} BullMQ slots ` +
+        `after the kill), ${JOBS} jobs of one tenant, limit ${LIMIT}; ` +
+        (FAILING
+          ? `every ${FAIL_EVERY}th job fails once and is retried`
+          : 'no attempt fails (REPRO_FAILING=0)') +
+        `; the process running ${VICTIM_JOB} is killed mid-job`,
     );
     for (let round = 1; round <= ROUNDS; round++) {
-      for (const mode of [MODE.before, MODE.after]) {
-        const result = await runRound(redis, mode, round);
-        peaks[mode].push(result.peak);
-        console.log(describe(mode, round, result));
-        if (mode !== MODE.after) {
+      for (const side of SIDES) {
+        const result = await runRound(redis, side, round);
+        peaks.get(side)?.push(result.peak);
+        console.log(describe(side, round, result));
+        if (side.mode !== MODE.after) {
           continue;
         }
         if (result.peak > LIMIT) problems.push(`round ${round}: AFTER ran ${result.peak} at once`);
         if (result.peak < LIMIT) problems.push(`round ${round}: AFTER never reached ${LIMIT}`);
         if (result.completed !== JOBS) problems.push(`round ${round}: AFTER completed ${result.completed}`);
-        if (Number(result.events.failed ?? '0') === 0) problems.push(`round ${round}: no attempt failed`);
+        const failed = Number(result.events.failed ?? '0');
+        if (FAILING && failed === 0) problems.push(`round ${round}: no attempt failed`);
+        if (!FAILING && failed > 0)
+          problems.push(`round ${round}: ${failed} attempts failed with REPRO_FAILING=0`);
         if (Number(result.events.stalled ?? '0') === 0) problems.push(`round ${round}: no job stalled`);
       }
     }
@@ -172,14 +211,17 @@ async function main(): Promise<number> {
     redis.disconnect();
   }
 
-  const exceeded = peaks.before.filter((peak) => peak > LIMIT).length;
-  console.log(`BEFORE peak per round: ${peaks.before.join(', ')} (limit ${LIMIT})`);
-  console.log(`AFTER  peak per round: ${peaks.after.join(', ')} (limit ${LIMIT})`);
-  console.log(
-    exceeded > 0
-      ? `BEFORE exceeded the limit in ${exceeded} of ${ROUNDS} rounds`
-      : `BEFORE did not exceed the limit in any of ${ROUNDS} rounds: the defect did not reproduce in this run`,
-  );
+  for (const side of SIDES) {
+    const sidePeaks = peaks.get(side) ?? [];
+    const exceeded = sidePeaks.filter((peak) => peak > LIMIT).length;
+    const verdict =
+      side.mode === MODE.after
+        ? ''
+        : exceeded > 0
+          ? `; exceeded the limit in ${exceeded} of ${ROUNDS} rounds`
+          : `; did not exceed the limit in any of ${ROUNDS} rounds`;
+    console.log(`${side.label}: peak per round ${sidePeaks.join(', ')} (limit ${LIMIT})${verdict}`);
+  }
   if (problems.length > 0) {
     console.log(`FAIL: ${problems.join('; ')}`);
     return 1;

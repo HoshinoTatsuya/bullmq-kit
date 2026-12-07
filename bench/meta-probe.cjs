@@ -7,14 +7,16 @@
  */
 const Redis = require('ioredis');
 const { Queue, Worker } = require('bullmq');
+const { assertThrowawayRedis, benchRedisUrl } = require('./throwaway-redis.cjs');
 
 async function main() {
   setTimeout(() => {
     console.error('the probe did not finish within 60 s');
     process.exit(2);
   }, 60_000).unref();
-  const url = process.env.REDIS_TEST_URL;
+  const url = benchRedisUrl();
   const connection = new Redis(url, { maxRetriesPerRequest: null });
+  await assertThrowawayRedis(connection);
   await connection.flushall();
   const queue = new Queue('probe', { connection });
   await queue.waitUntilReady();

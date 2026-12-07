@@ -73,6 +73,10 @@ describeRedis('withSlot with a frozen network [needs REDIS_TEST_URL]', () => {
     const counter = { marked: false, heartbeats: 0 };
     const counted = new Proxy(client, {
       get(target, property, receiver) {
+        // The fixture recognises scripts by their text, so the client has no evalsha: scripts go as EVAL.
+        if (property === 'evalsha') {
+          return undefined;
+        }
         if (property === 'eval') {
           return (script: string, ...args: (string | number)[]) => {
             if (counter.marked && script === GROUP_CONCURRENCY_SCRIPTS.heartbeat) {
@@ -155,6 +159,10 @@ describeRedis('withSlot with a frozen network [needs REDIS_TEST_URL]', () => {
     let failing = false;
     const flaky = new Proxy(direct, {
       get(target, property, receiver) {
+        // The fixture recognises scripts by their text, so the client has no evalsha: scripts go as EVAL.
+        if (property === 'evalsha') {
+          return undefined;
+        }
         if (property === 'eval') {
           return (script: string, ...args: (string | number)[]) =>
             failing && script === GROUP_CONCURRENCY_SCRIPTS.heartbeat
@@ -189,6 +197,10 @@ describeRedis('withSlot with a frozen network [needs REDIS_TEST_URL]', () => {
     let failures = 1;
     const flaky = new Proxy(direct, {
       get(target, property, receiver) {
+        // The fixture recognises scripts by their text, so the client has no evalsha: scripts go as EVAL.
+        if (property === 'evalsha') {
+          return undefined;
+        }
         if (property === 'eval') {
           return (script: string, ...args: (string | number)[]) => {
             if (failures > 0 && script === GROUP_CONCURRENCY_SCRIPTS.heartbeat) {

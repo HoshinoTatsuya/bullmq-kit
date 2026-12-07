@@ -9,7 +9,10 @@ export const WORKERS = 3;
 export const CONCURRENCY = 4;
 /** How long one attempt works. */
 export const WORK_MS = 300;
-/** Every job whose index gives this remainder fails its first attempt and is retried. */
+/**
+ * Every job whose index gives this remainder fails its first attempt and is retried. REPRO_FAILING=0
+ * turns the failures off (the control run: no attempt fails, only the killed process stalls).
+ */
 export const FAIL_EVERY = 4;
 export const FAIL_REMAINDER = 1;
 /** The worker process running this job is killed with SIGKILL while the job works. */
@@ -23,6 +26,36 @@ export const TENANT = 'tenant-1';
 
 export const MODE = { before: 'before', after: 'after' } as const;
 export type Mode = (typeof MODE)[keyof typeof MODE];
+
+/**
+ * BEFORE: the places where a job gives its slot back with DECR. `finally` covers success and an
+ * ordinary failure, `stalled` a crashed process, `failed` "the attempt failed", `retry` "a previous
+ * attempt may have died holding the slot".
+ */
+export const RELEASE_SOURCES = ['finally', 'failed', 'stalled', 'retry'] as const;
+export type ReleaseSource = (typeof RELEASE_SOURCES)[number];
+
+/**
+ * The BEFORE variants a run measures (REPRO_RELEASES overrides them: variants separated by `;`, the
+ * sources of one variant by `,`). The first is what a careful engineer writes: `finally`, plus the
+ * `stalled` handler for a crash. The second adds the two other places that look reasonable.
+ */
+export const DEFAULT_BEFORE_VARIANTS: readonly (readonly ReleaseSource[])[] = [
+  ['finally', 'stalled'],
+  ['finally', 'failed', 'stalled', 'retry'],
+];
+
+export function parseReleases(value: string): ReleaseSource[] {
+  const sources = value.split(',').map((source) => source.trim());
+  for (const source of sources) {
+    if (!(RELEASE_SOURCES as readonly string[]).includes(source)) {
+      throw new Error(
+        `unknown release source "${source}" in REPRO_RELEASES; known: ${RELEASE_SOURCES.join(', ')}`,
+      );
+    }
+  }
+  return sources as ReleaseSource[];
+}
 
 export type JobData = { readonly tenant: string; readonly failAttempts: number };
 
@@ -39,8 +72,14 @@ export function keysOf(run: string) {
     peak: `repro:${run}:peak`,
     /** Pids of killed processes: their attempts no longer run, whatever is left in `running`. */
     dead: `repro:${run}:dead`,
-    /** Counts of events and of DECR calls by source. */
+    /**
+     * Counts of events and of DECR calls by source. A count is a separate command after the one it
+     * counts, so a process killed between the two leaves that call uncounted: the counts do not always
+     * add up to the counter's final value.
+     */
     events: `repro:${run}:events`,
+    /** BEFORE: `<pid>:<jobId>` of attempts that took a slot and have not reached `finally` (measurement only). */
+    holding: `repro:${run}:holding`,
     /** BEFORE: the INCR/DECR counter of a tenant. */
     counter: (tenant: string) => `repro:${run}:counter:${tenant}`,
     /** AFTER: the GroupConcurrency prefix. */

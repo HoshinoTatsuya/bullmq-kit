@@ -1,11 +1,13 @@
 # Reproductions against a throwaway Redis. Run from the repository root:
 #   sh repro/run.sh                      (all scripts; exit code of the run)
 #   docker compose -f repro/compose.yml up --abort-on-container-exit --exit-code-from repro
-# The repository is mounted read-only; everything is installed and built inside the container.
+# The repository is mounted read-only (`z`: relabelled for SELinux hosts such as Fedora and RHEL, a no-op
+# elsewhere); everything is installed and built inside the container. Both images are pinned by digest
+# (the multi-arch index), so a rerun gets the same Redis and Node.js as the published numbers.
 name: bullmq-kit-repro
 services:
   redis:
-    image: redis:8-alpine
+    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
     command: ["redis-server", "--loglevel", "warning", "--save", "", "--appendonly", "no"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -13,7 +15,7 @@ services:
       timeout: 3s
       retries: 30
   repro:
-    image: node:24.11.0-alpine
+    image: node:24.11.0-alpine@sha256:f36fed0b2129a8492535e2853c64fbdbd2d29dc1219ee3217023ca48aebd3787
     depends_on:
       redis:
         condition: service_healthy
@@ -21,7 +23,9 @@ services:
       REDIS_URL: redis://redis:6379
       NPM_CONFIG_UPDATE_NOTIFIER: "false"
       REPRO_SCRIPTS: ${REPRO_SCRIPTS:-}
-      REPRO_ROUNDS: ${REPRO_ROUNDS:-3}
+      REPRO_ROUNDS: ${REPRO_ROUNDS:-5}
+      REPRO_RELEASES: ${REPRO_RELEASES:-}
+      REPRO_FAILING: ${REPRO_FAILING:-1}
     volumes:
-      - ..:/repo:ro
+      - ..:/repo:ro,z
     command: ["sh", "/repo/repro/container/run-all.sh"]

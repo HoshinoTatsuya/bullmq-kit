@@ -1,5 +1,4 @@
-import { createHash } from 'node:crypto';
-
+import { LuaScript } from '../lua-script';
 import type { CleanupRedis } from './types/cleanup-redis.type';
 
 /**
@@ -10,22 +9,10 @@ import type { CleanupRedis } from './types/cleanup-redis.type';
  * A client without `evalsha` takes the old `EVAL` path.
  */
 export class ScriptRunner {
-  private readonly _shas = new Map<string, string>();
-
   public constructor(private readonly _redis: CleanupRedis) {}
 
   public async eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown> {
-    if (typeof this._redis.evalsha !== 'function') {
-      return await this._redis.eval(script, numKeys, ...args);
-    }
-    try {
-      return await this._redis.evalsha(this._sha(script), numKeys, ...args);
-    } catch (error) {
-      if (!ScriptRunner._isNoScript(error)) {
-        throw error;
-      }
-      return await this._redis.eval(script, numKeys, ...args);
-    }
+    return await LuaScript.run(this._redis, script, numKeys, ...args);
   }
 
   /**
@@ -41,13 +28,13 @@ export class ScriptRunner {
     const bySha = typeof first.evalsha === 'function';
     for (const [numKeys, ...args] of calls) {
       if (bySha) {
-        first.evalsha?.(this._sha(script), numKeys, ...args);
+        first.evalsha?.(LuaScript.sha(script), numKeys, ...args);
       } else {
         first.eval(script, numKeys, ...args);
       }
     }
     const replies = ScriptRunner._complete(await first.exec(), calls.length);
-    const missing = replies.flatMap((reply, index) => (ScriptRunner._isNoScript(reply[0]) ? [index] : []));
+    const missing = replies.flatMap((reply, index) => (LuaScript.isNoScript(reply[0]) ? [index] : []));
     if (missing.length === 0) {
       return replies;
     }
@@ -63,15 +50,6 @@ export class ScriptRunner {
     return replies;
   }
 
-  private _sha(script: string): string {
-    let sha = this._shas.get(script);
-    if (sha === undefined) {
-      sha = createHash('sha1').update(script).digest('hex');
-      this._shas.set(script, sha);
-    }
-    return sha;
-  }
-
   private static _complete(
     replies: Array<[Error | null, unknown]> | null,
     expected: number,
@@ -80,9 +58,5 @@ export class ScriptRunner {
       { length: expected },
       (_, index) => replies?.[index] ?? [new Error('the pipeline returned no reply for the call'), null],
     );
-  }
-
-  private static _isNoScript(error: unknown): boolean {
-    return error instanceof Error && error.message.startsWith('NOSCRIPT');
   }
 }

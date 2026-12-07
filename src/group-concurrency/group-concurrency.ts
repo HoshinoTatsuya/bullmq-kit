@@ -1,3 +1,4 @@
+import { LuaScript } from '../lua-script';
 import { ACQUIRE_OUTCOME } from './acquire-outcome.constant';
 import type { AcquireOutcome } from './acquire-outcome.type';
 import type { AcquireManyResult, AcquireResult, GroupHolder, GroupLimit } from './acquire-result.type';
@@ -176,7 +177,8 @@ export class GroupConcurrency {
       throw new Error('acquireMany: a group is repeated — its slot would be counted twice');
     }
     const limits = groups.map(({ limit }) => GroupConcurrency._limitArg(limit));
-    const reply = await this._redis.eval(
+    const reply = await LuaScript.run(
+      this._redis,
       GROUP_CONCURRENCY_SCRIPTS.acquireMany,
       keys.length,
       ...keys,
@@ -218,7 +220,8 @@ export class GroupConcurrency {
 
   /** Extend the holder's LIVE slot. `false` means there is no slot (released or expired): acquire again via `acquire`. */
   public async heartbeat(group: string, holder: string, ttlMs: number): Promise<boolean> {
-    const reply = await this._redis.eval(
+    const reply = await LuaScript.run(
+      this._redis,
       GROUP_CONCURRENCY_SCRIPTS.heartbeat,
       1,
       this._key(group),
@@ -230,7 +233,8 @@ export class GroupConcurrency {
 
   /** Release the holder's slot. Idempotent: a repeat or a release by another path gives nothing away. `true` means the slot existed. */
   public async release(group: string, holder: string): Promise<boolean> {
-    const reply = await this._redis.eval(
+    const reply = await LuaScript.run(
+      this._redis,
       GROUP_CONCURRENCY_SCRIPTS.releaseNotify,
       3,
       this._key(group),
@@ -267,7 +271,7 @@ export class GroupConcurrency {
 
   /** Number of live holders of the group (expired ones are removed by the same call). */
   public async count(group: string): Promise<number> {
-    return Number(await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.count, 1, this._key(group)));
+    return Number(await LuaScript.run(this._redis, GROUP_CONCURRENCY_SCRIPTS.count, 1, this._key(group)));
   }
 
   /**
@@ -275,7 +279,7 @@ export class GroupConcurrency {
    * figuring out "who holds the slots". Expired ones are removed by the same call.
    */
   public async holders(group: string): Promise<GroupHolder[]> {
-    const reply = await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.holders, 1, this._key(group));
+    const reply = await LuaScript.run(this._redis, GROUP_CONCURRENCY_SCRIPTS.holders, 1, this._key(group));
     if (!Array.isArray(reply) || reply.length % 2 !== 0) {
       throw new Error(`unexpected reply from the holders script: ${String(reply)}`);
     }
@@ -293,12 +297,13 @@ export class GroupConcurrency {
    * The answer is how many live holders were removed.
    */
   public async clear(group: string): Promise<number> {
-    return Number(await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.clear, 1, this._key(group)));
+    return Number(await LuaScript.run(this._redis, GROUP_CONCURRENCY_SCRIPTS.clear, 1, this._key(group)));
   }
 
   private async _take(script: string, group: string, holder: string, slot: Slot): Promise<AcquireResult> {
     const limitArg = GroupConcurrency._limitArg(slot.limit);
-    const reply = await this._redis.eval(
+    const reply = await LuaScript.run(
+      this._redis,
       script,
       1,
       this._key(group),
@@ -414,7 +419,13 @@ export class GroupConcurrency {
           wake = resolve;
         });
         const sentAt = SlotLease.now();
-        const reply = await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.acquireQueued, 3, ...keys, ...args);
+        const reply = await LuaScript.run(
+          this._redis,
+          GROUP_CONCURRENCY_SCRIPTS.acquireQueued,
+          3,
+          ...keys,
+          ...args,
+        );
         if (!Array.isArray(reply) || reply.length !== 3) {
           throw new Error(`unexpected reply from the queued acquire script: ${String(reply)}`);
         }
@@ -429,7 +440,7 @@ export class GroupConcurrency {
           (signal?.aborted as boolean | undefined) === true
         ) {
           if (outcome === ACQUIRE_OUTCOME.limit) {
-            await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.leaveQueue, 2, keys[1], keys[2], name);
+            await LuaScript.run(this._redis, GROUP_CONCURRENCY_SCRIPTS.leaveQueue, 2, keys[1], keys[2], name);
           }
           this._notify(group, outcome);
           return { sentAt, result: { outcome, retryAfterMs } };
@@ -438,7 +449,7 @@ export class GroupConcurrency {
         // Read again: the cancellation arrives during the wait, not before it.
         if ((signal?.aborted as boolean | undefined) === true) {
           // Cancelled during the wait — no further attempt: a slot acquired after the cancellation is not needed by the caller.
-          await this._redis.eval(GROUP_CONCURRENCY_SCRIPTS.leaveQueue, 2, keys[1], keys[2], name);
+          await LuaScript.run(this._redis, GROUP_CONCURRENCY_SCRIPTS.leaveQueue, 2, keys[1], keys[2], name);
           this._notify(group, ACQUIRE_OUTCOME.limit);
           return { sentAt, result: { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs } };
         }

@@ -18,6 +18,7 @@
 const { performance } = require('node:perf_hooks');
 const Redis = require('ioredis');
 const { OrphanedJobsCleanup } = require('../dist/orphan-cleanup/index.js');
+const { assertThrowawayRedis, benchRedisUrl } = require('./throwaway-redis.cjs');
 
 const PREFIX = 'bull:bench';
 const pct = (values, p) => {
@@ -96,10 +97,10 @@ async function scenario(url, label, shape, extra = {}) {
 }
 
 async function main() {
-  const url = process.env.REDIS_TEST_URL;
-  if (!url) {
-    throw new Error('REDIS_TEST_URL is not set: run via scripts/with-redis.sh');
-  }
+  const url = benchRedisUrl();
+  const check = new Redis(url);
+  await assertThrowawayRedis(check);
+  await check.quit();
   if (process.argv[2] === 'list-scan-beyond') {
     // A list longer than the snapshot default (1 M): the snapshot is allowed explicitly, and the LPOS cost
     // of one candidate is no longer split by anything — the pipeline is not shorter than one script.

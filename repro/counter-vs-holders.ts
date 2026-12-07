@@ -1,7 +1,8 @@
-// Defect 1, the smallest form: the release of ONE job arrives three times (its failed attempt,
-// stalled-job recovery, a retry). With a limit of 3 an INCR/DECR counter then lets 5 jobs run;
-// GroupConcurrency keeps 3, because a group is a set of holders and a repeated release frees nothing.
-// No BullMQ here: the same calls in the same order, so the numbers are exact on every run.
+// Defect 1, the smallest form: the release of ONE failed attempt arrives three times (the attempt's
+// `finally`, the Worker's `failed` handler, a guard that frees the slot before the retry). With a limit
+// of 3 an INCR/DECR counter then lets 5 jobs run; GroupConcurrency keeps 3, because a group is a set of
+// holders and a repeated release frees nothing. No BullMQ here: the same calls in the same order, so the
+// result is arithmetic and the same on every run; bullmq-tenant-limit.ts measures the full scenario.
 // Run: sh repro/run.sh counter-vs-holders (or REDIS_URL=redis://... node counter-vs-holders.ts).
 import { ACQUIRE_OUTCOME, GroupConcurrency } from '@hoshinotatsuya/bullmq-kit';
 import { Redis } from 'ioredis';

@@ -4,6 +4,7 @@ import { clientKeyPrefix } from '../group-concurrency/client-key-prefix';
 import type { GroupConcurrencyRedis } from '../group-concurrency/group-concurrency-redis.type';
 import { redisHashTag } from '../group-concurrency/redis-hash-tag';
 import { WITH_SLOT } from '../group-concurrency/with-slot.constant';
+import { LuaScript } from '../lua-script';
 import type { FairAcquireResult } from './fair-acquire-result.type';
 import type { FairShareOptions } from './fair-share-options.type';
 import { FAIR_SHARE_SCRIPTS } from './fair-share-scripts.constant';
@@ -23,7 +24,7 @@ import type { FairSlot } from './fair-slot.type';
  */
 export class FairShare {
   public constructor(
-    private readonly _redis: Pick<GroupConcurrencyRedis, 'eval'>,
+    private readonly _redis: Pick<GroupConcurrencyRedis, 'eval' | 'evalsha'>,
     private readonly _options: FairShareOptions,
   ) {
     if (_options.prefix.trim() === '') {
@@ -57,7 +58,8 @@ export class FairShare {
     if (!Number.isInteger(waitTtl) || waitTtl <= 0) {
       throw new Error(`waitTtlMs must be an integer greater than zero, got ${waitTtl}`);
     }
-    const reply = await this._redis.eval(
+    const reply = await LuaScript.run(
+      this._redis,
       FAIR_SHARE_SCRIPTS.acquire,
       3,
       ...this._keys(pool),
@@ -92,7 +94,8 @@ export class FairShare {
 
   /** Release the group holder's slot. Idempotent. `true` means the slot existed. */
   public async release(pool: string, group: string, holder: string): Promise<boolean> {
-    const reply = await this._redis.eval(
+    const reply = await LuaScript.run(
+      this._redis,
       FAIR_SHARE_SCRIPTS.release,
       3,
       ...this._keys(pool),
@@ -104,7 +107,7 @@ export class FairShare {
 
   /** Live holders of the pool with their group and remaining TTL, by ascending deadline. */
   public async holders(pool: string): Promise<Array<{ group: string; holder: string; expiresInMs: number }>> {
-    const reply = await this._redis.eval(FAIR_SHARE_SCRIPTS.holders, 3, ...this._keys(pool));
+    const reply = await LuaScript.run(this._redis, FAIR_SHARE_SCRIPTS.holders, 3, ...this._keys(pool));
     if (!Array.isArray(reply) || reply.length % 3 !== 0) {
       throw new Error(`unexpected reply from the pool holders script: ${String(reply)}`);
     }

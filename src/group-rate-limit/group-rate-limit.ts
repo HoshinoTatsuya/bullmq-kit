@@ -1,6 +1,7 @@
 import { ACQUIRE_OUTCOME } from '../group-concurrency/acquire-outcome.constant';
 import type { AcquireResult } from '../group-concurrency/acquire-result.type';
 import type { GroupConcurrencyRedis } from '../group-concurrency/group-concurrency-redis.type';
+import { LuaScript } from '../lua-script';
 import type { GroupRateLimitOptions } from './group-rate-limit-options.type';
 import type { Rate } from './rate.type';
 import { RATE_LIMIT_SCRIPTS } from './rate-limit-scripts.constant';
@@ -19,7 +20,7 @@ import { RATE_LIMIT_SCRIPTS } from './rate-limit-scripts.constant';
  */
 export class GroupRateLimit {
   public constructor(
-    private readonly _redis: Pick<GroupConcurrencyRedis, 'eval'>,
+    private readonly _redis: Pick<GroupConcurrencyRedis, 'eval' | 'evalsha'>,
     private readonly _options: GroupRateLimitOptions,
   ) {
     if (_options.prefix.trim() === '') {
@@ -42,7 +43,8 @@ export class GroupRateLimit {
       // The bucket never fills above its capacity: the wait would be forever.
       throw new Error(`cost must be an integer from 1 to limit (${rate.limit}), got ${cost}`);
     }
-    const reply = await this._redis.eval(
+    const reply = await LuaScript.run(
+      this._redis,
       RATE_LIMIT_SCRIPTS.take,
       1,
       `${this._options.prefix}:${group}`,

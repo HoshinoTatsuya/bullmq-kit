@@ -5,6 +5,23 @@ All notable changes to this package are documented here. The format follows
 [semantic versioning](https://semver.org/) with the pre-1.0 convention that a
 minor version may break the API (each such version has a **Migration** section).
 
+## [0.11.0] — 2026-12-07
+
+### Changed
+- Every script of `GroupConcurrency`, `GroupRateLimit`, `FairShare` and `QueueInspector` now goes by SHA (`EVALSHA`), with one retry via `EVAL` on `NOSCRIPT` (a Redis restart, `SCRIPT FLUSH`, a failover to a replica with an empty script cache); orphan cleanup already did this, and now all of them share one runner (`LuaScript`). The acquire script is about 2 KB of text, which `EVAL` sent on every call. Measured with `bench/capacity.cjs` (a new group per pair, 128 callers in one process, median of 5 runs): 59 837 pairs/s with 0.11.0 against 37 053 with 0.10.2; with 1 and 8 callers the difference is within the spread between runs. `GroupConcurrencyRedis` gets an optional `evalsha`; a client with only `eval` keeps working and sends `EVAL` as before.
+
+### Benchmarks and reproductions
+- `bench/capacity.cjs`: baselines over the same connections (`PING`, an `INCR` + `DECR` pair), 5 runs per row with the median and the range, the 10 k-group layout renamed to what it is ("a new group per pair"), and the holders measurement with a finite limit (the `ZCARD` check) plus a refusal at a full group (the retry hint); an optional build directory to compare two versions.
+- Every benchmark that runs `FLUSHALL` refuses a Redis that holds any key and has no default address (`bench/throwaway-redis.cjs`): `scripts/with-redis.sh` keeps a `REDIS_TEST_URL` already set in the shell, which could point a benchmark at a Redis with real data. Held by `src/bench-throwaway-redis.redis.spec.ts`.
+- `bench/acquire-or-delay-load.cjs` has a `wait` mode (`withSlot(..., { timeoutMs })` inside a BullMQ processor), and both load benchmarks count the package's scripts on the client side, because `EVALSHA` no longer tells them apart from BullMQ's in `INFO commandstats`.
+- `repro/bullmq-tenant-limit.ts`: two BEFORE variants, `finally` + the `stalled` handler (what a careful hand-written limiter does) and the four places together; `REPRO_RELEASES` picks others, `REPRO_FAILING=0` turns off the failing attempts (the control run), 5 rounds by default; the output says how many stalled jobs never took a slot. `repro/compose.yml` pins Redis 8.12.0 and Node.js 24.11.0 by digest and mounts the repository with `:z` for SELinux hosts.
+
+### Documentation
+- README and repro/README: where the extra releases come from, corrected. BullMQ reports every job that was active on a dead worker as stalled, including jobs that were fetched at the limit and never took a slot, so a `DECR` in the `stalled` handler alone already exceeds the limit (the 0.10.2 text said that `finally` + `stalled` kept the limit; a 5-round control run did not).
+- "Why not X?": a counter that records the holder; bottleneck takes time from the Redis server, its priorities are local, a repeated callback is ignored; redis-semaphore releases by `ZREM` (idempotent), sends scripts by `EVALSHA`, has Redlock variants and `acquiredExternally`, takes deadlines from the client clock.
+- Guarantees and limits: the Redis clock is wall time (a clock step or a failover moves every deadline); the limit is advisory on one primary (`WAIT` narrows the failover window, nothing fences work); a false stall can exceed the limit by up to the limit (BullMQ renews all locks of a Worker on one timer); the abort of `withSlot` is cooperative; the cost of every delay of `acquireOrDelay` and the loss of arrival order within a group; the retry-hint measurement says which rows ran through a BullMQ Worker.
+- Compatibility: tested with ioredis 5.11.1 and 6.1.1 (development dependency raised from 6.0.0).
+
 ## [0.10.2] — 2026-12-07
 
 ### Documentation

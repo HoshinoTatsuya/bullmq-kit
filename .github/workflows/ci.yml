@@ -41,7 +41,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The reproductions linked from the README (repro/README.md): redis:8-alpine and node:24.11.0-alpine
+  # The reproductions linked from the README (repro/README.md): Redis 8.12.0 and Node.js 24.11.0 (pinned by digest)
   # in docker compose; the library is built from this checkout inside the container. Fails if any
   # script's AFTER side misbehaves (a regression of the library) or a script cannot run.
   repro:

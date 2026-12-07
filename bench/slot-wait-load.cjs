@@ -11,6 +11,8 @@
 const { performance } = require('node:perf_hooks');
 const path = require('node:path');
 const Redis = require('ioredis');
+const { assertThrowawayRedis, benchRedisUrl } = require('./throwaway-redis.cjs');
+const { countedScripts } = require('./counted-scripts.cjs');
 
 const [distArg, worksArg, limitArg, workArg, ttlArg, modeArg] = process.argv.slice(2);
 const dist = path.resolve(__dirname, distArg ?? '../dist');
@@ -27,12 +29,14 @@ const pct = (values, p) => {
 };
 
 (async () => {
-  const url = process.env.REDIS_TEST_URL ?? 'redis://127.0.0.1:6379';
+  const url = benchRedisUrl();
   const redis = new Redis(url);
   const subscriber = new Redis(url);
+  await assertThrowawayRedis(redis);
   await redis.flushall();
   await redis.config('RESETSTAT');
-  const slots = new GroupConcurrency(redis, { prefix: 'load', subscriber });
+  const counted = countedScripts(redis);
+  const slots = new GroupConcurrency(counted.client, { prefix: 'load', subscriber });
   const slot = { limit, ttlMs };
   const hints = [];
   const waits = [];
@@ -68,8 +72,9 @@ const pct = (values, p) => {
       waits.push(performance.now() - begin - workMs);
     }),
   );
-  const stats = await redis.info('commandstats');
-  const evals = Number(/cmdstat_eval:calls=(\d+)/.exec(stats)?.[1] ?? 0);
+  // The package's scripts, counted on its own client (they go as EVALSHA, so INFO commandstats would
+  // mix them with the probe's own commands).
+  const groupScripts = counted.calls();
   console.log(
     JSON.stringify({
       dist: path.basename(path.dirname(path.join(dist, 'x'))),
@@ -85,7 +90,7 @@ const pct = (values, p) => {
       waitP50Ms: Math.round(pct(waits, 50)),
       waitMaxMs: Math.round(pct(waits, 100)),
       hintP50Ms: hints.length > 0 ? pct(hints, 50) : null,
-      evals,
+      groupScripts,
     }),
   );
   subscriber.disconnect();
