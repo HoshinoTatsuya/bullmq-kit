@@ -11,9 +11,10 @@ import { PRELUDE } from './scripts.constant';
  * `KEYS`: the scripts build no key names, so they work on Redis Cluster (one slot through the prefix
  * hash tag) and on servers that refuse undeclared keys.
  *
- * - The sequence is `max(last + 1, now · 1000)`: strictly increasing within a group, and still
- *   increasing after the metadata key expired with an empty line, so an `unpark` guarded by an old
- *   sequence can never match a newer entry of the same holder. It also dates the entry: the head's age
+ * - The sequence is `max(last + 1, now · 1000)`: strictly increasing within a group, also across an
+ *   emptied line (the floor outlives the line, see `settle`) and after the floor expired (the clock has
+ *   passed it by then), so an `unpark` guarded by an old sequence can never match a newer entry of the
+ *   same holder. It also dates the entry: the head's age
  *   is `now − seq / 1000`. Exact in a double until the year 2255.
  * - An entry is the JOB's (its ticket), not the holder string's: `k:<ticket>` finds it when the job comes
  *   back under another holder, and the ticket map finds it when the job comes back in another group.
@@ -27,7 +28,8 @@ import { PRELUDE } from './scripts.constant';
  *   `retryMs`; a confirmed one is only checked, after an interval that doubles up to `windowMs / 2`.
  *   A woken entry's deadline is capped to `windowMs` from the wake, and a confirmation renews it.
  * - `settle` keeps the line keys and the group's index entry alive until the latest entry deadline; an
- *   empty line deletes its keys and leaves the index. Every script also removes a batch of index members
+ *   empty line deletes its keys and leaves the index, keeping only the sequence floor (`__seq`) for
+ *   `SEQ_FLOOR_MS` past it, so an empty line that refills at once never reuses a sequence. Every script also removes a batch of index members
  *   and ticket records whose deadline passed (`prunePrefix`): that cleanup does not depend on a sweeper.
  */
 export const LINE_PRELUDE = `${PRELUDE}
@@ -163,8 +165,19 @@ end
 local function settle(g, deadline)
   prunePrefix()
   if redis.call('ZCARD', g.l) == 0 then
-    redis.call('DEL', g.l, g.ld, g.lm)
+    redis.call('DEL', g.l, g.ld)
     redis.call('ZREM', IDX, g.name)
+    -- The metadata keeps only the sequence floor, until the server clock has passed it: a new entry of the
+    -- same holder in the same millisecond would otherwise get the very sequence of the entry just removed,
+    -- and a late unpark guarded by the old one would remove it.
+    local last = redis.call('HGET', g.lm, '__seq')
+    if last then
+      redis.call('DEL', g.lm)
+      redis.call('HSET', g.lm, '__seq', last)
+      redis.call('PEXPIRE', g.lm, math.max(${LINE_DEFAULTS.SEQ_FLOOR_MS}, math.floor(tonumber(last) / 1000) - now + ${LINE_DEFAULTS.SEQ_FLOOR_MS}))
+    else
+      redis.call('DEL', g.lm)
+    end
     return
   end
   if deadline then

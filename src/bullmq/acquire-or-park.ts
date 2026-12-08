@@ -20,15 +20,19 @@ import { TAKEN_IN_RUN } from './taken-in-run.constant';
  * they were refused.
  *
  * Steps:
+ * 0. Two cases never park, so their claim does not enter the line (no entry, no `parked` event, nothing
+ *    to wake): the wait cap (`maxTotalWaitMs`) is spent — one last claim, and a refusal fails the job with
+ *    `UnrecoverableError`; or this run already holds slots taken through `acquireOrPark` in other groups
+ *    (parking supports one group per run) — a refusal gives those slots back and delays the job with
+ *    `acquireOrDelay`'s backoff. Either way an entry left by an earlier park of the job in this group is
+ *    removed;
  * 1. `slots.claim(..., { ticket, safetyDelayMs })`: admitted — return `acquired`/`held`; refused — the job
  *    enters the line in the same script (keeping its place if it is already there, under this holder or
  *    an earlier one; an entry of the same job in another group's line is removed);
- * 2. the slots this run took through `acquireOrPark` in other groups are released (a parked job holds
- *    nothing); if there were any, the job does not park but is delayed with `acquireOrDelay`'s backoff
- *    (parking supports one group per run); then `job.moveToDelayed(now + safetyDelayMs, token)`: the job releases its lock and its
- *    Worker slot and becomes promotable. If that move fails for a reason other than a lost lock, the
- *    entry is removed before the error is rethrown: the job goes to BullMQ's retry backoff, and the line
- *    must not promote that retry early;
+ * 2. `job.moveToDelayed(now + safetyDelayMs, token)`: the job releases its lock and its Worker slot and
+ *    becomes promotable. If that move fails for a reason other than a lost lock, the entry is removed
+ *    before the error is rethrown: the job goes to BullMQ's retry backoff, and the line must not promote
+ *    that retry early;
  * 3. `slots.park(...)`: confirms the entry and re-checks capacity, so a slot that freed meanwhile wakes
  *    the job at once (a wake between steps 1 and 2 found the job still active and left the entry);
  * 4. BullMQ's `DelayedError` is thrown: the Worker treats it as expected and spends no attempt.
@@ -84,41 +88,61 @@ export async function acquireOrPark(
   const now = (options.now ?? Date.now)();
   // Come back no later than the wait cap, to fail with a reason instead of waiting out the safety delay.
   const left = maxWait === undefined ? safetyDelayMs : (job.timestamp as number) + maxWait - now;
+  const admitted = (outcome: AcquireOutcome): Exclude<AcquireOutcome, typeof ACQUIRE_OUTCOME.limit> => {
+    if (outcome === ACQUIRE_OUTCOME.acquired) {
+      TAKEN_IN_RUN.set(job, [...(TAKEN_IN_RUN.get(job) ?? []), { slots, group, holder }]);
+    }
+    return outcome as Exclude<AcquireOutcome, typeof ACQUIRE_OUTCOME.limit>;
+  };
+  // This run will not work in the slots it took in other groups: give them back before it waits or fails.
+  const releaseEarlier = async (): Promise<number> => {
+    const earlier = TAKEN_IN_RUN.get(job) ?? [];
+    TAKEN_IN_RUN.delete(job);
+    for (const taken of earlier) {
+      // Idempotent: a slot already released by withAcquiredSlot gives nothing away here.
+      await taken.slots.release(taken.group, taken.holder).catch(() => undefined);
+    }
+    return earlier.length;
+  };
+  if (left <= 0) {
+    // The wait cap is spent: one last FIFO-respecting attempt WITHOUT entering the line. A job that will
+    // not come back must not take a place, a deadline and a ticket, report `parked`, or be woken meanwhile.
+    const last = await slots.claim(group, holder, slot);
+    if (last.outcome !== ACQUIRE_OUTCOME.limit) {
+      return admitted(last.outcome);
+    }
+    await releaseEarlier();
+    // An entry left by an earlier park of this job (it was woken and refused again) must not hold the line
+    // until its deadline. This run holds the job's lock, so no newer entry of this holder can exist.
+    await slots.unpark(group, holder).catch(() => undefined);
+    throw new UnrecoverableError(
+      `the slot did not free up within ${maxWait} ms of the job's creation — the wait cap (maxTotalWaitMs)`,
+    );
+  }
+  const delaysSoFar = Math.max(0, (job.attemptsStarted ?? 1) - (job.attemptsMade ?? 0) - 1);
+  if ((TAKEN_IN_RUN.get(job) ?? []).length > 0) {
+    // A second group of the run: no parking, so the claim does not enter the line either. Parking while
+    // holding the first group could block both groups; parking after giving it back lets two jobs that
+    // take the groups in opposite order displace each other at every hand-off, forever (both are woken at
+    // once and both retake their first group). The jittered backoff of acquireOrDelay breaks that symmetry.
+    const second = await slots.claim(group, holder, slot);
+    if (second.outcome !== ACQUIRE_OUTCOME.limit) {
+      return admitted(second.outcome);
+    }
+    await releaseEarlier();
+    // An entry left by an earlier park of this job in this group must not hold the line meanwhile.
+    await slots.unpark(group, holder).catch(() => undefined);
+    await job.moveToDelayed(now + backoff(second.retryAfterMs, delaysSoFar), token);
+    throw new DelayedError();
+  }
   const wakeInMs = Math.max(1, Math.min(safetyDelayMs, left));
   const result = await slots.claim(group, holder, slot, { ticket, safetyDelayMs: wakeInMs });
   if (result.outcome !== ACQUIRE_OUTCOME.limit) {
-    if (result.outcome === ACQUIRE_OUTCOME.acquired) {
-      TAKEN_IN_RUN.set(job, [...(TAKEN_IN_RUN.get(job) ?? []), { slots, group, holder }]);
-    }
-    return result.outcome;
+    return admitted(result.outcome);
   }
   const seq = result.seq;
   if (seq === null) {
     throw new Error('acquireOrPark: the refused claim returned no line entry');
-  }
-  // This run will not work in the slots it took in other groups: give them back before it waits.
-  const earlier = TAKEN_IN_RUN.get(job) ?? [];
-  TAKEN_IN_RUN.delete(job);
-  for (const taken of earlier) {
-    // Idempotent: a slot already released by withAcquiredSlot gives nothing away here.
-    await taken.slots.release(taken.group, taken.holder).catch(() => undefined);
-  }
-  const delaysSoFar = Math.max(0, (job.attemptsStarted ?? 1) - (job.attemptsMade ?? 0) - 1);
-  if (earlier.length > 0 && left > 0) {
-    // Refused in a second group of the run: no parking. Parking while holding the first group could block
-    // both groups; parking after giving it back lets two jobs that take the groups in opposite order
-    // displace each other at every hand-off, forever (both are woken at once and both retake their first
-    // group). The jittered backoff of acquireOrDelay breaks that symmetry.
-    await slots.unpark(group, holder, seq).catch(() => undefined);
-    await job.moveToDelayed(now + backoff(result.retryAfterMs, delaysSoFar), token);
-    throw new DelayedError();
-  }
-  if (left <= 0) {
-    // The job will not come back: its entry must not hold the line until its deadline.
-    await slots.unpark(group, holder, seq).catch(() => undefined);
-    throw new UnrecoverableError(
-      `the slot did not free up within ${maxWait} ms of the job's creation — the wait cap (maxTotalWaitMs)`,
-    );
   }
   try {
     await job.moveToDelayed(now + wakeInMs, token);

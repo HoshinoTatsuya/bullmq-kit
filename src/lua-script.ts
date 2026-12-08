@@ -44,8 +44,15 @@ export class LuaScript {
     return sha;
   }
 
-  /** `NOSCRIPT`: the server does not have the script; any other error is a real one. */
+  /**
+   * `NOSCRIPT`: the server does not have the script; any other error is a real one. Read from the
+   * error's `message`, not by `instanceof Error`: an error built in another realm (a client created in a
+   * Jest `globalSetup` or a `vm` context, then handed in) or a wrapper that rejects with a plain
+   * `{ message }` object is not an `Error` of this realm, and missing it would leave every call of the
+   * process failing with NOSCRIPT after a `SCRIPT FLUSH`, a restart or a failover.
+   */
   public static isNoScript(error: unknown): boolean {
-    return error instanceof Error && error.message.startsWith('NOSCRIPT');
+    const message = (error as { message?: unknown } | null | undefined)?.message;
+    return typeof message === 'string' && message.startsWith('NOSCRIPT');
   }
 }

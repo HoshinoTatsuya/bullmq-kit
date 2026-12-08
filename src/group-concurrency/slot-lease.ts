@@ -48,6 +48,15 @@ export class SlotLease {
     this._armDeadline();
   }
 
+  /**
+   * How much longer the slot can still exist in Redis, by the last confirmed renewal: its deadline was set
+   * no earlier than that renewal was sent, so it is gone `ttlMs` after the send at the latest. 0 — the
+   * slot has certainly expired (a release can no longer free anything).
+   */
+  public remainingMs(): number {
+    return Math.max(0, this._confirmedSentAt + this._ttlMs - performance.now());
+  }
+
   public stop(): void {
     this._stopped = true;
     clearInterval(this._timer);

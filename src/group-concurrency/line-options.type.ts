@@ -29,6 +29,14 @@ export interface LineOptions {
    * free slots meanwhile. At least `promoteRetryMs`. Default 300 000.
    */
   readonly claimWindowMs?: number;
+  /**
+   * Wakes (and look-ahead checks of entries behind gone ones) this instance runs at once; the others wait
+   * their turn, and each one's `promoteRetryMs` starts when it starts. A positive integer. Default 64. A
+   * call that did not answer within `promoteRetryMs` is abandoned and frees its place, so a waker slower
+   * than `promoteRetryMs` can have more calls outstanding than this (at most one per entry per
+   * `promoteRetryMs`): a hung queue must not stop the wakes of the other queues.
+   */
+  readonly wakeConcurrency?: number;
   /** Metrics hook. Exceptions and rejected promises are swallowed, like `onOutcome`. */
   readonly onLineEvent?: (group: string, event: LineEvent) => unknown;
 }

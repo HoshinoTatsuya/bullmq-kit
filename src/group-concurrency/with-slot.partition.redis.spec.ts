@@ -142,12 +142,57 @@ describeRedis('withSlot with a frozen network [needs REDIS_TEST_URL]', () => {
         expect(events).toEqual(['A lost the slot', 'B took the slot']);
         // An extension is not sent while the previous one is pending: the command queue does not grow.
         expect(counter.heartbeats).toBeLessThanOrEqual(1);
-        // Releasing the slot into a frozen network does not hold withSlot forever: it is bounded by the slot TTL.
+        // Releasing the slot into a frozen network does not hold withSlot forever: it is bounded by how long
+        // the slot can still exist (the loss margin, ttlMs / 10), and B took it after it expired.
         // 0.9.0: the work returned after the loss — the call rejects, the value is in `value`.
-        await expect(within(finished, 2 * slot.ttlMs)).rejects.toMatchObject({
+        await expect(within(finished, slot.ttlMs / 2)).rejects.toMatchObject({
           name: 'SlotLostDuringWorkError',
           value: 'aborted',
         });
+      } finally {
+        client.disconnect();
+      }
+    },
+    30_000,
+  );
+
+  it.each(['withSlot', 'withAcquiredSlot'] as const)(
+    '%s: after the loss the release into a frozen network waits at most the loss margin, not another ttlMs',
+    async (api) => {
+      const client = new Redis(proxy.port, '127.0.0.1', { maxRetriesPerRequest: null });
+      try {
+        const a = new GroupConcurrency(client, { prefix });
+        // The order of events, not durations: a marker timer at half a TTL after the loss. The slot can
+        // outlive the loss by at most the loss margin (ttlMs / 10 = 300 ms), so the call must reject before
+        // the marker; 0.12.0 waited another whole ttlMs (3 000 ms) for the release.
+        const events: string[] = [];
+        let marker: NodeJS.Timeout | undefined;
+        const work = (signal: AbortSignal) =>
+          new Promise<string>((resolve) => {
+            signal.addEventListener('abort', () => {
+              events.push('lost');
+              marker = setTimeout(() => events.push('half a ttl after the loss'), slot.ttlMs / 2);
+              resolve('aborted');
+            });
+          });
+        if (api === 'withAcquiredSlot') {
+          expect(await a.acquire('g', 'A', slot)).toBe('acquired');
+        }
+        const finished: Promise<unknown> =
+          api === 'withSlot'
+            ? a.withSlot('g', 'A', slot, work)
+            : a.withAcquiredSlot('g', 'A', 'acquired', slot.ttlMs, work);
+        finished.catch(() => undefined);
+        await sleep(200);
+        proxy.freeze();
+        const error = await within(finished, 3 * slot.ttlMs).then(
+          (value) => value,
+          (rejection: unknown) => rejection as Error,
+        );
+        events.push('rejected');
+        clearTimeout(marker);
+        expect(error).toMatchObject({ name: 'SlotLostDuringWorkError', value: 'aborted' });
+        expect(events).toEqual(['lost', 'rejected']);
       } finally {
         client.disconnect();
       }

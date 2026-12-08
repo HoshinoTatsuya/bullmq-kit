@@ -191,6 +191,52 @@ end
 return {removed, expiredEntries, woke}
 `,
   /**
+   * Remove several entries whose jobs a wake or a look-ahead check found gone. KEYS as for `claim`. ARGV:
+   * retry ms, claim window ms, group name, look-ahead count, then holder/sequence pairs (one batch, at most
+   * `PRUNE_BATCH`). Each entry is removed only if it is still that sequence. Hands off once, like `unpark`,
+   * and returns up to the look-ahead count of entries BEHIND the entitled ones (not stamped, not woken) for
+   * a look-ahead check: garbage in a line usually comes in runs (a drain, a removal of old jobs). Reply
+   * `{removed, expired, woke, probe}`, `probe` as three flat items per entry: holder, ticket, sequence.
+   */
+  unparkMany: `${LINE_PRELUDE}
+local g = lineOf(4, ARGV[3])
+local removed = 0
+local woke = {}
+local probe = {}
+if redis.call('EXISTS', g.l) == 1 then
+  prune(g.h)
+  pruneLine(g)
+  for i = 5, #ARGV, 2 do
+    local score = redis.call('ZSCORE', g.l, ARGV[i])
+    if score and tonumber(score) == tonumber(ARGV[i + 1]) then
+      dropEntry(g, ARGV[i])
+      removed = removed + 1
+    end
+  end
+  local limit = redis.call('HGET', g.lm, '__limit')
+  if limit then
+    limit = tonumber(limit)
+    woke = handOff(g, limit, tonumber(ARGV[1]), tonumber(ARGV[2]))
+    local want = tonumber(ARGV[4])
+    local length = redis.call('ZCARD', g.l)
+    local skip = length
+    if limit >= 0 then
+      skip = math.max(0, math.min(length, limit - redis.call('ZCARD', g.h)))
+    end
+    if want > 0 and skip < length then
+      local items = redis.call('ZRANGE', g.l, skip, skip + want - 1, 'WITHSCORES')
+      for j = 1, #items, 2 do
+        probe[#probe + 1] = items[j]
+        probe[#probe + 1] = redis.call('HGET', g.lm, 't:' .. items[j]) or ''
+        probe[#probe + 1] = items[j + 1]
+      end
+    end
+  end
+  settle(g)
+end
+return {removed, expiredEntries, woke, probe}
+`,
+  /**
    * Remove a ticket's entry from a group's line by the ticket (the job entered another group's line: it
    * waits in one line at a time). KEYS as for `claim`. ARGV: ticket, retry ms, claim window ms, group
    * name. Hands off like `unpark`. Reply `{removed, expired, woke}`.
@@ -315,6 +361,18 @@ if redis.call('EXISTS', g.l) == 1 then
   settle(g)
 end
 return {removed, expiredEntries, woke}
+`,
+  /**
+   * KEYS[1] — the prefix's sweep lease. ARGV: token, TTL ms. Takes the lease if it is free or renews it if
+   * this token holds it. Reply: 1 — held by this token, 0 — held by another.
+   */
+  sweepLease: `
+local holder = redis.call('GET', KEYS[1])
+if holder and holder ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1
 `,
   /**
    * KEYS: the prefix keys. ARGV: ZSCAN cursor, count. Removes index members whose line deadline passed

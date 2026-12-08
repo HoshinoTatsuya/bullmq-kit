@@ -263,10 +263,32 @@ if removed == 1 then
 end
 return removed
 `,
-  /** KEYS: the waiter queue, registration deadlines. ARGV: holder. Leave the queue (timeout, cancellation). */
-  leaveQueue: `
-redis.call('ZREM', KEYS[1], ARGV[1])
-redis.call('ZREM', KEYS[2], ARGV[1])
+  /**
+   * Leave the queue (timeout, cancellation). KEYS: the group, the waiter queue, registration deadlines,
+   * optionally the deadlines of the group's line (as for `acquire`). ARGV: holder, cap (-1 — no cap), the
+   * group channel. The waiter is removed, then expired registrations; if slots are free, the waiters now
+   * entitled to them (the first `free` of the queue) are woken: a release publishes to the head only, and
+   * a head that leaves right after it would otherwise take the wake-up with it, leaving the next waiter to
+   * its poll. Reply: 1.
+   */
+  leaveQueue: `${PRELUDE}
+local key, queue, deadlines = KEYS[1], KEYS[2], KEYS[3]
+redis.call('ZREM', queue, ARGV[1])
+redis.call('ZREM', deadlines, ARGV[1])
+for _, member in ipairs(redis.call('ZRANGEBYSCORE', deadlines, '-inf', now)) do
+  redis.call('ZREM', queue, member)
+end
+redis.call('ZREMRANGEBYSCORE', deadlines, '-inf', now)
+local limit = tonumber(ARGV[2])
+if limit >= 0 then
+  prune(key)
+  local free = limit - redis.call('ZCARD', key) - lineLoad(KEYS[4])
+  if free > 0 then
+    for _, waiter in ipairs(redis.call('ZRANGE', queue, 0, free - 1)) do
+      redis.call('PUBLISH', ARGV[3], waiter)
+    end
+  end
+end
 return 1
 `,
   /** KEYS[1] — the group. The number of live holders. */

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { type Job as BullJob, Job, Queue, Worker } from 'bullmq';
+import { type Job as BullJob, DelayedError, Job, Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
 
 import { GroupConcurrency } from '../group-concurrency/group-concurrency';
@@ -192,7 +192,12 @@ describeRedis('acquireOrPark on BullMQ [needs REDIS_TEST_URL]', () => {
       await run.slots.wakesSettled();
       expect(await run.lineOrder()).toEqual([]);
       expect(run.started).toEqual([]);
-      expect(run.events.filter(([, event]) => event.kind === 'wake')).toHaveLength(4);
+      // The head's wake finds its job gone; the entries behind it are found gone by the look-ahead checks
+      // of the same hand-off (no promote, no `wake` event), so fewer than four wakes are needed.
+      const wakes = run.events.filter(([, event]) => event.kind === 'wake');
+      expect(wakes.length).toBeGreaterThanOrEqual(1);
+      expect(wakes.length).toBeLessThanOrEqual(4);
+      expect(wakes.every(([, event]) => event.kind === 'wake' && event.outcome === 'gone')).toBe(true);
     } finally {
       await run.close();
     }
@@ -327,6 +332,75 @@ describeRedis('acquireOrPark on BullMQ [needs REDIS_TEST_URL]', () => {
       } finally {
         await worker.close();
       }
+    } finally {
+      await run.close();
+    }
+  }, 30_000);
+
+  it('a job past maxTotalWaitMs makes one last claim without entering the line: no entry, no `parked`, no move', async () => {
+    const run = setUp();
+    try {
+      await run.slots.claim('g', 'blocker', { limit: 1, ttlMs: MINUTE });
+      const lineAfterClaims: string[][] = [];
+      const claim = run.slots.claim.bind(run.slots);
+      // Record the line right after every claim acquireOrPark makes (before it could unpark anything).
+      const watched = Object.assign(Object.create(run.slots) as GroupConcurrency, {
+        claim: async (...args: Parameters<GroupConcurrency['claim']>) => {
+          const result = await claim(...args);
+          lineAfterClaims.push(await run.lineOrder());
+          return result;
+        },
+      });
+      let moved = 0;
+      const job = {
+        id: '1',
+        queueQualifiedName: run.queue.qualifiedName,
+        timestamp: Date.now() - 10_000,
+        moveToDelayed: async () => {
+          moved += 1;
+        },
+        changeDelay: async () => undefined,
+      };
+      const request = { slots: watched, group: 'g', holder: 'h-1', slot: { limit: 1, ttlMs: MINUTE } };
+      await expect(acquireOrPark(job, 't', request, { maxTotalWaitMs: 1_000 })).rejects.toThrow(
+        'maxTotalWaitMs',
+      );
+      expect(lineAfterClaims).toEqual([[]]);
+      expect(run.events.filter(([, event]) => event.kind === 'parked')).toEqual([]);
+      expect(moved).toBe(0);
+      // Admitted on that last attempt, the job runs instead of failing.
+      await run.slots.release('g', 'blocker');
+      await expect(acquireOrPark(job, 't', request, { maxTotalWaitMs: 1_000 })).resolves.toBe('acquired');
+      expect(await run.lineOrder()).toEqual([]);
+    } finally {
+      await run.close();
+    }
+  }, 30_000);
+
+  it('refused in a second group of the run: the claim does not enter that line, the first slot is given back, the job backs off', async () => {
+    const run = setUp();
+    try {
+      await run.slots.claim('B', 'blocker', { limit: 1, ttlMs: MINUTE });
+      const delays: number[] = [];
+      const job = {
+        id: '2',
+        queueQualifiedName: run.queue.qualifiedName,
+        moveToDelayed: async (at: number) => {
+          delays.push(at);
+        },
+        changeDelay: async () => undefined,
+      };
+      const slot = { limit: 1, ttlMs: MINUTE };
+      await expect(
+        acquireOrPark(job, 't', { slots: run.slots, group: 'A', holder: 'h-2', slot }),
+      ).resolves.toBe('acquired');
+      await expect(
+        acquireOrPark(job, 't', { slots: run.slots, group: 'B', holder: 'h-2', slot }),
+      ).rejects.toThrow(DelayedError);
+      expect(await redis.zrange(`${run.prefix}~l:B`, 0, -1)).toEqual([]);
+      expect(run.events.filter(([group, event]) => group === 'B' && event.kind === 'parked')).toEqual([]);
+      expect(await run.slots.count('A')).toBe(0);
+      expect(delays).toHaveLength(1);
     } finally {
       await run.close();
     }

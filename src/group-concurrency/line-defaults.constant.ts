@@ -26,6 +26,8 @@ export const LINE_DEFAULTS = {
   CLAIM_WINDOW_MS: 300_000,
   /** `LineSweeper`: one pass (a whole cycle over the index) this often. */
   SWEEP_EVERY_MS: 5_000,
+  /** `LineSweeper`: each delay is `everyMs × (1 ± jitter)`, so replicas started together spread their passes. */
+  SWEEP_JITTER: 0.2,
   /** `sweepLines`: groups read from the index per call (`ZSCAN … COUNT`); a sweeper pass makes as many calls as a cycle needs. */
   SWEEP_MAX_GROUPS: 100,
   /** `LineSweeper`: calls per pass at most, a bound against an index that grows faster than a pass reads it. */
@@ -47,8 +49,23 @@ export const LINE_DEFAULTS = {
    * cleanup that does not depend on a sweeper running).
    */
   PREFIX_PRUNE_BATCH: 100,
+  /**
+   * An emptied line keeps its sequence floor this long past the server time it encodes: a line that
+   * refills within it continues the sequence instead of reusing one.
+   */
+  SEQ_FLOOR_MS: 1_000,
   /** Entries one script may wake at once (a limit raised to `Infinity` under a long line). */
   WAKE_BATCH: 1_000,
+  /**
+   * Wakes and look-ahead checks one `GroupConcurrency` runs at once (`line.wakeConcurrency`); the others
+   * wait their turn. A sweep over 25 groups of 1 000 woken entries would otherwise start 25 000 at once.
+   */
+  WAKE_CONCURRENCY: 64,
+  /**
+   * Rounds of gone entries a waiting call (`wakeAll`: a sweep) waits for; the rest continues in the
+   * background. Each round removes what it found gone in one script per `PRUNE_BATCH` entries.
+   */
+  GONE_ROUNDS: 32,
 } as const;
 
 deepFreeze(LINE_DEFAULTS);

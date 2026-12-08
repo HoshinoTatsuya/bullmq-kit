@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 
 import Redis from 'ioredis';
 
+import { LuaScript } from '../lua-script';
 import { GroupConcurrency } from './group-concurrency';
 import type { LineEvent } from './line-event.type';
 import type { LineOptions } from './line-options.type';
+import { LINE_SCRIPTS } from './line-scripts.constant';
 import { LineSweeper } from './line-sweeper';
 import { SlotLostError } from './slot-lost.error';
 import { WAKE_OUTCOME } from './wake-outcome.constant';
@@ -245,8 +247,48 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     await park(slots, 'A');
     await slots.release('g', 'X');
     expect((await slots.claim('g', 'A', slot)).outcome).toBe('acquired');
-    expect(await redis.exists(`${prefix}~l:g`, `${prefix}~ld:g`, `${prefix}~lm:g`)).toBe(0);
+    expect(await redis.exists(`${prefix}~l:g`, `${prefix}~ld:g`)).toBe(0);
     expect(await redis.zscore(`${prefix}~lidx`, 'g')).toBeNull();
+    // Only the sequence floor is left, for about a second (LINE_DEFAULTS.SEQ_FLOOR_MS), then nothing.
+    expect(await redis.hkeys(`${prefix}~lm:g`)).toEqual(['__seq']);
+    const ttl = await redis.pttl(`${prefix}~lm:g`);
+    expect(ttl).toBeGreaterThan(0);
+    expect(ttl).toBeLessThanOrEqual(2_000);
+  });
+
+  it('a line that empties and refills in the same server millisecond never reuses a sequence', async () => {
+    const slots = make();
+    await slots.claim('g', 'X', slot);
+    // Load the scripts: EVALSHA in a pipeline needs them cached.
+    await slots.unpark('g', 'nobody');
+    const keys = [
+      `${prefix}~lidx`,
+      `${prefix}~lt`,
+      `${prefix}~ltd`,
+      `${prefix}:g`,
+      `${prefix}~l:g`,
+      `${prefix}~ld:g`,
+      `${prefix}~lm:g`,
+    ];
+    const claimArgs = ['H', MINUTE, 1, MINUTE, 5 * MINUTE, 'g', 't-H', 6 * MINUTE];
+    const unparkAny = ['H', '', MINUTE, 5 * MINUTE, 'g'];
+    // Enter, leave (the line empties), enter again: three scripts in one pipeline run within microseconds,
+    // so the two entries are made in the same server millisecond (a MULTI would make it certain too).
+    const replies = (await redis
+      .pipeline()
+      .evalsha(LuaScript.sha(LINE_SCRIPTS.claim), keys.length, ...keys, ...claimArgs)
+      .evalsha(LuaScript.sha(LINE_SCRIPTS.unpark), keys.length, ...keys, ...unparkAny)
+      .evalsha(LuaScript.sha(LINE_SCRIPTS.claim), keys.length, ...keys, ...claimArgs)
+      .exec()) as Array<[Error | null, unknown[]]>;
+    const first = Number(replies[0]?.[1]?.[3]);
+    const second = Number(replies[2]?.[1]?.[3]);
+    // Fixture control: both claims were refused and entered the line.
+    expect(first).toBeGreaterThan(0);
+    expect(second).toBeGreaterThan(0);
+    expect(second).toBeGreaterThan(first);
+    // A late unpark guarded by the first entry's sequence (a wake that found the old run gone).
+    expect(await slots.unpark('g', 'H', first)).toBe(false);
+    expect(await lineOrder()).toEqual(['H']);
   });
 
   it('R6: a claim with a higher limit wakes the newly entitled entries, and a later release hands off by that limit', async () => {
@@ -265,7 +307,13 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     // The release takes no limit: it uses the last one seen (3), so a third entry is entitled now.
     await slots.release('g', 'X');
     expect(woken).toEqual(['t-A', 't-B', 't-C']);
-    expect(await slots.sweepLines()).toEqual({ groups: 1, woke: 0, expired: 0, cycleDone: true });
+    expect(await slots.sweepLines()).toEqual({
+      groups: 1,
+      woke: 0,
+      expired: 0,
+      cycleDone: true,
+      skipped: false,
+    });
   });
 
   it('limit 0 parks and never wakes; Infinity never refuses', async () => {
@@ -416,7 +464,8 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
       oldestAgeMs: expect.any(Number),
       longest: 3,
     });
-    expect(await slots.lineSummary({ maxGroups: 1 })).toMatchObject({ groups: 2, sampled: 1 });
+    // Whole ZSCAN pages are sampled (a small index is one page), so a sample never skips part of a page.
+    expect(await slots.lineSummary({ maxGroups: 1 })).toMatchObject({ groups: 2, sampled: 2 });
   });
 
   it('withAcquiredSlot releases on success and on failure; without a slot the work does not start', async () => {

@@ -6,6 +6,7 @@ import { Cluster } from 'ioredis';
 import { bullmqWaker } from '../bullmq/bullmq-waker';
 import { FairShare } from '../fair-share/fair-share';
 import { GroupConcurrency } from '../group-concurrency/group-concurrency';
+import { WAKE_OUTCOME } from '../group-concurrency/wake-outcome.constant';
 import { GroupRateLimit } from '../group-rate-limit/group-rate-limit';
 import { QueueInspector } from '../inspect/queue-inspector';
 import { OrphanedJobsCleanup } from '../orphan-cleanup/orphaned-jobs-cleanup';
@@ -172,6 +173,43 @@ describeCluster('Redis Cluster [needs REDIS_CLUSTER_TEST_NODES]', () => {
     } finally {
       await queue.obliterate({ force: true });
       await queue.close();
+    }
+  }, 30_000);
+
+  it('gone entries removed in a batch, a waiter that leaves, the sweep lease: no CROSSSLOT', async () => {
+    const subscriber = cluster.duplicate();
+    try {
+      const gone = new Set(['t1', 't2', 't3']);
+      const slots = new GroupConcurrency(cluster, {
+        prefix: `{gg-${randomUUID()}}:slots`,
+        subscriber,
+        line: {
+          wake: async (ticket, { confirmed }) =>
+            gone.has(ticket) ? WAKE_OUTCOME.gone : confirmed ? WAKE_OUTCOME.away : WAKE_OUTCOME.woken,
+          promoteRetryMs: 60_000,
+          claimWindowMs: 300_000,
+        },
+      });
+      const slot = { limit: 1, ttlMs: 60_000 };
+      await slots.claim('g', 'blocker', slot);
+      for (const ticket of ['t1', 't2', 't3', 'live']) {
+        await slots.claim('g', `h-${ticket}`, slot, { ticket, safetyDelayMs: 600_000 });
+      }
+      // The head is gone, the look-ahead finds the two behind it gone too (one unparkMany script).
+      await slots.release('g', 'blocker');
+      await slots.wakesSettled();
+      expect(await slots.line('g')).toMatchObject({ length: 1 });
+      // A waiter that times out leaves through the leave script (group, queue and line keys in one slot).
+      expect((await slots.acquireWaiting('g', 'W', slot, { timeoutMs: 50, pollMs: 20 })).outcome).toBe(
+        'limit',
+      );
+      const lease = { token: randomUUID(), ttlMs: 10_000 };
+      expect(await slots.sweepLines({ lease })).toMatchObject({ skipped: false });
+      expect(await slots.sweepLines({ lease: { token: randomUUID(), ttlMs: 10_000 } })).toMatchObject({
+        skipped: true,
+      });
+    } finally {
+      await subscriber.quit();
     }
   }, 30_000);
 

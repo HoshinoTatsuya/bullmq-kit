@@ -8,4 +8,6 @@ export interface LineSweepResult {
   readonly expired: number;
   /** The index cursor wrapped: every group present since the cycle began has been visited. */
   readonly cycleDone: boolean;
+  /** Another sweeper holds the prefix's sweep lease (`lease`): nothing was swept. */
+  readonly skipped: boolean;
 }

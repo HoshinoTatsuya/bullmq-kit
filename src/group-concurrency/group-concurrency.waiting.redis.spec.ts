@@ -265,6 +265,89 @@ describeRedis('GroupConcurrency.acquireWaiting [needs REDIS_TEST_URL]', () => {
     expect(ran).toBe(false);
   });
 
+  it.each(['acquireWaiting', 'withSlot'] as const)(
+    '%s: a cancellation that arrives while the winning attempt is in flight gives the slot back and runs nothing',
+    async (api) => {
+      const controller = new AbortController();
+      let queuedCalls = 0;
+      // The signal aborts exactly while the SECOND queued attempt (the one that wins the freed slot) runs.
+      const aborting = {
+        eval: async (script: string, numKeys: number, ...args: (string | number)[]) => {
+          const reply = redis.eval(script, numKeys, ...args);
+          if (script === GROUP_CONCURRENCY_SCRIPTS.acquireQueued) {
+            queuedCalls += 1;
+            if (queuedCalls === 2) {
+              controller.abort();
+            }
+          }
+          return await reply;
+        },
+      };
+      const waiting = new GroupConcurrency(aborting, { prefix, subscriber });
+      const direct = new GroupConcurrency(redis, { prefix });
+      await direct.acquire('g', 'X', slot);
+      let workRan = false;
+      const pending =
+        api === 'acquireWaiting'
+          ? waiting.acquireWaiting('g', 'W', slot, { timeoutMs: MINUTE, signal: controller.signal })
+          : waiting.withSlot(
+              'g',
+              'W',
+              slot,
+              async () => {
+                workRan = true;
+                return 'ran';
+              },
+              { timeoutMs: MINUTE, signal: controller.signal },
+            );
+      await untilQueued(1);
+      await direct.release('g', 'X');
+      const result = await pending;
+      // Fixture control: the abort came during the second attempt, and that attempt won the slot.
+      expect(queuedCalls).toBe(2);
+      expect(controller.signal.aborted).toBe(true);
+      expect(result.outcome).toBe('limit');
+      expect(workRan).toBe(false);
+      expect(await direct.holders('g')).toEqual([]);
+    },
+  );
+
+  it(
+    'the head waiter leaving right at a release passes the wake-up on: the next one is woken by a publish, not its poll',
+    async () => {
+      expect(await slots.acquire('g', 'X', slot)).toBe('acquired');
+      const controller = new AbortController();
+      // A re-check of a minute: a waiter that gets the slot within seconds was woken by a publish.
+      const first = slots.acquireWaiting('g', 'W1', slot, {
+        timeoutMs: MINUTE,
+        pollMs: MINUTE,
+        signal: controller.signal,
+      });
+      await untilQueued(1);
+      const second = slots.acquireWaiting('g', 'W2', slot, { timeoutMs: MINUTE, pollMs: MINUTE });
+      await untilQueued(2);
+      // The release publishes to W1, which leaves (cancelled) before it can take the slot.
+      controller.abort();
+      await slots.release('g', 'X');
+      expect((await first).outcome).toBe('limit');
+      let timer: NodeJS.Timeout | undefined;
+      const outcome = await Promise.race([
+        second.then((result) => result.outcome),
+        new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve('still waiting for its poll'), 3_000);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (outcome !== 'acquired') {
+        // Do not leave the waiter running into the next test.
+        await second;
+      }
+      await slots.release('g', 'W2');
+      expect(outcome).toBe('acquired');
+    },
+    2 * MINUTE,
+  );
+
   /** Node silently replaces more than 2^31 − 1 ms with 1 ms: "polling once a month" would become polling once a millisecond. */
   it('pollMs above the Node timer limit is refused instead of polling every millisecond', async () => {
     await slots.acquire('g', 'X', slot);
