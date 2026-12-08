@@ -10,7 +10,7 @@
  * a script must declare every key, and the keys of one call must live in one
  * slot (for `acquireMany` — a shared hash tag in the prefix, `{app}:slots`).
  */
-const PRELUDE = `
+export const PRELUDE = `
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local function prune(key)

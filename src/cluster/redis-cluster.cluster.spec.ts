@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { Queue } from 'bullmq';
 import { Cluster } from 'ioredis';
 
+import { bullmqWaker } from '../bullmq/bullmq-waker';
 import { FairShare } from '../fair-share/fair-share';
 import { GroupConcurrency } from '../group-concurrency/group-concurrency';
 import { GroupRateLimit } from '../group-rate-limit/group-rate-limit';
@@ -103,6 +104,76 @@ describeCluster('Redis Cluster [needs REDIS_CLUSTER_TEST_NODES]', () => {
     expect((await rate.take('t', { limit: 1, intervalMs: 60_000 })).outcome).toBe('acquired');
     expect((await rate.take('t', { limit: 1, intervalMs: 60_000 })).outcome).toBe('limit');
   });
+
+  /**
+   * Parking across shards: the group keys (one slot by the prefix tag) and the BullMQ queue keys (their
+   * own tag) are asserted to live on DIFFERENT masters, otherwise the test would prove nothing. The claim,
+   * park, release and sweep scripts touch only the group's slot; the wake (`promote`, `getJobState`) only
+   * the queue's. No script may see both, so no CROSSSLOT, and the hand-off still follows the line.
+   */
+  it('parking: group keys and queue keys on different masters — claim, park, hand-off, sweep without CROSSSLOT', async () => {
+    const masterOf = async (key: string): Promise<string> => {
+      const slot = Number(await cluster.cluster('KEYSLOT', key));
+      const ranges = (await cluster.cluster('SLOTS')) as unknown as Array<[number, number, [string, number]]>;
+      const range = ranges.find(([from, to]) => slot >= from && slot <= to);
+      return `${range?.[2][0]}:${range?.[2][1]}`;
+    };
+    const groupTag = `{gp-${randomUUID()}}`;
+    let bullTag = `{bq-${randomUUID()}}`;
+    for (
+      let attempt = 0;
+      attempt < 50 && (await masterOf(bullTag)) === (await masterOf(groupTag));
+      attempt += 1
+    ) {
+      bullTag = `{bq-${randomUUID()}}`;
+    }
+    expect(await masterOf(bullTag)).not.toBe(await masterOf(groupTag));
+
+    const queue = new Queue(`q-${randomUUID()}`, { connection: cluster as never, prefix: bullTag });
+    try {
+      await queue.waitUntilReady();
+      const slots = new GroupConcurrency(cluster, {
+        prefix: `${groupTag}:slots`,
+        line: { wake: bullmqWaker([queue]), promoteRetryMs: 60_000, claimWindowMs: 300_000 },
+      });
+      const slot = { limit: 1, ttlMs: 60_000 };
+      expect((await slots.claim('tenant', 'blocker', slot)).outcome).toBe('acquired');
+      const jobs = await Promise.all(['a', 'b', 'c'].map((name) => queue.add(name, {}, { delay: 600_000 })));
+      for (const job of jobs) {
+        const refused = await slots.claim('tenant', `h-${job.id}`, slot, {
+          ticket: `${queue.qualifiedName}\n${job.id}`,
+          safetyDelayMs: 600_000,
+        });
+        expect(refused.outcome).toBe('limit');
+        await slots.park('tenant', `h-${job.id}`, {
+          seq: refused.seq as number,
+          limit: 1,
+          safetyDelayMs: 600_000,
+        });
+      }
+      expect(await slots.line('tenant')).toMatchObject({ length: 3, entitled: 0 });
+
+      // The release (group shard) wakes the head; the promote runs on the queue's shard.
+      await slots.release('tenant', 'blocker');
+      const states = async () => Promise.all(jobs.map((job) => queue.getJobState(job.id as string)));
+      expect(await states()).toEqual(['waiting', 'delayed', 'delayed']);
+      expect((await slots.claim('tenant', `h-${jobs[0]?.id}`, slot)).outcome).toBe('acquired');
+      await slots.release('tenant', `h-${jobs[0]?.id}`);
+      expect(await states()).toEqual(['waiting', 'waiting', 'delayed']);
+
+      // A slot freed by expiry is handed off by a sweep: the index page and the batch are group-side scripts.
+      expect((await slots.claim('tenant', `h-${jobs[1]?.id}`, { limit: 1, ttlMs: 100 })).outcome).toBe(
+        'acquired',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(await slots.sweepLines()).toMatchObject({ groups: 1, woke: 1 });
+      expect(await states()).toEqual(['waiting', 'waiting', 'waiting']);
+      expect(await slots.lineSummary()).toMatchObject({ groups: 1, parked: 1, inTransit: 1 });
+    } finally {
+      await queue.obliterate({ force: true });
+      await queue.close();
+    }
+  }, 30_000);
 
   /**
    * A BullMQ queue on the cluster (a prefix with a hash tag is BullMQ's own requirement):

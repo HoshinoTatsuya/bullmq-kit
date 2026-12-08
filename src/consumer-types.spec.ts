@@ -27,6 +27,9 @@ import { QueueInspector } from './inspect/queue-inspector';
 import { OrphanedJobsCleanup } from './orphan-cleanup/orphaned-jobs-cleanup';
 import type { CleanupRedis, CleanupScanner } from './orphan-cleanup/types/cleanup-redis.type';
 import { acquireOrDelay } from './bullmq/acquire-or-delay';
+import { acquireOrPark } from './bullmq/acquire-or-park';
+import { bullmqWaker } from './bullmq/bullmq-waker';
+import { LineSweeper } from './group-concurrency/line-sweeper';
 import { attachDeadLetter } from './bullmq/attach-dead-letter';
 import { retryDeadLetter } from './bullmq/retry-dead-letter';
 import { WorkerShutdown } from './bullmq/worker-shutdown';
@@ -57,6 +60,10 @@ export const detach = attachDeadLetter(worker, deadLetters);
 export const delayed = (token: string) =>
   acquireOrDelay(job, token, () => slots.acquireDetailed('g', String(job.id), { limit: 1, ttlMs: 1_000 }));
 export const retried = (entry: Job<DeadLetterEntry>) => retryDeadLetter(entry, queue);
+export const lined = new GroupConcurrency(cluster, { prefix: '{lined}', line: { wake: bullmqWaker([queue]) } });
+export const sweeper = new LineSweeper(lined);
+export const parked = (token: string) =>
+  acquireOrPark(job, token, { slots: lined, group: 'g', holder: String(job.id), slot: { limit: 1, ttlMs: 1_000 } });
 `;
 
 /** Compilation errors of the consumer code — as text, with the position. */

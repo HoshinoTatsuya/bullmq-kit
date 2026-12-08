@@ -1,0 +1,48 @@
+// Parking: a job at its tenant's limit waits in a FIFO line and is woken when a slot frees.
+import { GroupConcurrency, LineSweeper } from '@hoshinotatsuya/bullmq-kit';
+import { acquireOrPark, bullmqWaker } from '@hoshinotatsuya/bullmq-kit/bullmq';
+import { lineToPrometheus } from '@hoshinotatsuya/bullmq-kit/inspect';
+import { Queue, Worker } from 'bullmq';
+import { Redis } from 'ioredis';
+
+type ReportJob = { readonly tenantId: string };
+
+const connection = new Redis({ maxRetriesPerRequest: null });
+const reports = new Queue<ReportJob>('reports', { connection });
+
+// The line wakes a parked job by promoting it in its queue: list every queue whose jobs park here.
+const slots = new GroupConcurrency(new Redis({ commandTimeout: 5_000 }), {
+  prefix: '{myapp}:tenant-slots',
+  line: { wake: bullmqWaker([reports]) },
+});
+// Heals what no release wakes: a slot freed by expiry (a dead holder), a raised limit, a lost wake.
+const sweeper = new LineSweeper(slots);
+sweeper.start();
+
+export const worker = new Worker<ReportJob>(
+  'reports',
+  async (job, token) => {
+    const group = job.data.tenantId;
+    const holder = `${job.queueQualifiedName}:${job.id}`;
+    // At the limit the job parks (delayed, no attempt spent) and is woken in its turn.
+    await acquireOrPark(job, token, { slots, group, holder, slot: { limit: 3, ttlMs: 60_000 } });
+    // Work in the slot that acquireOrPark took: renewed every 20 s, released in `finally`.
+    await slots.withAcquiredSlot(group, holder, 60_000, async (signal) => {
+      signal.throwIfAborted();
+      // ... the work, listening to `signal`
+    });
+  },
+  { connection },
+);
+
+export async function lineMetrics(): Promise<string> {
+  // Totals over all lines of the prefix; no per-tenant labels.
+  return lineToPrometheus(await slots.lineSummary(), 'bullmq_kit_line', { prefix: '{myapp}:tenant-slots' });
+}
+
+process.once('SIGTERM', () => {
+  void (async () => {
+    await worker.close();
+    await sweeper.stop();
+  })();
+});

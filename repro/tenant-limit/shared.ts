@@ -40,7 +40,8 @@ export const STALLED_INTERVAL_MS = 1_000;
 export const SLOT_TTL_MS = 3_000;
 export const TENANT = 'tenant-1';
 
-export const MODE = { before: 'before', after: 'after' } as const;
+/** BEFORE: the INCR/DECR counter. AFTER: GroupConcurrency with acquireOrDelay. PARK: GroupConcurrency with acquireOrPark. */
+export const MODE = { before: 'before', after: 'after', park: 'park' } as const;
 export type Mode = (typeof MODE)[keyof typeof MODE];
 
 /**

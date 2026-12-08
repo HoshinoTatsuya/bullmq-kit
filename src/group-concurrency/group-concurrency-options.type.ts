@@ -1,4 +1,5 @@
 import type { AcquireOutcome } from './acquire-outcome.type';
+import type { LineOptions } from './line-options.type';
 import type { SlotSubscriber } from './slot-subscriber.type';
 
 /** Group cap options. */
@@ -31,4 +32,11 @@ export interface GroupConcurrencyOptions {
    * waiting is refused with a reason; everything else works anyway.
    */
   readonly subscriber?: SlotSubscriber;
+  /**
+   * Parking: a per-group FIFO line of jobs that hit the limit, woken one by one as slots free
+   * (`claim`, `park`, and `release` handing the slot to the head). Opt-in; for BullMQ use `acquireOrPark`
+   * and `bullmqWaker` from `/bullmq`. In Redis Cluster the prefix must carry a hash tag (the line keys
+   * and the index live next to the group key).
+   */
+  readonly line?: LineOptions;
 }

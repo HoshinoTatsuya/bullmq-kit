@@ -2,9 +2,21 @@ import { LuaScript } from '../lua-script';
 import { ACQUIRE_OUTCOME } from './acquire-outcome.constant';
 import type { AcquireOutcome } from './acquire-outcome.type';
 import type { AcquireManyResult, AcquireResult, GroupHolder, GroupLimit } from './acquire-result.type';
+import type { ClaimResult } from './claim-result.type';
 import { clientKeyPrefix } from './client-key-prefix';
 import type { GroupConcurrencyOptions } from './group-concurrency-options.type';
 import type { GroupConcurrencyRedis } from './group-concurrency-redis.type';
+import { invokeHook } from './invoke-hook';
+import { LINE_DEFAULTS } from './line-defaults.constant';
+import type { LineEntry } from './line-entry.type';
+import { LineHandOff } from './line-hand-off';
+import type { LineOptions } from './line-options.type';
+import { LINE_SCRIPTS } from './line-scripts.constant';
+import type { LineSnapshot } from './line-snapshot.type';
+import type { LineSummary } from './line-summary.type';
+import type { LineSweepResult } from './line-sweep-result.type';
+import type { ParkOptions } from './park-options.type';
+import type { ParkResult } from './park-result.type';
 import { redisHashTag } from './redis-hash-tag';
 import { GROUP_CONCURRENCY_SCRIPTS, SCRIPT_REPLY } from './scripts.constant';
 import { settleWithin } from './settle-within';
@@ -41,6 +53,11 @@ type Slot = { readonly limit: number; readonly ttlMs: number };
  */
 export class GroupConcurrency {
   private readonly _waiters: SlotWaiters | undefined;
+  private readonly _line:
+    | { readonly retryMs: number; readonly windowMs: number; readonly handOff: LineHandOff }
+    | undefined;
+  /** `sweepLines` walks the index with ZSCAN: every group present for a whole cycle is visited. */
+  private _sweepCursor = '0';
 
   public constructor(
     private readonly _redis: GroupConcurrencyRedis,
@@ -61,6 +78,12 @@ export class GroupConcurrency {
           'slots (CROSSSLOT). The price of the tag is all groups on one shard.',
       );
     }
+    this._line = _options.line === undefined ? undefined : this._resolveLine(_options.line);
+  }
+
+  /** Whether parking is configured (`line` in the options): `claim`, `park` and the hand-off need it. */
+  public get hasLine(): boolean {
+    return this._line !== undefined;
   }
 
   /**
@@ -103,29 +126,42 @@ export class GroupConcurrency {
     if (taken.outcome === ACQUIRE_OUTCOME.limit) {
       return { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs: taken.retryAfterMs };
     }
-    const controller = new AbortController();
-    const lease = new SlotLease(
+    const value = await this._runLeased(
+      group,
+      holder,
       slot.ttlMs,
       sentAt,
-      () => this.heartbeat(group, holder, slot.ttlMs),
-      (reason) => controller.abort(new SlotLostError(group, holder, reason)),
+      work,
+      taken.outcome === ACQUIRE_OUTCOME.acquired,
     );
-    lease.start();
-    try {
-      const value = await work(controller.signal);
-      // The work returned, but the slot was lost during it (the work did not listen to the signal
-      // or could not abort a call already in progress): others may already have entered the group.
-      // Answering `acquired` would be a silent success, indistinguishable from work under the slot.
-      if (controller.signal.aborted) {
-        throw new SlotLostDuringWorkError(controller.signal.reason as SlotLostError, value);
-      }
-      return { outcome: taken.outcome, value };
-    } finally {
-      lease.stop();
-      if (taken.outcome === ACQUIRE_OUTCOME.acquired) {
-        await settleWithin(this.release(group, holder), slot.ttlMs);
-      }
+    return { outcome: taken.outcome, value };
+  }
+
+  /**
+   * Work in a slot that was ALREADY taken (by `claim` or `acquireOrPark`): renew it every `ttlMs / 3`,
+   * abort the work's signal on loss, release in `finally` — on success, on failure and on loss.
+   * `withSlot` after `acquireOrPark` would answer `held` and, by design, NOT release.
+   *
+   * The lease starts with a renewal, so it counts from a confirmed moment rather than from the earlier
+   * claim (one more script per job); if that renewal finds no slot (it expired, `clear`), the work does not
+   * start and the call rejects with `SlotLostError`. A loss during the work rejects with
+   * `SlotLostDuringWorkError`, as in `withSlot`.
+   */
+  public async withAcquiredSlot<T>(
+    group: string,
+    holder: string,
+    ttlMs: number,
+    work: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const sentAt = SlotLease.now();
+    if (!(await this.heartbeat(group, holder, ttlMs))) {
+      throw new SlotLostError(
+        group,
+        holder,
+        'there is no slot to work in (expired or removed before the work)',
+      );
     }
+    return await this._runLeased(group, holder, ttlMs, sentAt, work, true);
   }
 
   /**
@@ -233,6 +269,25 @@ export class GroupConcurrency {
 
   /** Release the holder's slot. Idempotent: a repeat or a release by another path gives nothing away. `true` means the slot existed. */
   public async release(group: string, holder: string): Promise<boolean> {
+    const line = this._line;
+    if (line !== undefined) {
+      const reply = await LuaScript.run(
+        this._redis,
+        LINE_SCRIPTS.releaseHandOff,
+        7,
+        ...this._lineKeys(group),
+        this._queueKey(group),
+        this._queueDeadlineKey(group),
+        GroupConcurrency._holder(holder),
+        this._channel(group),
+        line.retryMs,
+        line.windowMs,
+        group,
+      );
+      const [removed, woke] = this._lineReply(group, reply, 3);
+      await line.handOff.wakeAll(group, woke);
+      return Number(removed) === 1;
+    }
     const reply = await LuaScript.run(
       this._redis,
       GROUP_CONCURRENCY_SCRIPTS.releaseNotify,
@@ -300,6 +355,390 @@ export class GroupConcurrency {
     return Number(await LuaScript.run(this._redis, GROUP_CONCURRENCY_SCRIPTS.clear, 1, this._key(group)));
   }
 
+  /**
+   * Parking, step 1: the FIFO-aware take. A holder takes a slot iff it already holds one (`held`) or its
+   * place in the group's line is below the number of free slots; a caller that is not in the line stands
+   * at its end, so it never overtakes a parked job. Admitted, it leaves the line, and the next entitled
+   * entries are woken (several slots may be free). With an empty line it is `acquireDetailed`.
+   *
+   * With `entry`, a refused caller enters the line in the same script (or keeps its place if it is already
+   * there) and gets its `seq`; make it wakeable by the ticket, then confirm with `park`, or leave with
+   * `unpark`. Requires `line` in the options.
+   */
+  public async claim(group: string, holder: string, slot: Slot, entry?: LineEntry): Promise<ClaimResult> {
+    const line = this._requireLine('claim');
+    if (entry !== undefined && entry.ticket === '') {
+      throw new Error('claim: the ticket is empty — nothing could wake the entry');
+    }
+    const reply = await LuaScript.run(
+      this._redis,
+      LINE_SCRIPTS.claim,
+      5,
+      ...this._lineKeys(group),
+      GroupConcurrency._holder(holder),
+      GroupConcurrency._ttl(slot.ttlMs),
+      GroupConcurrency._limitArg(slot.limit),
+      line.retryMs,
+      line.windowMs,
+      group,
+      entry?.ticket ?? '',
+      entry === undefined ? 0 : GroupConcurrency._ttl(entry.safetyDelayMs) + line.windowMs,
+    );
+    const [code, after, position, seq, woke] = this._lineReply(group, reply, 6);
+    const outcome = GroupConcurrency._outcome(code);
+    this._notify(group, outcome);
+    if (seq !== '') {
+      line.handOff.emit(group, { kind: 'parked', position: Number(position) });
+    }
+    await line.handOff.wakeAll(group, woke);
+    return outcome === ACQUIRE_OUTCOME.limit
+      ? {
+          outcome,
+          retryAfterMs: GroupConcurrency._retryAfter(after),
+          position: Number(position),
+          seq: seq === '' ? null : Number(seq),
+        }
+      : { outcome, retryAfterMs: null, position: null, seq: null };
+  }
+
+  /**
+   * Parking, step 2: confirm the entry a refused `claim` entered, once the holder can be woken by its
+   * ticket (for BullMQ: after `moveToDelayed`). The same script re-checks capacity and may wake the caller
+   * at once, so a slot that freed between the refusal and now is not lost. Only the entry of `seq` is
+   * confirmed: if it is gone (its job was woken and admitted elsewhere meanwhile), nothing is entered
+   * again and `position` is `null`.
+   */
+  public async park(group: string, holder: string, options: ParkOptions): Promise<ParkResult> {
+    const line = this._requireLine('park');
+    if (!Number.isSafeInteger(options.seq) || options.seq <= 0) {
+      throw new Error(`park: seq must be the sequence from the refused claim, got ${options.seq}`);
+    }
+    const args = [
+      GroupConcurrency._holder(holder),
+      options.seq,
+      GroupConcurrency._limitArg(options.limit),
+      GroupConcurrency._ttl(options.safetyDelayMs) + line.windowMs,
+      line.retryMs,
+      line.windowMs,
+      group,
+    ] as const;
+    const keys = this._lineKeys(group);
+    let reply: unknown;
+    try {
+      reply = await LuaScript.run(this._redis, LINE_SCRIPTS.park, 5, ...keys, ...args);
+    } catch (error) {
+      line.handOff.emit(group, { kind: 'park-failed', error });
+      throw error;
+    }
+    const [position, woke] = this._lineReply(group, reply, 3);
+    return {
+      position: Number(position) < 0 ? null : Number(position),
+      woke: await line.handOff.wakeAll(group, woke),
+    };
+  }
+
+  /**
+   * Leave the group's line (the job is gone or will not come back). With `seq` only the entry of that
+   * incarnation is removed. Entries entitled by the removal are woken. `true` means an entry was removed.
+   */
+  public async unpark(group: string, holder: string, seq?: number): Promise<boolean> {
+    const line = this._requireLine('unpark');
+    const reply = await this._unparkScript(group, holder, seq === undefined ? '' : String(seq));
+    const [removed, woke] = this._lineReply(group, reply, 3);
+    await line.handOff.wakeAll(group, woke);
+    return Number(removed) === 1;
+  }
+
+  /** The group's line: length, entitled and woken entries, free slots by the last limit seen, head age. */
+  public async line(group: string): Promise<LineSnapshot> {
+    const [snapshot] = await this._snapshots([group]);
+    if (snapshot === undefined) {
+      throw new Error('unexpected reply from the line snapshot script: no snapshot');
+    }
+    return snapshot;
+  }
+
+  /**
+   * Totals over the lines of this prefix, for metrics: the index is read with ZSCAN, then one script per
+   * `LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT` groups, at most `maxGroups` groups (`sampled` says how many).
+   */
+  public async lineSummary({
+    maxGroups = LINE_DEFAULTS.SUMMARY_MAX_GROUPS,
+  }: {
+    readonly maxGroups?: number;
+  } = {}): Promise<LineSummary> {
+    GroupConcurrency._positive('maxGroups', maxGroups);
+    const groups: string[] = [];
+    let size = 0;
+    let cursor = '0';
+    do {
+      const page = await this._indexPage(cursor, maxGroups);
+      groups.push(...page.names.slice(0, maxGroups - groups.length));
+      size = page.size;
+      cursor = page.next;
+    } while (cursor !== '0' && groups.length < maxGroups);
+    const snapshots = await this._snapshots([...new Set(groups)]);
+    const heads = snapshots.flatMap(({ oldestAgeMs }) => (oldestAgeMs === null ? [] : [oldestAgeMs]));
+    return {
+      groups: size,
+      sampled: snapshots.length,
+      parked: snapshots.reduce((sum, { length }) => sum + length, 0),
+      inTransit: snapshots.reduce((sum, { inTransit }) => sum + inTransit, 0),
+      oldestAgeMs: heads.length === 0 ? null : Math.max(...heads),
+      longest: snapshots.reduce((max, { length }) => Math.max(max, length), 0),
+    };
+  }
+
+  /**
+   * One sweep pass: up to about `maxGroups` groups of the line index (a ZSCAN cursor kept in this
+   * instance, so repeated passes cycle through all groups), each pruned and handed off by its last
+   * limit. Heals what no release woke: a slot freed by expiry or `clear`, a raised limit, a process that
+   * died between its script and its wake. `LineSweeper` runs it on a timer.
+   */
+  public async sweepLines({
+    maxGroups = LINE_DEFAULTS.SWEEP_MAX_GROUPS,
+  }: {
+    readonly maxGroups?: number;
+  } = {}): Promise<LineSweepResult> {
+    const line = this._requireLine('sweepLines');
+    GroupConcurrency._positive('maxGroups', maxGroups);
+    const page = await this._indexPage(this._sweepCursor, maxGroups);
+    this._sweepCursor = page.next;
+    const groups = [...new Set(page.names)];
+    let woke = 0;
+    let expired = 0;
+    for (let start = 0; start < groups.length; start += LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT) {
+      const batch = groups.slice(start, start + LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT);
+      const reply = await LuaScript.run(
+        this._redis,
+        LINE_SCRIPTS.sweep,
+        1 + batch.length * 4,
+        this._lineIndexKey(),
+        ...batch.flatMap((group) => this._lineKeys(group).slice(1)),
+        line.retryMs,
+        line.windowMs,
+        ...batch,
+      );
+      if (!Array.isArray(reply) || reply.length !== batch.length) {
+        throw new Error(`unexpected reply from the line sweep script: ${String(reply)}`);
+      }
+      const results = await Promise.all(
+        batch.map(async (group, index) => {
+          const [removed, list] = this._groupPart(group, reply[index]);
+          return { removed, woken: await line.handOff.wakeAll(group, list) };
+        }),
+      );
+      for (const { removed, woken } of results) {
+        expired += removed;
+        woke += woken;
+      }
+    }
+    return { groups: groups.length, woke, expired };
+  }
+
+  private _resolveLine(options: LineOptions): {
+    readonly retryMs: number;
+    readonly windowMs: number;
+    readonly handOff: LineHandOff;
+  } {
+    if (typeof options.wake !== 'function') {
+      throw new Error('line.wake must be a function (for BullMQ jobs: bullmqWaker from /bullmq)');
+    }
+    const retryMs = GroupConcurrency._timer(
+      'line.promoteRetryMs',
+      options.promoteRetryMs ?? LINE_DEFAULTS.PROMOTE_RETRY_MS,
+    );
+    const windowMs = GroupConcurrency._timer(
+      'line.claimWindowMs',
+      options.claimWindowMs ?? LINE_DEFAULTS.CLAIM_WINDOW_MS,
+    );
+    if (windowMs < retryMs) {
+      // A woken entry would lose its place before anyone woke it a second time.
+      throw new Error(`line.claimWindowMs (${windowMs}) is less than line.promoteRetryMs (${retryMs})`);
+    }
+    const handOff = new LineHandOff(
+      options,
+      (group, holder, seq) =>
+        this._unparkScript(group, holder, seq).then((reply) => this._lineReply(group, reply, 3)[1]),
+      (group, holder) =>
+        LuaScript.run(this._redis, LINE_SCRIPTS.unstamp, 1, this._lineMetaKey(group), holder),
+    );
+    return { retryMs, windowMs, handOff };
+  }
+
+  private _requireLine(method: string): {
+    readonly retryMs: number;
+    readonly windowMs: number;
+    readonly handOff: LineHandOff;
+  } {
+    if (this._line === undefined) {
+      throw new Error(`${method}: parking is not configured — pass \`line\` in the GroupConcurrency options`);
+    }
+    return this._line;
+  }
+
+  private async _unparkScript(group: string, holder: string, seq: string): Promise<unknown> {
+    const line = this._requireLine('unpark');
+    return await LuaScript.run(
+      this._redis,
+      LINE_SCRIPTS.unpark,
+      5,
+      ...this._lineKeys(group),
+      GroupConcurrency._holder(holder),
+      seq,
+      line.retryMs,
+      line.windowMs,
+      group,
+    );
+  }
+
+  /**
+   * A single-group line reply: `length` items, the second to last is the number of expired entries the
+   * script removed (reported to the hook), the last is the list of woken entries. Returns the items
+   * without the expired count.
+   */
+  private _lineReply(group: string, reply: unknown, length: number): unknown[] {
+    if (!Array.isArray(reply) || reply.length !== length || !Array.isArray(reply[length - 1])) {
+      throw new Error(`unexpected reply from a line script: ${String(reply)}`);
+    }
+    const expired = Number(reply[length - 2]);
+    if (expired > 0) {
+      this._line?.handOff.emit(group, { kind: 'expired', count: expired });
+    }
+    return [...reply.slice(0, length - 2), reply[length - 1]];
+  }
+
+  /** One group's part of a sweep reply: `{expired, woke}`. */
+  private _groupPart(group: string, part: unknown): [number, unknown] {
+    if (!Array.isArray(part) || part.length !== 2) {
+      throw new Error(`unexpected reply from the line sweep script: ${String(part)}`);
+    }
+    const expired = Number(part[0]);
+    if (expired > 0) {
+      this._line?.handOff.emit(group, { kind: 'expired', count: expired });
+    }
+    return [expired, part[1]];
+  }
+
+  private async _indexPage(
+    cursor: string,
+    count: number,
+  ): Promise<{ readonly next: string; readonly names: string[]; readonly size: number }> {
+    const reply = await LuaScript.run(
+      this._redis,
+      LINE_SCRIPTS.indexPage,
+      1,
+      this._lineIndexKey(),
+      cursor,
+      count,
+    );
+    if (!Array.isArray(reply) || reply.length !== 3 || !Array.isArray(reply[1])) {
+      throw new Error(`unexpected reply from the line index script: ${String(reply)}`);
+    }
+    return { next: String(reply[0]), names: (reply[1] as unknown[]).map(String), size: Number(reply[2]) };
+  }
+
+  private async _snapshots(groups: readonly string[]): Promise<LineSnapshot[]> {
+    const snapshots: LineSnapshot[] = [];
+    for (let start = 0; start < groups.length; start += LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT) {
+      const batch = groups.slice(start, start + LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT);
+      const reply = await LuaScript.run(
+        this._redis,
+        LINE_SCRIPTS.snapshot,
+        1 + batch.length * 4,
+        this._lineIndexKey(),
+        ...batch.flatMap((group) => this._lineKeys(group).slice(1)),
+        ...batch,
+      );
+      if (!Array.isArray(reply) || reply.length !== batch.length) {
+        throw new Error(`unexpected reply from the line snapshot script: ${String(reply)}`);
+      }
+      for (const [index, item] of reply.entries()) {
+        if (!Array.isArray(item) || item.length !== 6) {
+          throw new Error(`unexpected reply from the line snapshot script: ${String(item)}`);
+        }
+        const [length, limit, holders, stamps, age, expired] = item.map(Number) as [
+          number,
+          number,
+          number,
+          number,
+          number,
+          number,
+        ];
+        if (expired > 0) {
+          this._line?.handOff.emit(batch[index] as string, { kind: 'expired', count: expired });
+        }
+        const free = limit === -2 ? null : limit < 0 ? Number.POSITIVE_INFINITY : limit - holders;
+        snapshots.push({
+          length,
+          entitled: free === null ? 0 : Math.min(length, Math.max(0, free)),
+          inTransit: stamps,
+          free,
+          oldestAgeMs: age < 0 ? null : age,
+        });
+      }
+    }
+    return snapshots;
+  }
+
+  /** The lease of `withSlot` and `withAcquiredSlot`: renewal, loss, release in `finally` if `release`. */
+  private async _runLeased<T>(
+    group: string,
+    holder: string,
+    ttlMs: number,
+    sentAt: number,
+    work: (signal: AbortSignal) => Promise<T>,
+    release: boolean,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const lease = new SlotLease(
+      ttlMs,
+      sentAt,
+      () => this.heartbeat(group, holder, ttlMs),
+      (reason) => controller.abort(new SlotLostError(group, holder, reason)),
+    );
+    lease.start();
+    try {
+      const value = await work(controller.signal);
+      // The work returned, but the slot was lost during it (the work did not listen to the signal
+      // or could not abort a call already in progress): others may already have entered the group.
+      // Answering `acquired` would be a silent success, indistinguishable from work under the slot.
+      if (controller.signal.aborted) {
+        throw new SlotLostDuringWorkError(controller.signal.reason as SlotLostError, value);
+      }
+      return value;
+    } finally {
+      lease.stop();
+      if (release) {
+        await settleWithin(this.release(group, holder), ttlMs);
+      }
+    }
+  }
+
+  /**
+   * The keys of a group's line script: the line index of the prefix, the holders, the line, the entry
+   * deadlines, the line metadata. `~l`, `~ld`, `~lm` and `~lidx` after the prefix: no group collides with
+   * them, and the prefix hash tag puts them in the group's slot.
+   */
+  private _lineKeys(group: string): [string, string, string, string, string] {
+    const name = this._key(group).slice(this._options.prefix.length + 1);
+    return [
+      this._lineIndexKey(),
+      this._key(group),
+      `${this._options.prefix}~l:${name}`,
+      `${this._options.prefix}~ld:${name}`,
+      this._lineMetaKey(group),
+    ];
+  }
+
+  private _lineMetaKey(group: string): string {
+    return `${this._options.prefix}~lm:${this._key(group).slice(this._options.prefix.length + 1)}`;
+  }
+
+  private _lineIndexKey(): string {
+    return `${this._options.prefix}~lidx`;
+  }
+
   private async _take(script: string, group: string, holder: string, slot: Slot): Promise<AcquireResult> {
     const limitArg = GroupConcurrency._limitArg(slot.limit);
     const reply = await LuaScript.run(
@@ -325,23 +764,8 @@ export class GroupConcurrency {
   /** Metrics hook: its failure must not turn an acquired slot into an exception for the caller. */
   private _notify(group: string, outcome: AcquireOutcome): void {
     const hook = this._options.onOutcome;
-    if (hook === undefined) {
-      return;
-    }
-    try {
-      const result = hook(group, outcome);
-      // An async hook: a rejected promise without a handler would crash the process
-      // (unhandledRejection), so the failure is swallowed here too.
-      if (
-        typeof result === 'object' &&
-        result !== null &&
-        'then' in result &&
-        typeof result.then === 'function'
-      ) {
-        (result as PromiseLike<unknown>).then(undefined, () => undefined);
-      }
-    } catch {
-      // Swallowed on purpose: see GroupConcurrencyOptions.onOutcome.
+    if (hook !== undefined) {
+      invokeHook(() => hook(group, outcome));
     }
   }
 
@@ -514,6 +938,21 @@ export class GroupConcurrency {
       );
     }
     return ttlMs;
+  }
+
+  private static _timer(name: string, value: number): number {
+    if (!Number.isInteger(value) || value <= 0 || value > WITH_SLOT.MAX_TTL_MS) {
+      throw new Error(
+        `${name} must be an integer from 1 to ${WITH_SLOT.MAX_TTL_MS} (the Node timer limit), got ${value}`,
+      );
+    }
+    return value;
+  }
+
+  private static _positive(name: string, value: number): void {
+    if (!Number.isInteger(value) || value <= 0) {
+      throw new Error(`${name} must be an integer greater than zero, got ${value}`);
+    }
   }
 
   private static _limitArg(limit: number): number {

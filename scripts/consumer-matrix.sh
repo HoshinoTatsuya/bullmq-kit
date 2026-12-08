@@ -26,9 +26,9 @@ TARBALL="$(ls "${WORK}"/hoshinotatsuya-bullmq-kit-*.tgz)"
 
 # Consumer code: real ioredis Redis/Cluster and BullMQ Worker/Queue/Job passed into the package API.
 CONSUMER_REDIS_TS="import { Cluster, Redis } from 'ioredis';
-import { FairShare, GroupConcurrency, GroupRateLimit, type GroupConcurrencyRedis, type SlotSubscriber } from '@hoshinotatsuya/bullmq-kit';
+import { FairShare, GroupConcurrency, GroupRateLimit, LineSweeper, WAKE_OUTCOME, type GroupConcurrencyRedis, type SlotSubscriber } from '@hoshinotatsuya/bullmq-kit';
 import { BULLMQ_SUPPORTED_VERSIONS, OrphanedJobsCleanup, unsupportedBullmqVersion, type CleanupRedis } from '@hoshinotatsuya/bullmq-kit/orphan-cleanup';
-import { QueueInspector, toPrometheus, type QueueHealth } from '@hoshinotatsuya/bullmq-kit/inspect';
+import { lineToPrometheus, QueueInspector, toPrometheus, type QueueHealth } from '@hoshinotatsuya/bullmq-kit/inspect';
 
 // skipLibCheck hides errors in the package declarations, and an unresolvable import in them
 // silently becomes any. The assertion below does not compile if any export became any.
@@ -51,10 +51,15 @@ export const rate = new GroupRateLimit(redis, { prefix: 'rate' });
 export const paused = (health: QueueHealth): boolean => health.paused;
 export const text: string = toPrometheus([]);
 export const latestSupported: string | null = unsupportedBullmqVersion('bullmq:6.7.7');
+export const lined = new GroupConcurrency(cluster, { prefix: '{lined}', line: { wake: async () => WAKE_OUTCOME.woken } });
+export const sweeper = new LineSweeper(lined);
+export const lineText = async (): Promise<string> => lineToPrometheus(await lined.lineSummary());
 "
 
 CONSUMER_BULLMQ_TS="import { Job, Queue, Worker } from 'bullmq';
-import { acquireOrDelay, attachDeadLetter, retryDeadLetter, WorkerShutdown, type DeadLetterEntry } from '@hoshinotatsuya/bullmq-kit/bullmq';
+import { GroupConcurrency } from '@hoshinotatsuya/bullmq-kit';
+import { acquireOrDelay, acquireOrPark, attachDeadLetter, bullmqWaker, retryDeadLetter, WorkerShutdown, type DeadLetterEntry } from '@hoshinotatsuya/bullmq-kit/bullmq';
+import { Redis } from 'ioredis';
 import { slots } from './redis-consumer';
 
 declare const worker: Worker;
@@ -66,6 +71,10 @@ export const detach = attachDeadLetter(worker, deadLetters);
 export const delayed = (token: string) =>
   acquireOrDelay(job, token, () => slots.acquireDetailed('g', String(job.id), { limit: 1, ttlMs: 1_000 }));
 export const retried = (entry: Job<DeadLetterEntry>) => retryDeadLetter(entry, queue);
+declare const redis: Redis;
+export const lined = new GroupConcurrency(redis, { prefix: 'lined', line: { wake: bullmqWaker([queue]) } });
+export const parked = (token: string) =>
+  acquireOrPark(job, token, { slots: lined, group: 'g', holder: String(job.id), slot: { limit: 1, ttlMs: 1_000 } });
 "
 
 # Runtime: every entry point loads, the cleanup is built over a lazy client (without Redis),
@@ -77,6 +86,8 @@ RUNTIME_BODY='
   const inspector = new inspect.QueueInspector(redis, { queuePrefixes: ["bull:q"] });
   const slots = new root.GroupConcurrency(redis, { prefix: "slots" });
   if (!cleanup || !inspector || !slots || (kit !== null && typeof kit.WorkerShutdown !== "function")) process.exit(1);
+  if (kit !== null && (typeof kit.acquireOrPark !== "function" || typeof kit.bullmqWaker !== "function")) process.exit(3);
+  if (typeof root.LineSweeper !== "function" || typeof inspect.lineToPrometheus !== "function") process.exit(4);
   if (orphan.unsupportedBullmqVersion("bullmq:6.7.7") !== null || orphan.unsupportedBullmqVersion("bullmq:5.81.5") !== null) process.exit(2);
   redis.disconnect();
 '

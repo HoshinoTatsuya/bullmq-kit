@@ -1,0 +1,9 @@
+/** The result of one `sweepLines` pass. */
+export interface LineSweepResult {
+  /** Groups visited (read from the index). */
+  readonly groups: number;
+  /** Entries woken by this pass. */
+  readonly woke: number;
+  /** Expired entries removed by this pass. */
+  readonly expired: number;
+}

@@ -11,7 +11,7 @@ A per-tenant limit for BullMQ built on a Redis `INCR`/`DECR` counter drifts sile
 
 ```sh
 npm install @hoshinotatsuya/bullmq-kit ioredis
-# for the /bullmq entry point (acquireOrDelay, WorkerShutdown, dead-letter queue):
+# for the /bullmq entry point (acquireOrDelay, acquireOrPark, WorkerShutdown, dead-letter queue):
 npm install bullmq
 ```
 
@@ -50,7 +50,7 @@ The limits work without BullMQ too: `GroupConcurrency` needs only a Redis client
 |---|---|---|
 | A hand-written `INCR`/`DECR` counter per group | yes, one string key | correct only if every release is delivered exactly once. [`repro/counter-vs-holders.ts`](./repro/counter-vs-holders.ts) delivers the release of one job three times against a real Redis and prints 5 jobs running for the counter and 3 for `GroupConcurrency`; [`group-concurrency.redis.spec.ts`](./src/group-concurrency/group-concurrency.redis.spec.ts) ("release is idempotent") holds the same case for this package. A worker that crashes never sends its `DECR`. A counter that also records the holder (`SET holder NX` and the `INCR` in one script, a `DECR` only when `DEL` removed the holder) ignores repeated releases, but it still cannot give back the slot of a crashed holder without knowing who held it, and that is a set of holders again. It is simpler: one command per call, no scripts |
 | BullMQ [global concurrency](https://docs.bullmq.io/guide/queues/global-concurrency) and [rate limiter](https://docs.bullmq.io/guide/rate-limiting) | no: one value for the whole queue | built into open-source BullMQ, nothing extra to run; a rate-limited job stays in `wait`. Group keys in the rate limiter were removed in BullMQ 3.0 (same page) |
-| [BullMQ Pro groups](https://docs.bullmq.io/bullmq-pro/groups) | yes: [`group.concurrency`](https://docs.bullmq.io/bullmq-pro/groups/concurrency), global across workers; [per-group rate limit](https://docs.bullmq.io/bullmq-pro/groups/rate-limiting) | a [commercial](https://docs.bullmq.io/bullmq-pro/introduction) version from BullMQ's authors. It does more inside the queue: workers pick jobs from groups round-robin, groups can be paused, capped in size and prioritised within a group. Here a job at the limit is fetched first and then moved to `delayed`, which counts as another start (`attemptsStarted`); in exchange one capture can cover several groups (`acquireMany`) and a pool can be shared by weight (`FairShare`). This package is not tested on Pro, and its orphan cleanup must not run on Pro queues |
+| [BullMQ Pro groups](https://docs.bullmq.io/bullmq-pro/groups) | yes: [`group.concurrency`](https://docs.bullmq.io/bullmq-pro/groups/concurrency), global across workers; [per-group rate limit](https://docs.bullmq.io/bullmq-pro/groups/rate-limiting) | a [commercial](https://docs.bullmq.io/bullmq-pro/introduction) version from BullMQ's authors. It does more inside the queue: workers pick jobs from groups round-robin, groups can be paused, capped in size and prioritised within a group. Here a job at the limit is fetched first: `acquireOrDelay` then moves it to `delayed` with backoff (no order within a group), and `acquireOrPark` parks it in a FIFO line of its group until a release hands it the slot (one more start per park, `attemptsStarted`; no round-robin between groups: a burst of one tenant is fetched once before another tenant's jobs are reached). In exchange one capture can cover several groups (`acquireMany`) and a pool can be shared by weight (`FairShare`). This package is not tested on Pro, and its orphan cleanup must not run on Pro queues |
 | [bottleneck](https://github.com/SGrondin/bottleneck) `Group` with the Redis datastore | yes: `maxConcurrent` per key is shared through Redis | its README: queued jobs stay local to each process and priorities are local to each limiter; the jobs of a crashed client are cleared only by `expiration`, and a job running longer than `expiration` is failed. Its scripts take time from the Redis server (`redis.call('time')`), a repeated call of a job's callback is ignored, and the limiters of a `Group` expire after 5 minutes idle (`timeout`, 300 000 ms by default). It does more for rate shaping (`minTime`, `reservoir`) and is not tied to BullMQ. The latest npm release is 2.19.5 (2019-08-03) |
 | [redis-semaphore](https://github.com/swarthy/redis-semaphore) `Semaphore` | yes: a semaphore on a Redis sorted set, shared through Redis | a general-purpose library for Node.js (6.0.0, 2026-10-12), not tied to BullMQ: it also has a mutex, a multi-permit semaphore and Redlock variants over several independent Redis nodes, and refreshes held locks automatically. Its release is a `ZREM` by identifier, so a repeated release has no effect; its scripts go by `EVALSHA`; a custom `identifier` with `acquiredExternally` lets another process (a job's handler) refresh and release the lock. Deadlines use the client's clock (the acquire script gets `now` from the caller), which is why its README asks for `lockTimeout` above the clock difference between nodes; a waiting `acquire` retries every `retryInterval` (10 ms by default). Here the holder is the BullMQ job out of the box, a job at the limit can be moved to `delayed` (`acquireOrDelay`), a waiter is woken by `release` (with a re-check every second as a fallback), and one capture can cover several groups (`acquireMany`) |
 
@@ -58,7 +58,7 @@ The cells for BullMQ and BullMQ Pro come from their documentation as of 2026-11-
 
 ## Reproduce it yourself
 
-[`repro/`](./repro/README.md) runs the counter defect against a real Redis with one command, `sh repro/run.sh` (docker only): the smallest form, and a full BullMQ 6 scenario with failing attempts, retries and a worker killed mid-job, where a hand-written `INCR`/`DECR` limit of 3 that releases in `finally` and in the `stalled` handler ran up to 6 jobs at once when the worker died in the first fetch burst (3 to 5 when it died later, and at most 3 in most rounds: the moment is a setting, `REPRO_VICTIM`), with two more release places 5 to 12 whenever it died, and `GroupConcurrency` ran 3. CI runs it on every push to main and every pull request.
+[`repro/`](./repro/README.md) runs the counter defect against a real Redis with one command, `sh repro/run.sh` (docker only): the smallest form, and a full BullMQ 6 scenario with failing attempts, retries and a worker killed mid-job, where a hand-written `INCR`/`DECR` limit of 3 that releases in `finally` and in the `stalled` handler ran up to 6 jobs at once when the worker died in the first fetch burst (3 to 5 when it died later, and at most 3 in most rounds: the moment is a setting, `REPRO_VICTIM`), with two more release places 5 to 12 whenever it died, and `GroupConcurrency` ran 3. A third side parks instead of delaying (`acquireOrPark`): also 3 in every round, with 2.5 fetches per job instead of 5.4 to 5.8. CI runs it on every push to main and every pull request.
 
 ## What it does
 
@@ -66,6 +66,7 @@ The cells for BullMQ and BullMQ Pro come from their documentation as of 2026-11-
 - **`GroupRateLimit`** — a token bucket per group (N starts per interval). [GroupRateLimit](#groupratelimit)
 - **`FairShare`** — one pool split fairly between groups by weight. [FairShare](#fairshare)
 - **`acquireOrDelay`** — at the limit, move the BullMQ job to `delayed` with exponential backoff instead of failing it or burning an attempt. [acquireOrDelay](#acquireordelay-bullmq)
+- **`acquireOrPark`** — at the limit, park the BullMQ job in its group's FIFO line; a release hands the slot to the oldest parked job. [Parking](#parking-acquireorpark-bullmq)
 - **`WorkerShutdown`** — drain a Worker within an orchestrator grace period, abort what does not finish, report what was interrupted. [WorkerShutdown](#workershutdown-and-shutdowndeadlineerror-bullmq)
 - **`attachDeadLetter` / `retryDeadLetter`** — copy jobs that failed for good into a dead-letter queue and replay them. [Dead-letter queue](#dead-letter-queue-bullmq)
 - **`OrphanedJobsCleanup`** — delete job hashes that no status index references, with a BullMQ version gate and an atomic check-and-delete. [OrphanedJobsCleanup](#orphanedjobscleanup-orphan-cleanup)
@@ -128,10 +129,10 @@ All snippets in this README are excerpts from [`examples/`](./examples), which i
 
 | Import from | Exports | Requires |
 |---|---|---|
-| `@hoshinotatsuya/bullmq-kit` | `GroupConcurrency`, `GroupRateLimit`, `FairShare`, `ACQUIRE_OUTCOME`, `SlotLostError`, `SlotLostDuringWorkError`, types | `ioredis` |
-| `@hoshinotatsuya/bullmq-kit/bullmq` | `acquireOrDelay`, `delayResolver`, `DELAY_ON_LIMIT_DEFAULTS`, `WorkerShutdown`, `ShutdownDeadlineError`, `attachDeadLetter`, `retryDeadLetter`, `DEAD_LETTER`, types | `ioredis`, `bullmq` |
+| `@hoshinotatsuya/bullmq-kit` | `GroupConcurrency`, `LineSweeper`, `GroupRateLimit`, `FairShare`, `ACQUIRE_OUTCOME`, `WAKE_OUTCOME`, `LINE_DEFAULTS`, `SlotLostError`, `SlotLostDuringWorkError`, types | `ioredis` |
+| `@hoshinotatsuya/bullmq-kit/bullmq` | `acquireOrDelay`, `delayResolver`, `DELAY_ON_LIMIT_DEFAULTS`, `acquireOrPark`, `bullmqWaker`, `WorkerShutdown`, `ShutdownDeadlineError`, `attachDeadLetter`, `retryDeadLetter`, `DEAD_LETTER`, types | `ioredis`, `bullmq` |
 | `@hoshinotatsuya/bullmq-kit/orphan-cleanup` | `OrphanedJobsCleanup`, `BULLMQ_KEYS`, `BULLMQ_SUPPORTED_VERSIONS`, `CLEANUP_DEFAULTS`, `CLEANUP_STOP_REASON`, `ORPHAN_VERDICT`, `unsupportedBullmqVersion`, types | `ioredis` (does not load `bullmq`) |
-| `@hoshinotatsuya/bullmq-kit/inspect` | `QueueInspector`, `toPrometheus`, `INSPECT_STATUSES`, type `QueueHealth` | `ioredis` (does not load `bullmq`) |
+| `@hoshinotatsuya/bullmq-kit/inspect` | `QueueInspector`, `toPrometheus`, `lineToPrometheus`, `INSPECT_STATUSES`, type `QueueHealth` | `ioredis` (does not load `bullmq`) |
 
 `acquireOrDelay` is deliberately **not** exported from the root: `bullmq` is an optional peer, and the root entry must load in a project without it (a test loads the root with `bullmq` blocked, and loading `/bullmq` then fails). A lazy `require('bullmq')` behind a root re-export would move the "bullmq is not installed" failure from process start to the first capture that hits the limit, that is, into production work under load. For `moduleResolution: node` the subpaths are also described in `typesVersions`. Every exported constant is deep-frozen.
 
@@ -147,6 +148,7 @@ All snippets in this README are excerpts from [`examples/`](./examples), which i
 | `onOutcome(group, outcome)` | — | metrics hook, called after Redis answered each capture (for `acquireMany`: each group with its outcome on success, each blocking group on refusal). Exceptions and rejected promises from the hook are swallowed (otherwise a slot already taken in Redis would leak to a caller that saw an exception). `group` is external input — use it as a Prometheus label only if the number of groups is bounded |
 | `cluster` | detected from the client (`isCluster`) | Redis Cluster mode: a prefix without a hash tag `{…}` is rejected in the constructor instead of surfacing as `CROSSSLOT` later |
 | `subscriber` | — | a dedicated connection (`redis.duplicate()`) for `acquireWaiting` and `withSlot(…, wait)`. Without it waiting is rejected; everything else works |
+| `line` | — | parking: `{ wake, promoteRetryMs = 5 000, claimWindowMs = 300 000, onLineEvent? }`, see [Parking](#parking-acquireorpark-bullmq). Without it `claim`/`park` are rejected and `release` hands nothing off |
 
 The client only needs `eval(script, numKeys, ...args)` (`GroupConcurrencyRedis`).
 
@@ -159,7 +161,12 @@ The client only needs `eval(script, numKeys, ...args)` (`GroupConcurrencyRedis`)
 | `acquireWaiting(group, holder, slot, { timeoutMs, signal?, pollMs? })` | `{ outcome, retryAfterMs }` | queue up (arrival order) and get woken by `release`; `limit` on timeout or abort |
 | `acquireMany(holder, [{ group, limit }, …], ttlMs)` | `{ outcome, retryAfterMs, blockedBy }` | one script, all or nothing; a refusal changes nothing, not even deadlines of slots already held. Release each group with `release` |
 | `heartbeat(group, holder, ttlMs)` | `boolean` | renews only a **live** slot (`ZADD XX`); after expiry or `clear` returns `false` and takes nothing |
-| `release(group, holder)` | `boolean` | idempotent; wakes the first live waiter |
+| `release(group, holder)` | `boolean` | idempotent; wakes the first live waiter; with `line`, also wakes the entitled heads of the group's line |
+| `claim(group, holder, slot, entry?)` | `{ outcome, retryAfterMs, position, seq }` | the FIFO-aware take of [parking](#parking-acquireorpark-bullmq): a free slot goes to the line first; with `entry` (`{ ticket, safetyDelayMs }`) a refused caller enters the line |
+| `park(group, holder, { seq, limit, safetyDelayMs })` | `{ position, woke }` | confirms the entry once the holder can be woken; re-checks capacity |
+| `unpark(group, holder, seq?)` | `boolean` | leaves the line (guarded by `seq`) and wakes the next entry |
+| `withAcquiredSlot(group, holder, ttlMs, work)` | the work's value | work in a slot already taken by `claim`/`acquireOrPark`: renewal, abort on loss, release in `finally` |
+| `line(group)` / `lineSummary({ maxGroups })` / `sweepLines({ maxGroups })` | snapshot / totals / pass result | the line of one group, totals over the prefix, one healing pass (`LineSweeper` runs it on a timer) |
 | `count(group)` | `number` | live holders |
 | `holders(group)` | `{ holder, expiresInMs }[]` | live holders by deadline |
 | `clear(group)` | `number` | remove all holders (stuck slots after an incident). Running holders lose their slots and the limit is exceeded while they finish |
@@ -306,12 +313,72 @@ The delay is `minDelayMs · 2ⁿ`, where `n` is the number of previous delays of
 
 - Every delay is a new *start* of the job: `attemptsStarted` grows, so a Worker's `maxStartedAttempts` counts delays too — leave room for them or do not set it. `attemptsMade` is not affected.
 - Every delay costs a fetch and a move back. In the measurement in [Performance](#performance) (200 jobs, limit 10, median of 5 runs) 360 delays took 762 capture scripts and 1 530 BullMQ scripts; waiting instead of delaying took 700 and 460 for the same jobs, so one delay costs about one capture and three BullMQ scripts. A group with a large backlog keeps Workers busy fetching its jobs, and jobs of other groups queued behind them in `wait` start later.
-- The backoff is per job, from that job's own delays: a job that has waited longer retries less often (up to `maxDelayMs`) than a fresh one, so jobs of one group do not start in arrival order and an old job can wait behind new ones. Where order within a group matters, wait instead (`withSlot` with `timeoutMs` serves waiters in arrival order, but a job waiting inside a processor keeps its Worker concurrency slot and its lock) or use BullMQ Pro groups.
+- The backoff is per job, from that job's own delays: a job that has waited longer retries less often (up to `maxDelayMs`) than a fresh one, so jobs of one group do not start in arrival order and an old job can wait behind new ones. Where order within a group matters, park instead ([`acquireOrPark`](#parking-acquireorpark-bullmq): a FIFO line per group, the job leaves the worker), wait (`withSlot` with `timeoutMs` serves waiters in arrival order, but a job waiting inside a processor keeps its Worker concurrency slot and its lock) or use BullMQ Pro groups.
 - `maxTotalWaitMs` counts from creation: a job with `delay: 10 min` and a cap of 5 min fails at its first delay.
 - Invalid options and an empty `token` are rejected **before** the capture (without the token BullMQ would substitute `'0'` and `moveToDelayed` would skip the lock check). A failing `moveToDelayed` (lock lost) is rethrown as is.
 - `delayResolver(options)(retryAfterMs, delaysSoFar)` exposes the delay computation.
 - Redis calls have no deadline of their own: a client with `maxRetriesPerRequest: null`, required by BullMQ, holds commands forever while Redis is unreachable. Give the limiter its own client with `commandTimeout`.
 - The job is a structural type (`moveToDelayed`), not BullMQ's `Job`: the project has its own copy of bullmq.
+
+### Parking: `acquireOrPark` (`/bullmq`)
+
+An opt-in alternative to `acquireOrDelay`'s "take, then delay" loop. A job at its group's limit **parks**: it leaves the worker (no Worker concurrency slot, no lock), waits in BullMQ's `delayed` with a long safety delay, and holds a place in a FIFO line of its group, next to the group's holders. A release hands the free slot to the oldest parked job by promoting it (`Job#promote`, one BullMQ script), and the woken job takes the slot through the same check as `acquire` (`ZCARD < limit`): nothing is reserved for it, so no phantom holder ever counts against the limit.
+
+```ts
+// The line wakes a parked job by promoting it in its queue: list every queue whose jobs park here.
+const slots = new GroupConcurrency(new Redis({ commandTimeout: 5_000 }), {
+  prefix: '{myapp}:tenant-slots',
+  line: { wake: bullmqWaker([reports]) },
+});
+// Heals what no release wakes: a slot freed by expiry (a dead holder), a raised limit, a lost wake.
+const sweeper = new LineSweeper(slots);
+sweeper.start();
+```
+
+```ts
+    const group = job.data.tenantId;
+    const holder = `${job.queueQualifiedName}:${job.id}`;
+    // At the limit the job parks (delayed, no attempt spent) and is woken in its turn.
+    await acquireOrPark(job, token, { slots, group, holder, slot: { limit: 3, ttlMs: 60_000 } });
+    // Work in the slot that acquireOrPark took: renewed every 20 s, released in `finally`.
+    await slots.withAcquiredSlot(group, holder, 60_000, async (signal) => {
+      signal.throwIfAborted();
+      // ... the work, listening to `signal`
+    });
+```
+
+**How a job parks.** `acquireOrPark(job, token, { slots, group, holder, slot }, options?)`:
+
+1. `slots.claim(group, holder, slot, { ticket, safetyDelayMs })`. A free slot goes to the line first: a caller takes it only if its place in the line is below the number of free slots, and a caller that is not in the line stands at its end. Admitted, it returns `acquired` (or `held`); refused, the same script enters the job into the line, or keeps its place if it is already there.
+2. `job.moveToDelayed(now + safetyDelayMs, token)`: the job releases its lock and becomes promotable.
+3. `slots.park(group, holder, { seq, … })` confirms the entry and re-checks capacity: a slot that freed between steps 1 and 3 wakes the job at once (a wake that arrived while the job was still active found it "in transit" and left the entry).
+4. BullMQ's `DelayedError`: the Worker spends no attempt.
+
+Work in the slot with `withAcquiredSlot`, which releases in `finally` on success, failure and loss; `withSlot` after `acquireOrPark` answers `held` and, by design, does not release.
+
+**Who wakes.** Every `release` of a `GroupConcurrency` with `line` (including the ones in `withAcquiredSlot` and `withSlot`), a claim that is admitted (the next entitled entries, when several slots are free), a park, and `LineSweeper` (every 5 s, up to 100 groups per pass, cycling through the index): it hands off slots freed by expiry or `clear`, a raised limit, and entries whose waker died between its script and its wake. A woken entry is stamped; it is woken again after `promoteRetryMs` if it has not taken its slot, and loses its place after `claimWindowMs`. A wake that finds the job removed, completed or failed (BullMQ's `getJobState`, after a promote refused with error code `JobNotInState`; no message parsing) removes the entry and wakes the next one; a job that is already waiting or active is in transit and keeps its entry. `bullmqWaker(queues)` promotes through a `Job` handle built on the queue (the constructor sends nothing to Redis in BullMQ 5.72–6.7, pinned by a spec), so a wake is one script without loading the job's payload; a ticket of a queue the process does not list answers `unwoken`, and a process that lists it wakes the job.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `line.wake(ticket)` | — (required) | wakes a parked entry; for BullMQ `bullmqWaker(queues)` |
+| `line.promoteRetryMs` | 5 000 | a woken entry that has not taken its slot is woken again after this |
+| `line.claimWindowMs` | 300 000 | a woken entry loses its place after this; must exceed the time a woken job spends in `wait` (it goes to the tail) |
+| `line.onLineEvent(group, event)` | — | `parked`, `wake` (with the outcome), `wake-failed`, `park-failed`, `expired`; exceptions swallowed |
+| `safetyDelayMs` (`acquireOrPark`) | 600 000 | the delay of a parked job: it wakes by itself only if its entry was lost (a failover, an expired entry) |
+| `maxTotalWaitMs` | not set | as in `acquireOrDelay`; also caps the safety delay, so the job comes back in time to fail |
+| `backoff` | `acquireOrDelay`'s defaults | the delay when the park script fails after `moveToDelayed` (the entry from the claim still wakes it) |
+
+**A worker that dies.** The crash spec ([`acquire-or-park.crash.redis.spec.ts`](./src/bullmq/acquire-or-park.crash.redis.spec.ts)) kills one of three worker processes with `SIGKILL` after a refused claim, after `moveToDelayed`, after a park script that stamped entries (before its wakes), after a release script that stamped entries (before its wakes), when a woken job is fetched, in the middle of the work, and during `worker.close()`. With a safety delay of a minute every case completed all 30 jobs within the 25 s the test waits and never ran more than 3 at once (limit 3): the jobs came back by the line, the sweeper or BullMQ's stalled check. The first version entered the line in the park script, after `moveToDelayed`; a worker that died with jobs between the two left them delayed without an entry, and they waited out the safety delay. The refused claim enters the line now, and `park` confirms only the entry of its sequence, so a park that runs after its job was already woken and admitted elsewhere enters nothing.
+
+**Limits of parking** (see also [Guarantees and limits](#guarantees-and-limits)):
+
+- **FIFO is the order of refusal within one group**, up to a permutation inside each set of jobs entitled at the same moment (at most `limit`). Measured (`bench/park-load.cjs`, 3 rounds): 5 of 190 parked jobs started after a job refused later than them, by at most 6 places (200 jobs, limit 10), and 111 of 1,989, by at most 8 (2,000 jobs); with `acquireOrDelay` 181 of 189, by up to 187 places, and 1,899 of 1,919, by up to 1,918. Jobs admitted on their first try never enter a line; a retried job (a failed attempt) enters at the tail; a job whose woken entry outlived `claimWindowMs` re-enters at the tail.
+- **No round-robin between tenants.** A burst of tenant A is fetched once (and parked) before tenant B's jobs behind it in `wait` are reached: in the benchmark with 2,000 jobs of tenant A added before 50 of tenant B, B's first job started at 350 ms with parking against 260 ms with `acquireOrDelay`. A woken job goes to the tail of `wait`, behind every other tenant's jobs.
+- **One mode per group.** A plain `acquire`, `acquireOrDelay` or `acquireWaiting` in the same group ignores the line: the limit holds, the order does not.
+- **One line per job.** Parking does not combine with `acquireMany` (several groups at once) in this version.
+- **Parked jobs are BullMQ `delayed` jobs**: `QueueInspector` counts them in `counts.delayed`, a dashboard shows them as delayed, and each park is a start (`attemptsStarted`), as each delay of `acquireOrDelay` is.
+- **Cost.** A parked job costs about five scripts regardless of how long it waits (the refused claim, `moveToDelayed`, the park, the promote, the claim), plus four per safety wake (every `safetyDelayMs`, only if nothing woke it), plus the sweeper (one index read and one script per 25 groups per pass per process); the loop costs about four per delay, and delays grow with the wait. Memory: 234 bytes per parked entry on top of BullMQ's job. Numbers in [Performance](#performance).
+- **Redis Cluster:** the line keys live next to the group key (the prefix hash tag); no script touches both the group and the queue, so a queue on another shard is fine (the cluster spec asserts the two on different masters).
 
 ### `WorkerShutdown` and `ShutdownDeadlineError` (`/bullmq`)
 
@@ -460,6 +527,8 @@ createServer((_request, response) => {
 | `failedIncrease` | growth of `failed` since this instance's previous snapshot; `null` on the first |
 | `orphans` | orphan count via a dry-run cleanup with `orphans: true` (or cleanup options); a SCAN of the whole queue space — run it rarely; `null` otherwise |
 
+`lineToPrometheus(summary, metricPrefix = 'bullmq_kit_line', labels = {})` renders the totals of `slots.lineSummary()` (parking): `_groups`, `_sampled_groups`, `_parked`, `_in_transit`, `_oldest_age_seconds`, `_longest`, without per-group labels. Parked jobs are `delayed` jobs for the inspector: a growing `counts.delayed` with parking on is the line, not a stuck scheduler.
+
 `toPrometheus(health, metricPrefix = 'bullmq_queue')` renders gauges `_jobs{queue,state}`, `_paused`, `_unexpected_type_keys`, `_stuck_active`, `_oldest_wait_age_seconds`, `_delayed_overdue_seconds`, `_orphans`. Unknown values are omitted rather than rendered as `0`: "zero" and "not measured" are different answers. Labels are escaped; the only label besides `state` is the queue prefix. On BullMQ 6 a paused queue keeps its jobs in `wait` (`counts.wait` grows, `counts.paused` is zero, and `oldestWaitAgeMs` grows as in a queue without workers), so exclude `bullmq_queue_paused == 1` from alerts on wait age; on BullMQ 5 the same rule works unchanged.
 
 ## Performance
@@ -498,6 +567,22 @@ Measured with `bench/capacity.cjs` on 2026-12-07 (`pnpm build && REDIS_TEST_IMAG
 | `withSlot(..., { timeoutMs })` 0.11.0, 200 calls in one process, no BullMQ | 0.47 s (0.46–0.47) | 0.24 s / 0.45 s | 800 |
 
 Measured with `bench/acquire-or-delay-load.cjs` (`delay` or `wait`) and `bench/slot-wait-load.cjs` (`poll` or `wait`): `pnpm build && scripts/with-redis.sh node bench/<script> ../dist 200 10 20 30000 <mode>`. The 0.5.1 row: 2026-12-08, a build of the 0.5.1 commit against the same BullMQ 6.7.7, the same machine and a fresh Redis 8.12.0 per run, 5 runs interleaved with 5 runs of the current build, which took 1.54 s (1.44–1.55) that day; 0.5.1 moves in whole hints of 30 s (four runs at 120.8–120.9 s, one at 90.8 s), and on 2026-11-15 it had taken 90.9 s in one run on another machine with BullMQ 5.81 and Redis 7.4. The other rows: 2026-12-07, the machine and versions of the table above, a fresh Redis 8.12.0 per run, 5 runs; every number is the median of the 5 runs, with the range of the total in brackets. The script counts are the package's own calls, counted on its client, and the rest of the server's scripts (BullMQ's). The ideal is 400 ms (200 / 10 × 20). Waiting inside a processor holds the Worker's concurrency slot and the job's lock while the job waits: here all jobs belong to one group, so nothing else was waiting for those Worker slots. The first version of waiting woke the FIRST waiter on every release, and several releases at once woke the same one: 3.3 s with a re-check every second. Now the taker wakes the next waiters by the number of free slots left.
+
+**Parking against the loop** (`bench/park-load.cjs`, 2026-12-08, the machine above, a fresh Redis 8.12.0 per run, BullMQ 6.7.7, one Worker with concurrency 50, 20 ms work, `ttlMs` 30 s, limit 10 per tenant; 3 rounds with the modes interleaved, median and range; raw results in [`bench/results/2026-12-08/`](./bench/results/2026-12-08)). Redis CPU is the main thread's `used_cpu` over the run. "Out of order" counts jobs of tenant A that started after a job refused later than them, and the most places one was overtaken by.
+
+| load | mode | total | starts per job | scripts (package + BullMQ) | Redis CPU, ms | out of order (of refused), max places | tenant B: first start / finish, ms |
+|---|---|---|---|---|---|---|---|
+| 200 jobs | `acquireOrDelay` | 1.22 s (1.16–1.29) | 2.40 | 681 + 1,363 | 77 (72–91) | 181 (189), 187 | — |
+| 200 jobs | `acquireOrPark` | 0.58 s (0.57–0.67) | 1.95 | 822 + 1,101 | 66 (63–72) | 5 (190), 6 | — |
+| 200 jobs | `withSlot` wait | 0.53 s (0.53–0.56) | 1.00 | 683 + 475 | 41 (40–43) | — | — |
+| 2,000 A + 50 B | `acquireOrDelay` | 30.26 s (29.59–31.06) | 5.36 | 13,038 + 28,887 | 1,351 (1,321–1,375) | 1,899 (1,919), 1,918 | 260 / 629 |
+| 2,000 A + 50 B | `acquireOrPark` | 5.36 s (5.24–5.39) | 1.99 | 8,200 + 11,135 | 737 (701–749) | 111 (1,989), 8 | 350 / 475 |
+
+- Parking fetches a deferred job about twice in all (the refusal and the hand-off), however long it waits; the loop's fetches grow with the wait (2.3 per job at 200, 5.4 at 2,000).
+- At 200 jobs parking costs more scripts in the package (the claim, park and hand-off scripts) and fewer in BullMQ, and less Redis CPU; at 2,000 it takes about half the scripts and half the Redis CPU of the loop.
+- Waiting inside the processor is still the fastest at 200 jobs of one tenant, but it holds a Worker slot and the job's lock while it waits.
+- Tenant B's first job starts later with parking: tenant A's burst is fetched and parked once before the workers reach B. No round-robin.
+- Hand-off, from the wake to the woken job's admission (same process): p50 3 ms, p99 up to 13 ms. Valkey 8.1.12, one round: 200 jobs: 0.56 s parked against 1.23 s with the loop; 2,000 jobs: 5.49 s parked against 30.67 s with the loop. Memory: 234 bytes per parked entry (holder ids of 38 bytes, tickets of 61; `bench/park-load.cjs ../dist memory 100000`).
 
 ### Orphan cleanup
 
@@ -543,7 +628,7 @@ Measured with `bench/orphan-cleanup.cjs` (`pnpm build && scripts/with-redis.sh n
 - **`retryAfterMs` is a worst case**, not a schedule: with renewal it is almost always the full `ttlMs`. Waiting on it loses throughput by orders of magnitude (measured: 200 jobs, limit 10, 20 ms work, `ttlMs` 30 s — 121 s with the hint as delay (0.5.1) and 1.5 to 2.3 s with exponential backoff (0.11.0), both through the same BullMQ 6.7.7 Worker on one machine; 0.62 s waiting inside the same Worker's processor, 0.47 s for 200 `withSlot` calls in one process without BullMQ).
 - **Orphan cleanup cost** is orphans × length of the status lists (`LPOS` walks a list fully for an absent id): about 1 ms per orphan per 100 k list items, during which Redis serves others more slowly. `maxListScan`, `maxListWorkPerBatch` and `maxJobsPerRun` bound it; numbers in [Performance](#performance) and [`bench/`](./bench).
 - **The dead-letter copy is best effort:** it is made by an event in the worker process; a process that dies between the failure and the copy does not make it. It is a debugging aid, not a delivery guarantee.
-- **A job at the limit is fetched, then delayed:** with `acquireOrDelay` the worker takes the job first and moves it to `delayed`; each delay is a new start (`attemptsStarted`) and costs about one capture and three BullMQ scripts; the backoff is per job, so there is no FIFO within a group ([`acquireOrDelay`](#acquireordelay-bullmq)).
+- **A job at the limit is fetched first:** with `acquireOrDelay` the worker moves it to `delayed`; each delay is a new start (`attemptsStarted`) and costs about one capture and three BullMQ scripts; the backoff is per job, so there is no FIFO within a group ([`acquireOrDelay`](#acquireordelay-bullmq)). With `acquireOrPark` it parks in a FIFO line of its group and is fetched again only when a release hands it the slot (about five scripts per parked job, independent of the wait); the order is the order of refusal within one group, there is no round-robin between groups, and a woken job goes to the tail of `wait` ([Parking](#parking-acquireorpark-bullmq)).
 - **Not provided:** a wrapper over the whole BullMQ API, a scheduler of repeatable jobs (BullMQ has job schedulers), slot holders without a deadline, preemption in `FairShare`.
 - **Messages:** error messages, log lines and Prometheus `HELP` texts are in English. Programmatic fields (`outcome`, `reason`, report fields, error classes) are stable; do not parse message texts.
 
@@ -563,7 +648,7 @@ The package fails closed — "could not determine" never means "allowed":
 |---|---|
 | Node.js | ≥ 24 |
 | Redis | 7.4 and 8; Redis Cluster 7.4 (three masters) |
-| Valkey | 8.1.12 (`valkey/valkey:8-alpine`, 2026-12-08): the full suite with BullMQ 6.7.7 + ioredis 6.1.1, BullMQ 5.81.5 + ioredis 6.1.1 and BullMQ 5.72.0 + ioredis 5.11.1 (343 tests each), a three-master Valkey cluster (6 tests) and the reproductions (`repro/run.sh`: AFTER peak 3 in every round); `pnpm test` repeats the first and the cluster |
+| Valkey | 8.1.12 (`valkey/valkey:8-alpine`, 2026-12-08): the full suite with BullMQ 6.7.7 + ioredis 6.1.1, BullMQ 5.81.5 + ioredis 6.1.1 and BullMQ 5.72.0 + ioredis 5.11.1 (343 tests each in 0.11.2; 0.12.0 passed its 388 with BullMQ 6.7.7 + ioredis 6.1.1), a three-master Valkey cluster (6 tests) and the reproductions (`repro/run.sh`: AFTER peak 3 in every round); `pnpm test` repeats the first and the cluster |
 | `ioredis` | 5 (5.11.1) and 6 (6.1.1) |
 | `bullmq` | 5 and 6 (peer `^5 \|\| ^6`); orphan cleanup only for 5.72.0–5.81.x and 6.0.0–6.7.x |
 | TypeScript (consumer) | 5.9, 6.0, 7 — CJS and ESM, checked on the packed tarball |

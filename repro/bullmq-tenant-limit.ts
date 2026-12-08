@@ -4,8 +4,9 @@
 //   BEFORE: the plain way: INCR on start, DECR in `finally` and in the `stalled` handler; a second
 //           variant adds a DECR in the `failed` handler and before a retry (REPRO_RELEASES overrides).
 //   AFTER:  GroupConcurrency + acquireOrDelay, a `finally` release and nothing else.
+//   PARK:   GroupConcurrency + acquireOrPark (a FIFO line per tenant), a `finally` release and a LineSweeper.
 // The number of attempts of one tenant running at the same moment is measured separately from all
-// limiters (tenant-limit/worker.ts). Exit code 1 if AFTER ever runs more than 3, never reaches 3, or the
+// limiters (tenant-limit/worker.ts). Exit code 1 if AFTER or PARK ever runs more than 3, never reaches 3, or the
 // round did not contain the failures it is meant to contain (REPRO_FAILING=0: no failing attempts).
 // Run: sh repro/run.sh bullmq-tenant-limit
 import { type ChildProcess, fork } from 'node:child_process';
@@ -53,6 +54,7 @@ const SIDES: readonly Side[] = [
     label: `BEFORE  INCR/DECR, DECR in ${releases.join('+')}`,
   })),
   { mode: MODE.after, releases: [], label: 'AFTER   GroupConcurrency' },
+  { mode: MODE.park, releases: [], label: 'PARK    GroupConcurrency + acquireOrPark' },
 ];
 const ROUND_TIMEOUT_MS = 90_000;
 /**
@@ -70,6 +72,10 @@ type RoundResult = {
   readonly counterAtEnd: string | null;
   /** BEFORE only: the round stopped making progress (the killed process's slots never came back). */
   readonly stuck: boolean;
+  /** Fetches per job (BullMQ `attemptsStarted`, averaged): every delay or park is one more fetch. */
+  readonly startsPerJob: number;
+  /** Jobs whose first admitted attempt started after that of a job created later than them. */
+  readonly outOfOrder: number;
 };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -117,8 +123,13 @@ async function runRound(redis: Redis, side: Side, round: number): Promise<RoundR
 
   // Kill the process that runs the victim job, while the job works: no finally, no failed event.
   let killed = false;
+  const firstStarts: number[] = [];
   for (const child of children) {
     child.on('message', (message: ToParent) => {
+      const index = Number(message.type === 'started' ? message.jobId.slice('job-'.length) : Number.NaN);
+      if (Number.isInteger(index) && !firstStarts.includes(index)) {
+        firstStarts.push(index);
+      }
       if (message.type !== 'started' || message.jobId !== VICTIM_JOB || killed) {
         return;
       }
@@ -161,7 +172,16 @@ async function runRound(redis: Redis, side: Side, round: number): Promise<RoundR
   }
   await Promise.all(children.map(stopWorker));
 
+  const jobs = await queue.getJobs(['completed', 'failed'], 0, -1);
+  let latest = -1;
+  let outOfOrder = 0;
+  for (const index of firstStarts) {
+    outOfOrder += index < latest ? 1 : 0;
+    latest = Math.max(latest, index);
+  }
   const result: RoundResult = {
+    startsPerJob: jobs.reduce((sum, job) => sum + job.attemptsStarted, 0) / Math.max(1, jobs.length),
+    outOfOrder,
     peak: Number((await redis.get(keys.peak)) ?? '0'),
     completed: counts.completed ?? 0,
     failedForGood: counts.failed ?? 0,
@@ -187,11 +207,14 @@ function describe(side: Side, round: number, result: RoundResult): string {
   // BEFORE only: how many of the stalled jobs had no INCR without a DECR when their process was killed
   // (fetched, but not admitted: at the limit, on their way to `delayed`); their DECR frees nothing.
   const nonHolders =
-    side.mode === MODE.after ? '' : ` (${event('stalled:no-slot')} of them had no slot to give back)`;
+    side.mode !== MODE.before ? '' : ` (${event('stalled:no-slot')} of them had no slot to give back)`;
   const stuck = result.stuck ? ` (stuck: no job finished for ${BEFORE_STALL_MS / 1000} s)` : '';
   const common = `peak ${result.peak} running (limit ${LIMIT}); failed attempts ${event('failed')}, stalled ${event('stalled')}${nonHolders}; ${result.completed}/${JOBS} completed${stuck}`;
-  if (side.mode === MODE.after) {
-    return `round ${round}  ${side.label}: ${common}`;
+  if (side.mode !== MODE.before) {
+    return (
+      `round ${round}  ${side.label}: ${common}; ${result.startsPerJob.toFixed(2)} starts per job, ` +
+      `${result.outOfOrder} of ${JOBS} started after a job created later`
+    );
   }
   const decr = side.releases.map((source) => `${source} ${event(`decr:${source}`)}`);
   // Every call is counted in the script that makes it, so these add up to the counter's final value.
@@ -230,14 +253,15 @@ async function main(): Promise<number> {
         peaks.get(side)?.push(result.peak);
         if (result.stuck) stuckRounds.set(side, (stuckRounds.get(side) ?? 0) + 1);
         console.log(describe(side, round, result));
-        if (side.mode !== MODE.after) {
+        if (side.mode === MODE.before) {
           const mismatch = unaccounted(side, result);
           if (mismatch !== 0) problems.push(`round ${round}: BEFORE counts miss ${mismatch} counter calls`);
           continue;
         }
-        if (result.peak > LIMIT) problems.push(`round ${round}: AFTER ran ${result.peak} at once`);
-        if (result.peak < LIMIT) problems.push(`round ${round}: AFTER never reached ${LIMIT}`);
-        if (result.completed !== JOBS) problems.push(`round ${round}: AFTER completed ${result.completed}`);
+        const name = side.mode === MODE.park ? 'PARK' : 'AFTER';
+        if (result.peak > LIMIT) problems.push(`round ${round}: ${name} ran ${result.peak} at once`);
+        if (result.peak < LIMIT) problems.push(`round ${round}: ${name} never reached ${LIMIT}`);
+        if (result.completed !== JOBS) problems.push(`round ${round}: ${name} completed ${result.completed}`);
         const failed = Number(result.events.failed ?? '0');
         if (FAILING && failed === 0) problems.push(`round ${round}: no attempt failed`);
         if (!FAILING && failed > 0)
@@ -253,7 +277,7 @@ async function main(): Promise<number> {
     const sidePeaks = peaks.get(side) ?? [];
     const exceeded = sidePeaks.filter((peak) => peak > LIMIT).length;
     const verdict =
-      side.mode === MODE.after
+      side.mode !== MODE.before
         ? ''
         : exceeded > 0
           ? `; exceeded the limit in ${exceeded} of ${ROUNDS} rounds`
@@ -271,7 +295,7 @@ async function main(): Promise<number> {
     console.log(`FAIL: ${problems.join('; ')}`);
     return 1;
   }
-  console.log(`OK: AFTER never ran more than ${LIMIT}`);
+  console.log(`OK: AFTER and PARK never ran more than ${LIMIT}`);
   return 0;
 }
 

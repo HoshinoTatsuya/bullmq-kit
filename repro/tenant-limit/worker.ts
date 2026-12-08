@@ -3,8 +3,8 @@
 // admitted attempt to the parent, which kills one process.
 
 import { readFileSync } from 'node:fs';
-import { GroupConcurrency } from '@hoshinotatsuya/bullmq-kit';
-import { acquireOrDelay } from '@hoshinotatsuya/bullmq-kit/bullmq';
+import { GroupConcurrency, LineSweeper } from '@hoshinotatsuya/bullmq-kit';
+import { acquireOrDelay, acquireOrPark, bullmqWaker } from '@hoshinotatsuya/bullmq-kit/bullmq';
 
 import { DelayedError, Job, Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
@@ -157,7 +157,33 @@ async function slotProcessor(job: Job<JobData>, token?: string): Promise<void> {
   }
 }
 
-const worker = new Worker<JobData>(queueName, mode === MODE.before ? plainProcessor : slotProcessor, {
+// PARK: GroupConcurrency with acquireOrPark: a job at the limit waits in the tenant's FIFO line and a release
+// hands the slot to the oldest one. The sweeper hands off what no release does (a killed holder's slot
+// after SLOT_TTL_MS). Nothing else releases the slot here either.
+const parking = new GroupConcurrency(redis, {
+  prefix: keys.slots,
+  line: { wake: bullmqWaker([queue]), promoteRetryMs: 1_000 },
+});
+const sweeper = mode === MODE.park ? new LineSweeper(parking, { everyMs: 500 }) : undefined;
+sweeper?.start();
+
+async function parkProcessor(job: Job<JobData>, token?: string): Promise<void> {
+  const holder = `${job.queueQualifiedName}:${job.id}`;
+  await acquireOrPark(job, token, {
+    slots: parking,
+    group: job.data.tenant,
+    holder,
+    slot: { limit: LIMIT, ttlMs: SLOT_TTL_MS },
+  });
+  try {
+    await work(job);
+  } finally {
+    await parking.release(job.data.tenant, holder);
+  }
+}
+
+const processors = { [MODE.before]: plainProcessor, [MODE.after]: slotProcessor, [MODE.park]: parkProcessor };
+const worker = new Worker<JobData>(queueName, processors[mode], {
   connection,
   concurrency: CONCURRENCY,
   lockDuration: LOCK_DURATION_MS,
@@ -202,6 +228,7 @@ process.on('message', (message: ToChild) => {
   if (message.type === 'stop') {
     void (async () => {
       await worker.close();
+      await sweeper?.stop();
       await Promise.all(pending);
       await queue.close();
       connection.disconnect();

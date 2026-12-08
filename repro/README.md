@@ -50,6 +50,7 @@ Real BullMQ 6 workers in three separate processes (BullMQ concurrency 4 each, so
   - `finally` + `stalled`: success and ordinary failure, plus the crash (the killed worker never reaches `finally`). This is what a careful hand-written limiter does.
   - `finally` + `failed` + `stalled` + `retry`: adds the Worker's `failed` event (it fires after every failed attempt, including the ones that will be retried) and a guard at the start of a retry ("a previous attempt may have died holding the slot"; the check is `attemptsMade > 0`, so it also fires when a retried job was postponed at the limit and comes back, which is why `retry` is sometimes more than the 6 failed attempts).
 - AFTER (`slotProcessor`): `acquireOrDelay` + `GroupConcurrency.acquireDetailed` with the job as the holder, and a `release` in `finally`, as in the main README. Nothing else releases: the killed process's slots expire after `ttlMs` (3 s), and a recovered job is the same holder, so it takes no second slot.
+- PARK (`parkProcessor`, since 0.12.0): `acquireOrPark` instead of `acquireOrDelay`, so a job at the limit waits in the tenant's FIFO line and a release hands the slot to the oldest one; a `release` in `finally` and a `LineSweeper` (every 500 ms) in each process. For both AFTER sides the round line also prints the fetches per job (BullMQ `attemptsStarted`, averaged) and how many jobs started their first admitted attempt after a job created later than them. The same checks apply to PARK as to AFTER.
 
 What is measured does not come from any limiter: each admitted attempt adds itself to a Redis set when it starts working and removes itself when it stops; attempts of the killed process are excluded from the moment just before it is killed (its pid is marked dead, then the signal is sent). The peak is the largest size of that set, computed atomically in Redis. For BEFORE the scripts also record which attempts have an `INCR` without a `DECR` yet: admitted and not yet past `finally`, or over the limit and not yet undone. When a job stalls, that says whether it had a slot to give back; the output counts the stalled jobs that had none, whose `DECR` frees a slot nobody held.
 
@@ -98,6 +99,31 @@ repro OK: counter-vs-holders bullmq-tenant-limit
 ```
 
 The counter went negative because more releases arrived than slots were ever taken. BEFORE peaks vary between runs and depend on when the worker dies (next section). The AFTER peak was 3 in every round of every run.
+
+### The parking side
+
+The run below added the PARK side (2026-12-08, the machine above). It ran on the host, not in the container: the container installs the repro's dependencies with `npm ci`, so the scripts ran from a scratch directory whose `node_modules` linked the repository's own BullMQ 6.7.7 and ioredis 6.1.1 and the `npm pack` tarball of this checkout, on Node.js 24.22.1 against `redis:8-alpine` (Redis 8.12.0) from `scripts/with-redis.sh`. The two AFTER sides of each round:
+
+```text
+round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.83 starts per job, 18 of 24 started after a job created later
+round 1  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.46 starts per job, 10 of 24 started after a job created later
+round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.42 starts per job, 18 of 24 started after a job created later
+round 2  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.54 starts per job, 8 of 24 started after a job created later
+round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.67 starts per job, 19 of 24 started after a job created later
+round 3  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.54 starts per job, 13 of 24 started after a job created later
+round 4  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.71 starts per job, 22 of 24 started after a job created later
+round 4  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.46 starts per job, 13 of 24 started after a job created later
+round 5  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.83 starts per job, 21 of 24 started after a job created later
+round 5  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.54 starts per job, 13 of 24 started after a job created later
+BullMQ workers: 3 processes x concurrency 4 (12 BullMQ slots before the kill, 8 after), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-2 is killed when that job starts its work
+BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 3, 6, 6, 5, 6 (limit 3); exceeded the limit in 4 of 5 rounds
+BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 8, 8, 8, 6, 8 (limit 3); exceeded the limit in 5 of 5 rounds
+AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
+PARK    GroupConcurrency + acquireOrPark: peak per round 3, 3, 3, 3, 3 (limit 3)
+OK: AFTER and PARK never ran more than 3
+```
+
+Both kept the limit in every round. With parking a job was fetched 2.46 to 2.54 times on average against 5.42 to 5.83 with `acquireOrDelay`, and 8 to 13 of 24 jobs started after a job created later, against 18 to 22. The order is not exact here because jobs reach the line in the order three processes fetch them, every 4th job fails once and re-enters at the tail, and the killed process's jobs come back through BullMQ's stalled check; the exact FIFO case is in `src/bullmq/acquire-or-park.redis.spec.ts`.
 
 ### The moment of the kill
 
