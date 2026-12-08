@@ -28,6 +28,7 @@ export { SlotLostError } from './group-concurrency/slot-lost.error';
 export { SlotLostDuringWorkError } from './group-concurrency/slot-lost-during-work.error';
 export type { SlotSubscriber } from './group-concurrency/slot-subscriber.type';
 export type { WaitForSlotOptions } from './group-concurrency/wait-for-slot-options.type';
+export type { WakeContext } from './group-concurrency/wake-context.type';
 export { WAKE_OUTCOME } from './group-concurrency/wake-outcome.constant';
 export type { WakeOutcome } from './group-concurrency/wake-outcome.type';
 export type { WithSlotResult } from './group-concurrency/with-slot-result.type';

@@ -8,4 +8,6 @@ export interface WakeableQueue {
   /** `<prefix>:<name>`, the same string a job carries as `queueQualifiedName`. */
   readonly qualifiedName: string;
   getJobState(jobId: string): Promise<string>;
+  /** A check of a woken job still waiting to be fetched asks it: a paused queue does not keep the job's place. */
+  isPaused(): Promise<boolean>;
 }

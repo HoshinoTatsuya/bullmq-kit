@@ -27,7 +27,8 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
   let prefix: string;
   let woken: string[];
   let events: Array<[string, LineEvent]>;
-  let answer: (ticket: string) => WakeOutcome | Promise<WakeOutcome>;
+  let answer: (ticket: string, confirmed: boolean) => WakeOutcome | Promise<WakeOutcome>;
+  let made: GroupConcurrency[];
 
   beforeAll(() => {
     redis = new Redis(url as string, { maxRetriesPerRequest: null });
@@ -40,15 +41,20 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     woken = [];
     events = [];
     answer = () => WAKE_OUTCOME.woken;
+    made = [];
+  });
+  afterEach(async () => {
+    // Wakes run in the background: none may outlive its test and write into the next one.
+    await Promise.all(made.map((slots) => slots.wakesSettled()));
   });
 
-  const make = (line: Partial<LineOptions> = {}) =>
-    new GroupConcurrency(redis, {
+  const make = (line: Partial<LineOptions> = {}) => {
+    const slots = new GroupConcurrency(redis, {
       prefix,
       line: {
-        wake: async (ticket) => {
+        wake: async (ticket, { confirmed }) => {
           woken.push(ticket);
-          return await answer(ticket);
+          return await answer(ticket, confirmed);
         },
         promoteRetryMs: MINUTE,
         claimWindowMs: 5 * MINUTE,
@@ -58,6 +64,9 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
         ...line,
       },
     });
+    made.push(slots);
+    return slots;
+  };
   const slot = { limit: 1, ttlMs: MINUTE };
   /** A refused claim enters the line; the park confirms the entry (as acquireOrPark does). */
   const park = async (
@@ -175,7 +184,7 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     expect(await slots.unpark('g', 'A')).toBe(false);
   });
 
-  it('R5: a woken entry has claimWindowMs to take its slot; an in-transit re-check does not extend it', async () => {
+  it('R5: a woken entry has claimWindowMs to take its slot; a check that finds it on its way renews the window, one that cannot confirm it does not', async () => {
     const slots = make({ promoteRetryMs: 200, claimWindowMs: 10_000 });
     answer = () => WAKE_OUTCOME.inTransit;
     await slots.claim('g', 'X', slot);
@@ -184,12 +193,24 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     // Parked: the safety delay plus the window.
     expect(parkedDeadline - (await redisNow())).toBeGreaterThan(MINUTE);
     await slots.release('g', 'X');
+    await slots.wakesSettled();
     const wokenDeadline = Number(await redis.zscore(`${prefix}~ld:g`, 'A'));
     expect(wokenDeadline - (await redisNow())).toBeLessThanOrEqual(10_000);
     await sleep(300);
     await slots.release('g', 'nobody');
+    await slots.wakesSettled();
     expect(woken).toEqual(['t-A', 't-A']);
-    expect(Number(await redis.zscore(`${prefix}~ld:g`, 'A'))).toBe(wokenDeadline);
+    expect(Number(await redis.zscore(`${prefix}~ld:g`, 'A'))).toBeGreaterThan(wokenDeadline);
+    // A waker that fails confirms nothing: the window is not renewed.
+    answer = () => {
+      throw new Error('queue unavailable');
+    };
+    const confirmedDeadline = Number(await redis.zscore(`${prefix}~ld:g`, 'A'));
+    await sleep(450);
+    await slots.release('g', 'nobody');
+    await slots.wakesSettled();
+    expect(woken).toHaveLength(3);
+    expect(Number(await redis.zscore(`${prefix}~ld:g`, 'A'))).toBe(confirmedDeadline);
   });
 
   it('an expired entry stops blocking: removed by the next call, and the entry behind it is admitted', async () => {
@@ -244,7 +265,7 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     // The release takes no limit: it uses the last one seen (3), so a third entry is entitled now.
     await slots.release('g', 'X');
     expect(woken).toEqual(['t-A', 't-B', 't-C']);
-    expect(await slots.sweepLines()).toEqual({ groups: 1, woke: 0, expired: 0 });
+    expect(await slots.sweepLines()).toEqual({ groups: 1, woke: 0, expired: 0, cycleDone: true });
   });
 
   it('limit 0 parks and never wakes; Infinity never refuses', async () => {
@@ -271,6 +292,7 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     await park(slots, 'A');
     await park(slots, 'B');
     await slots.release('g', 'X');
+    await slots.wakesSettled();
     expect(woken).toEqual(['t-A', 't-B']);
     expect(await lineOrder()).toEqual(['B']);
   });
@@ -281,7 +303,9 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     await slots.claim('g', 'X', slot);
     await park(slots, 'A');
     await slots.release('g', 'X');
+    await slots.wakesSettled();
     await slots.release('g', 'nobody');
+    await slots.wakesSettled();
     expect(woken).toEqual(['t-A', 't-A']);
     expect(await redis.hexists(`${prefix}~lm:g`, 'w:A')).toBe(0);
     expect(await lineOrder()).toEqual(['A']);
@@ -299,12 +323,15 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     await slots.claim('g', 'X', slot);
     await park(slots, 'A');
     await slots.release('g', 'X');
+    await slots.wakesSettled();
     expect(events).toContainEqual(['g', { kind: 'wake-failed', error: expect.any(Error) }]);
     failing = false;
     await slots.release('g', 'nobody');
+    await slots.wakesSettled();
     expect(woken).toEqual(['t-A']);
     await sleep(300);
     await slots.release('g', 'nobody');
+    await slots.wakesSettled();
     expect(woken).toEqual(['t-A', 't-A']);
     expect(events.filter(([, event]) => event.kind === 'wake')).toEqual([
       ['g', { kind: 'wake', outcome: 'woken' }],
@@ -317,6 +344,7 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     await slots.claim('g', 'X', slot);
     await park(slots, 'A');
     await slots.release('g', 'X');
+    await slots.wakesSettled();
     expect(events).toContainEqual(['g', { kind: 'wake-failed', error: expect.any(Error) }]);
     expect(await lineOrder()).toEqual(['A']);
   });
@@ -378,7 +406,8 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
       oldestAgeMs: expect.any(Number),
     });
     await slots.claim('g2', 'X', slot);
-    await park(slots, 'A', 1, MINUTE, 'g2');
+    // Another job (another ticket): one ticket waits in one line at a time.
+    await park(slots, 'Z', 1, MINUTE, 'g2');
     expect(await slots.lineSummary()).toEqual({
       groups: 2,
       sampled: 2,
@@ -393,18 +422,20 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
   it('withAcquiredSlot releases on success and on failure; without a slot the work does not start', async () => {
     const slots = make();
     await slots.claim('g', 'A', slot);
-    await expect(slots.withAcquiredSlot('g', 'A', MINUTE, async () => slots.count('g'))).resolves.toBe(1);
+    await expect(
+      slots.withAcquiredSlot('g', 'A', 'acquired', MINUTE, async () => slots.count('g')),
+    ).resolves.toBe(1);
     expect(await slots.count('g')).toBe(0);
     await slots.claim('g', 'B', slot);
     await expect(
-      slots.withAcquiredSlot('g', 'B', MINUTE, async () => {
+      slots.withAcquiredSlot('g', 'B', 'acquired', MINUTE, async () => {
         throw new Error('work failed');
       }),
     ).rejects.toThrow('work failed');
     expect(await slots.count('g')).toBe(0);
     let ran = false;
     await expect(
-      slots.withAcquiredSlot('g', 'C', MINUTE, async () => {
+      slots.withAcquiredSlot('g', 'C', 'acquired', MINUTE, async () => {
         ran = true;
       }),
     ).rejects.toBeInstanceOf(SlotLostError);
@@ -415,7 +446,7 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     const slots = make();
     await slots.claim('g', 'X', slot);
     await park(slots, 'A');
-    await slots.withAcquiredSlot('g', 'X', MINUTE, async () => undefined);
+    await slots.withAcquiredSlot('g', 'X', 'acquired', MINUTE, async () => undefined);
     expect(woken).toEqual(['t-A']);
   });
 

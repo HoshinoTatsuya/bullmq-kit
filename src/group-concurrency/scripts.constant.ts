@@ -16,6 +16,15 @@ local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local function prune(key)
   redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
 end
+-- Live parked entries of the group's line, by its deadlines key when one is given (a GroupConcurrency
+-- with \`line\`): a caller that is not in the line stands behind them, so the free slots go to the line
+-- first. No key — no line, 0.
+local function lineLoad(deadlines)
+  if not deadlines then
+    return 0
+  end
+  return redis.call('ZCOUNT', deadlines, '(' .. string.format('%.0f', now), '+inf')
+end
 local function expireByLatest(key)
   local latest = redis.call('ZRANGE', key, -1, -1, 'WITHSCORES')
   if latest[2] then
@@ -52,7 +61,8 @@ end
 
 export const GROUP_CONCURRENCY_SCRIPTS = {
   /**
-   * KEYS[1] — the group. ARGV: holder, TTL ms, cap (-1 — no cap).
+   * KEYS[1] — the group; KEYS[2] (optional) — the deadlines of its line: its live entries count
+   * against the cap. ARGV: holder, TTL ms, cap (-1 — no cap).
    * Reply `{code, retryAfterMs}`: code 1 — a new slot taken, 2 — the holder already
    * holds it (extended, no slot spent), 0 — cap reached; retryAfterMs
    * is meaningful only with 0 (-1 — will not free up by TTL), otherwise -1.
@@ -67,7 +77,7 @@ if redis.call('ZSCORE', key, ARGV[1]) then
   return {2, -1}
 end
 local limit = tonumber(ARGV[3])
-if limit >= 0 and redis.call('ZCARD', key) >= limit then
+if limit >= 0 and redis.call('ZCARD', key) + lineLoad(KEYS[2]) >= limit then
   return {0, retryAfter(key, limit)}
 end
 redis.call('ZADD', key, deadline, ARGV[1])
@@ -75,8 +85,8 @@ expireByLatest(key)
 return {1, -1}
 `,
   /**
-   * KEYS[1] — the group. ARGV: holder, TTL ms, cap (-1 — no cap).
-   * Like `acquire`, but does not touch a slot the holder ALREADY holds: the reservation is
+   * KEYS[1] — the group; KEYS[2] (optional) — the deadlines of its line, as for `acquire`. ARGV:
+   * holder, TTL ms, cap (-1 — no cap). Like `acquire`, but does not touch a slot the holder ALREADY holds: the reservation is
    * shorter than the working TTL, and extending with it would shorten the slot of work in progress.
    * Reply as for `acquire` (2 — already held, TTL unchanged).
    */
@@ -87,7 +97,7 @@ if redis.call('ZSCORE', key, ARGV[1]) then
   return {2, -1}
 end
 local limit = tonumber(ARGV[3])
-if limit >= 0 and redis.call('ZCARD', key) >= limit then
+if limit >= 0 and redis.call('ZCARD', key) + lineLoad(KEYS[2]) >= limit then
   return {0, retryAfter(key, limit)}
 end
 redis.call('ZADD', key, now + tonumber(ARGV[2]), ARGV[1])
@@ -95,8 +105,8 @@ expireByLatest(key)
 return {1, -1}
 `,
   /**
-   * KEYS — groups (≥ 1). ARGV: holder, TTL ms, caps per group in the same
-   * order (-1 — no cap). All or nothing: ALL groups are checked first,
+   * KEYS — groups (n ≥ 1), optionally followed by the n deadline keys of their lines (as for
+   * `acquire`). ARGV: holder, TTL ms, caps per group in the same order (-1 — no cap). All or nothing: ALL groups are checked first,
    * and only if none has hit its cap is the slot taken (or
    * extended) in all of them. On a refusal nothing changes — not even the TTL of slots
    * the holder already holds.
@@ -112,12 +122,19 @@ local codes = {}
 local blocked = false
 local wait = 0
 local closed = false
-for i, key in ipairs(KEYS) do
+local n = #ARGV - 2
+local lined = #KEYS == 2 * n
+for i = 1, n do
+  local key = KEYS[i]
   prune(key)
   local limit = tonumber(ARGV[2 + i])
+  local deadlines = nil
+  if lined then
+    deadlines = KEYS[n + i]
+  end
   if redis.call('ZSCORE', key, holder) then
     codes[i] = 2
-  elseif limit >= 0 and redis.call('ZCARD', key) >= limit then
+  elseif limit >= 0 and redis.call('ZCARD', key) + lineLoad(deadlines) >= limit then
     codes[i] = 0
     blocked = true
     local after = retryAfter(key, limit)
@@ -136,9 +153,9 @@ if blocked then
   end
   return {0, wait, codes}
 end
-for _, key in ipairs(KEYS) do
-  redis.call('ZADD', key, deadline, holder)
-  expireByLatest(key)
+for i = 1, n do
+  redis.call('ZADD', KEYS[i], deadline, holder)
+  expireByLatest(KEYS[i])
 end
 return {1, -1, codes}
 `,
@@ -159,7 +176,8 @@ return 1
 `,
   /**
    * Acquire with a wait queue. KEYS: the group, the waiter queue (ZSET, score —
-   * arrival time), waiter registration deadlines (ZSET, score — deadline).
+   * arrival time), waiter registration deadlines (ZSET, score — deadline), optionally the deadlines
+   * of the group's line (its live entries go first, as for `acquire`).
    * ARGV: holder, slot TTL ms, cap (-1 — no cap), waiter registration
    * TTL ms, the group channel.
    *
@@ -196,15 +214,16 @@ redis.call('ZADD', queue, 'NX', now, holder)
 redis.call('ZADD', deadlines, now + tonumber(ARGV[4]), holder)
 local rank = redis.call('ZRANK', queue, holder)
 local free = rank + 1
+local load = lineLoad(KEYS[4])
 if limit >= 0 then
-  free = limit - redis.call('ZCARD', key)
+  free = limit - redis.call('ZCARD', key) - load
 end
 if rank < free then
   redis.call('ZADD', key, deadline, holder)
   expireByLatest(key)
   leave()
   if limit >= 0 then
-    local remaining = limit - redis.call('ZCARD', key)
+    local remaining = limit - redis.call('ZCARD', key) - load
     if remaining > 0 then
       for _, waiter in ipairs(redis.call('ZRANGE', queue, 0, remaining - 1)) do
         redis.call('PUBLISH', ARGV[5], waiter)

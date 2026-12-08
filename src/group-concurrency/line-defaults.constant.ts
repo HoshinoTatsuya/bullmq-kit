@@ -12,24 +12,41 @@ import { deepFreeze } from '../deep-freeze';
 export const LINE_DEFAULTS = {
   /** BullMQ delay of a parked job: it wakes by itself after this if nothing woke it. */
   SAFETY_DELAY_MS: 600_000,
-  /** A woken entry that has not taken its slot is woken again after this long. */
+  /**
+   * A woken entry that has not taken its slot is woken again after this long; once a wake has moved the
+   * job, it is checked after this long, then at doubling intervals up to `claimWindowMs / 2`. Also the
+   * deadline of one wake: a waker that has not answered by then is reported as failed.
+   */
   PROMOTE_RETRY_MS: 5_000,
-  /** Time a woken entry has to take its slot before it loses its place in the line. */
+  /**
+   * Time a woken entry has to take its slot while nothing confirms its job is on its way. Every check
+   * that finds the job waiting, prioritized or active renews it; a job that is gone, or delayed by
+   * something other than its line, is not renewed.
+   */
   CLAIM_WINDOW_MS: 300_000,
-  /** `LineSweeper`: one pass this often. */
+  /** `LineSweeper`: one pass (a whole cycle over the index) this often. */
   SWEEP_EVERY_MS: 5_000,
-  /** `LineSweeper` / `sweepLines`: groups read from the index per pass (`ZSCAN … COUNT`). */
+  /** `sweepLines`: groups read from the index per call (`ZSCAN … COUNT`); a sweeper pass makes as many calls as a cycle needs. */
   SWEEP_MAX_GROUPS: 100,
+  /** `LineSweeper`: calls per pass at most, a bound against an index that grows faster than a pass reads it. */
+  SWEEP_MAX_CALLS_PER_PASS: 10_000,
   /** Groups per sweep script: 4 keys each, so one script declares at most 4 × 25 + 1 keys. */
   SWEEP_GROUPS_PER_SCRIPT: 25,
   /** `lineSummary`: groups read per call. */
   SUMMARY_MAX_GROUPS: 1_000,
   /**
    * Expired entries removed per script call. A burst of entries that expire together (a dead fleet) is
-   * removed over several calls instead of one long script; an expired entry that is still in the line
-   * meanwhile can be woken once, and its wake finds the job in transit or gone.
+   * removed over several calls instead of one long script: a call that removed a full batch is followed
+   * at once by sweeps of that group until the rest is removed, and an expired entry is never woken.
    */
   PRUNE_BATCH: 500,
+  /** `LineSweeper`/the follow-up of a full prune batch: sweeps of one group in a row at most. */
+  PRUNE_FOLLOW_UPS: 100,
+  /**
+   * Index members and ticket records whose deadline passed, removed by every line script (amortized
+   * cleanup that does not depend on a sweeper running).
+   */
+  PREFIX_PRUNE_BATCH: 100,
   /** Entries one script may wake at once (a limit raised to `Infinity` under a long line). */
   WAKE_BATCH: 1_000,
 } as const;

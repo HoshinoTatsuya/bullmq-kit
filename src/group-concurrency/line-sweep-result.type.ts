@@ -6,4 +6,6 @@ export interface LineSweepResult {
   readonly woke: number;
   /** Expired entries removed by this pass. */
   readonly expired: number;
+  /** The index cursor wrapped: every group present since the cycle began has been visited. */
+  readonly cycleDone: boolean;
 }

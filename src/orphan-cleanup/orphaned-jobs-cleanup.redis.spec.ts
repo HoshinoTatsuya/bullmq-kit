@@ -1007,33 +1007,52 @@ describeRedis('OrphanedJobsCleanup on BullMQ [needs REDIS_TEST_URL]', () => {
   /**
    * Check order in the script: sorted sets and sets before lists.
    * A job of a huge `completed` outside the snapshot is a candidate; with the reverse order
-   * each would pay an LPOS over the whole `wait`. Measured by the server's LPOS call counter
-   * (`INFO commandstats` also counts commands from scripts). The orphan next to it is the
-   * control that the counter sees LPOS from the script: it walks the lists, the job
-   * from `completed` does not.
+   * each would pay an LPOS over the whole `wait`. Measured with MONITOR (it shows the commands a
+   * script runs), counting only LPOS on this queue's keys: the server-wide counter of
+   * `INFO commandstats` also counts the LPOS of BullMQ in a spec running in parallel. The orphan
+   * next to it is the control that the count sees LPOS from the script: it walks the lists, the
+   * job from `completed` does not.
    */
   it('a job from a sorted set outside the snapshot is found by ZSCORE without walking the lists', async () => {
     await redis.lpush(`${prefix()}:wait`, ...Array.from({ length: 20 }, (_, i) => `foreign-${i}`));
     await orphan('done1');
     await redis.zadd(`${prefix()}:completed`, Date.now(), 'done1');
     await orphan('lost');
-    const lposCalls = async (): Promise<number> => {
-      const stats = await redis.info('commandstats');
-      return Number(/cmdstat_lpos:calls=(\d+)/.exec(stats)?.[1] ?? 0);
-    };
-    const before = await lposCalls();
+    const monitor = await redis.monitor();
+    const lpos: string[] = [];
+    const marker = `monitor-end-${prefix()}`;
+    let seenMarker: () => void = () => undefined;
+    const ended = new Promise<void>((resolve) => {
+      seenMarker = resolve;
+    });
+    monitor.on('monitor', (_time: string, args: string[]) => {
+      const [command, key] = args.map(String);
+      if (command?.toLowerCase() === 'lpos' && key?.startsWith(`${prefix()}:`)) {
+        lpos.push(key);
+      } else if (command?.toLowerCase() === 'echo' && key === marker) {
+        seenMarker();
+      }
+    });
 
-    const report = await new OrphanedJobsCleanup(redis, {
-      queuePrefixes: [prefix()],
-      maxSnapshotZsetSize: 0,
-    }).run();
+    let report: Awaited<ReturnType<OrphanedJobsCleanup['run']>>;
+    try {
+      report = await new OrphanedJobsCleanup(redis, {
+        queuePrefixes: [prefix()],
+        maxSnapshotZsetSize: 0,
+      }).run();
+      // Everything the run sent reaches MONITOR before the marker sent after it.
+      await redis.echo(marker);
+      await ended;
+    } finally {
+      monitor.disconnect();
+    }
 
     // Fixture control: completed really did not get into the snapshot.
     expect(report.unsnapshottedIndexes).toContain(`${prefix()}:completed`);
     expect(report.kept.alive).toBe(1);
     expect(report.deleted).toBe(1);
     // One LPOS — the orphan's over `wait` (active and paused do not exist); none for done1.
-    expect((await lposCalls()) - before).toBe(1);
+    expect(lpos).toEqual([`${prefix()}:wait`]);
     await expect(redis.type(`${prefix()}:done1`)).resolves.toBe('hash');
   });
 

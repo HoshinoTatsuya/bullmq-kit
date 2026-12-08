@@ -138,9 +138,13 @@ export class GroupConcurrency {
   }
 
   /**
-   * Work in a slot that was ALREADY taken (by `claim` or `acquireOrPark`): renew it every `ttlMs / 3`,
-   * abort the work's signal on loss, release in `finally` — on success, on failure and on loss.
-   * `withSlot` after `acquireOrPark` would answer `held` and, by design, NOT release.
+   * Work in a slot that was ALREADY taken (by `claim` or `acquireOrPark`), passing the outcome of that
+   * take: renew it every `ttlMs / 3`, abort the work's signal on loss, and release in `finally` — on
+   * success, on failure and on loss — only if the take answered `acquired`. On `held` the slot was already
+   * this holder's before the take (another run of the same job: BullMQ handed a stalled job to a second
+   * worker while the first still works); as in `withSlot`, it is renewed but not released, because
+   * releasing would give away the other run's slot. The one who acquired it releases it, or it expires by
+   * TTL.
    *
    * The lease starts with a renewal, so it counts from a confirmed moment rather than from the earlier
    * claim (one more script per job); if that renewal finds no slot (it expired, `clear`), the work does not
@@ -150,9 +154,15 @@ export class GroupConcurrency {
   public async withAcquiredSlot<T>(
     group: string,
     holder: string,
+    taken: AcquireOutcome,
     ttlMs: number,
     work: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
+    if (taken !== ACQUIRE_OUTCOME.acquired && taken !== ACQUIRE_OUTCOME.held) {
+      throw new Error(
+        `withAcquiredSlot: the take answered ${String(taken)} — there is no slot to work in (pass the outcome of claim/acquireOrPark)`,
+      );
+    }
     const sentAt = SlotLease.now();
     if (!(await this.heartbeat(group, holder, ttlMs))) {
       throw new SlotLostError(
@@ -161,7 +171,17 @@ export class GroupConcurrency {
         'there is no slot to work in (expired or removed before the work)',
       );
     }
-    return await this._runLeased(group, holder, ttlMs, sentAt, work, true);
+    return await this._runLeased(group, holder, ttlMs, sentAt, work, taken === ACQUIRE_OUTCOME.acquired);
+  }
+
+  /**
+   * Resolves when the wakes this instance started (and their follow-up scripts) have settled. Wakes run in
+   * the background so that a waker that hangs never holds a claim, park or release; call this before
+   * closing the connections the waker uses (a shutdown) or before reading what the wakes did (a test).
+   * Every wake is bounded by `promoteRetryMs`. Without `line` it resolves at once.
+   */
+  public async wakesSettled(): Promise<void> {
+    await this._line?.handOff.settled();
   }
 
   /**
@@ -213,11 +233,14 @@ export class GroupConcurrency {
       throw new Error('acquireMany: a group is repeated — its slot would be counted twice');
     }
     const limits = groups.map(({ limit }) => GroupConcurrency._limitArg(limit));
+    // With `line` the groups' line deadlines follow: their parked entries go first.
+    const lineKeys = this._line === undefined ? [] : groups.map(({ group }) => this._lineKeys(group)[5]);
     const reply = await LuaScript.run(
       this._redis,
       GROUP_CONCURRENCY_SCRIPTS.acquireMany,
-      keys.length,
+      keys.length + lineKeys.length,
       ...keys,
+      ...lineKeys,
       GroupConcurrency._holder(holder),
       GroupConcurrency._ttl(ttlMs),
       ...limits,
@@ -274,7 +297,7 @@ export class GroupConcurrency {
       const reply = await LuaScript.run(
         this._redis,
         LINE_SCRIPTS.releaseHandOff,
-        7,
+        9,
         ...this._lineKeys(group),
         this._queueKey(group),
         this._queueDeadlineKey(group),
@@ -285,7 +308,7 @@ export class GroupConcurrency {
         group,
       );
       const [removed, woke] = this._lineReply(group, reply, 3);
-      await line.handOff.wakeAll(group, woke);
+      line.handOff.dispatch(group, woke);
       return Number(removed) === 1;
     }
     const reply = await LuaScript.run(
@@ -373,7 +396,7 @@ export class GroupConcurrency {
     const reply = await LuaScript.run(
       this._redis,
       LINE_SCRIPTS.claim,
-      5,
+      7,
       ...this._lineKeys(group),
       GroupConcurrency._holder(holder),
       GroupConcurrency._ttl(slot.ttlMs),
@@ -384,13 +407,16 @@ export class GroupConcurrency {
       entry?.ticket ?? '',
       entry === undefined ? 0 : GroupConcurrency._ttl(entry.safetyDelayMs) + line.windowMs,
     );
-    const [code, after, position, seq, woke] = this._lineReply(group, reply, 6);
+    const [code, after, position, seq, other, woke] = this._lineReply(group, reply, 7);
     const outcome = GroupConcurrency._outcome(code);
     this._notify(group, outcome);
     if (seq !== '') {
       line.handOff.emit(group, { kind: 'parked', position: Number(position) });
     }
-    await line.handOff.wakeAll(group, woke);
+    line.handOff.dispatch(group, woke);
+    if (entry !== undefined && typeof other === 'string' && other !== '') {
+      await this._elsewhere(group, other, entry.ticket, outcome === ACQUIRE_OUTCOME.limit);
+    }
     return outcome === ACQUIRE_OUTCOME.limit
       ? {
           outcome,
@@ -425,7 +451,7 @@ export class GroupConcurrency {
     const keys = this._lineKeys(group);
     let reply: unknown;
     try {
-      reply = await LuaScript.run(this._redis, LINE_SCRIPTS.park, 5, ...keys, ...args);
+      reply = await LuaScript.run(this._redis, LINE_SCRIPTS.park, 7, ...keys, ...args);
     } catch (error) {
       line.handOff.emit(group, { kind: 'park-failed', error });
       throw error;
@@ -433,7 +459,7 @@ export class GroupConcurrency {
     const [position, woke] = this._lineReply(group, reply, 3);
     return {
       position: Number(position) < 0 ? null : Number(position),
-      woke: await line.handOff.wakeAll(group, woke),
+      woke: line.handOff.dispatch(group, woke),
     };
   }
 
@@ -445,7 +471,7 @@ export class GroupConcurrency {
     const line = this._requireLine('unpark');
     const reply = await this._unparkScript(group, holder, seq === undefined ? '' : String(seq));
     const [removed, woke] = this._lineReply(group, reply, 3);
-    await line.handOff.wakeAll(group, woke);
+    line.handOff.dispatch(group, woke);
     return Number(removed) === 1;
   }
 
@@ -490,10 +516,11 @@ export class GroupConcurrency {
   }
 
   /**
-   * One sweep pass: up to about `maxGroups` groups of the line index (a ZSCAN cursor kept in this
-   * instance, so repeated passes cycle through all groups), each pruned and handed off by its last
-   * limit. Heals what no release woke: a slot freed by expiry or `clear`, a raised limit, a process that
-   * died between its script and its wake. `LineSweeper` runs it on a timer.
+   * One sweep call: up to about `maxGroups` groups of the line index (a ZSCAN cursor kept in this
+   * instance, so repeated calls cycle through all groups; `cycleDone` says the cursor wrapped), each
+   * pruned and handed off by its last limit, with the due checks of woken entries. Heals what no release
+   * woke: a slot freed by expiry or `clear`, a raised limit, a process that died between its script and
+   * its wake. `LineSweeper` makes as many calls per pass as a whole cycle needs.
    */
   public async sweepLines({
     maxGroups = LINE_DEFAULTS.SWEEP_MAX_GROUPS,
@@ -504,7 +531,15 @@ export class GroupConcurrency {
     GroupConcurrency._positive('maxGroups', maxGroups);
     const page = await this._indexPage(this._sweepCursor, maxGroups);
     this._sweepCursor = page.next;
-    const groups = [...new Set(page.names)];
+    const { woke, expired } = await this._sweep([...new Set(page.names)], line);
+    return { groups: new Set(page.names).size, woke, expired, cycleDone: page.next === '0' };
+  }
+
+  /** Sweep these groups: prune, hand off by the last limit, wait for the wakes (each bounded). */
+  private async _sweep(
+    groups: readonly string[],
+    line: { readonly retryMs: number; readonly windowMs: number; readonly handOff: LineHandOff },
+  ): Promise<{ woke: number; expired: number }> {
     let woke = 0;
     let expired = 0;
     for (let start = 0; start < groups.length; start += LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT) {
@@ -512,9 +547,9 @@ export class GroupConcurrency {
       const reply = await LuaScript.run(
         this._redis,
         LINE_SCRIPTS.sweep,
-        1 + batch.length * 4,
-        this._lineIndexKey(),
-        ...batch.flatMap((group) => this._lineKeys(group).slice(1)),
+        3 + batch.length * 4,
+        ...this._prefixKeys(),
+        ...batch.flatMap((group) => this._lineKeys(group).slice(3)),
         line.retryMs,
         line.windowMs,
         ...batch,
@@ -533,7 +568,71 @@ export class GroupConcurrency {
         woke += woken;
       }
     }
-    return { groups: groups.length, woke, expired };
+    return { woke, expired };
+  }
+
+  /**
+   * A job's ticket had an entry in group `other` when it claimed in `group`. Refused here (it enters this
+   * line), the other entry is removed: a job waits in one line at a time, and an entry left in the old
+   * group (the group came from data that changed) would keep promoting a job parked here. Admitted here,
+   * the other entry is marked `away`: kept for `promoteRetryMs` (a job taking several groups in a row
+   * claims that one next), never renewed, so it does not reserve a slot while the job runs here.
+   */
+  private async _elsewhere(group: string, other: string, ticket: string, refused: boolean): Promise<void> {
+    const line = this._requireLine('claim');
+    try {
+      if (refused) {
+        const reply = await LuaScript.run(
+          this._redis,
+          LINE_SCRIPTS.leave,
+          7,
+          ...this._lineKeys(other),
+          ticket,
+          line.retryMs,
+          line.windowMs,
+          other,
+        );
+        const [removed, woke] = this._lineReply(other, reply, 3);
+        if (Number(removed) === 1) {
+          line.handOff.emit(group, { kind: 'moved', from: other });
+        }
+        line.handOff.dispatch(other, woke);
+      } else {
+        const reply = await LuaScript.run(
+          this._redis,
+          LINE_SCRIPTS.away,
+          7,
+          ...this._lineKeys(other),
+          ticket,
+          line.retryMs,
+          other,
+        );
+        if (!Array.isArray(reply) || reply.length !== 2) {
+          throw new Error(`unexpected reply from the line away script: ${String(reply)}`);
+        }
+        const expired = Number(reply[1]);
+        if (expired > 0) {
+          this._reportExpired(other, expired);
+        }
+      }
+    } catch (error) {
+      // The other group's entry expires by its deadline; this claim's answer stands.
+      line.handOff.emit(group, { kind: 'wake-failed', error });
+    }
+  }
+
+  /**
+   * Sweeps of one group in a row after a script removed a full batch of expired entries: until the rest is
+   * removed, a rank in that line still counts them, and the hand-off is due once they are gone.
+   */
+  private async _drain(group: string): Promise<void> {
+    const line = this._requireLine('sweepLines');
+    for (let round = 0; round < LINE_DEFAULTS.PRUNE_FOLLOW_UPS; round += 1) {
+      const { expired } = await this._sweep([group], line);
+      if (expired < LINE_DEFAULTS.PRUNE_BATCH) {
+        return;
+      }
+    }
   }
 
   private _resolveLine(options: LineOptions): {
@@ -556,13 +655,25 @@ export class GroupConcurrency {
       // A woken entry would lose its place before anyone woke it a second time.
       throw new Error(`line.claimWindowMs (${windowMs}) is less than line.promoteRetryMs (${retryMs})`);
     }
-    const handOff = new LineHandOff(
-      options,
-      (group, holder, seq) =>
+    const handOff = new LineHandOff(options, retryMs, {
+      unpark: (group, holder, seq) =>
         this._unparkScript(group, holder, seq).then((reply) => this._lineReply(group, reply, 3)[1]),
-      (group, holder) =>
-        LuaScript.run(this._redis, LINE_SCRIPTS.unstamp, 1, this._lineMetaKey(group), holder),
-    );
+      unstamp: (group, holder, stamp) =>
+        LuaScript.run(this._redis, LINE_SCRIPTS.unstamp, 1, this._lineMetaKey(group), holder, stamp),
+      transit: (group, holder, seq, stamp) =>
+        LuaScript.run(
+          this._redis,
+          LINE_SCRIPTS.transit,
+          7,
+          ...this._lineKeys(group),
+          holder,
+          seq,
+          stamp,
+          retryMs,
+          windowMs,
+          group,
+        ),
+    });
     return { retryMs, windowMs, handOff };
   }
 
@@ -582,7 +693,7 @@ export class GroupConcurrency {
     return await LuaScript.run(
       this._redis,
       LINE_SCRIPTS.unpark,
-      5,
+      7,
       ...this._lineKeys(group),
       GroupConcurrency._holder(holder),
       seq,
@@ -603,9 +714,21 @@ export class GroupConcurrency {
     }
     const expired = Number(reply[length - 2]);
     if (expired > 0) {
-      this._line?.handOff.emit(group, { kind: 'expired', count: expired });
+      this._reportExpired(group, expired);
     }
     return [...reply.slice(0, length - 2), reply[length - 1]];
+  }
+
+  /** Report removed expired entries; a full batch means more are left, and the group is drained. */
+  private _reportExpired(group: string, expired: number): void {
+    const line = this._line;
+    if (line === undefined) {
+      return;
+    }
+    line.handOff.emit(group, { kind: 'expired', count: expired });
+    if (expired >= LINE_DEFAULTS.PRUNE_BATCH) {
+      line.handOff.track(this._drain(group));
+    }
   }
 
   /** One group's part of a sweep reply: `{expired, woke}`. */
@@ -615,6 +738,7 @@ export class GroupConcurrency {
     }
     const expired = Number(part[0]);
     if (expired > 0) {
+      // A full batch is reported only: the caller (a sweep, `_drain`) comes back for the rest itself.
       this._line?.handOff.emit(group, { kind: 'expired', count: expired });
     }
     return [expired, part[1]];
@@ -627,8 +751,8 @@ export class GroupConcurrency {
     const reply = await LuaScript.run(
       this._redis,
       LINE_SCRIPTS.indexPage,
-      1,
-      this._lineIndexKey(),
+      3,
+      ...this._prefixKeys(),
       cursor,
       count,
     );
@@ -645,9 +769,9 @@ export class GroupConcurrency {
       const reply = await LuaScript.run(
         this._redis,
         LINE_SCRIPTS.snapshot,
-        1 + batch.length * 4,
-        this._lineIndexKey(),
-        ...batch.flatMap((group) => this._lineKeys(group).slice(1)),
+        3 + batch.length * 4,
+        ...this._prefixKeys(),
+        ...batch.flatMap((group) => this._lineKeys(group).slice(3)),
         ...batch,
       );
       if (!Array.isArray(reply) || reply.length !== batch.length) {
@@ -716,14 +840,14 @@ export class GroupConcurrency {
   }
 
   /**
-   * The keys of a group's line script: the line index of the prefix, the holders, the line, the entry
-   * deadlines, the line metadata. `~l`, `~ld`, `~lm` and `~lidx` after the prefix: no group collides with
-   * them, and the prefix hash tag puts them in the group's slot.
+   * The keys of a group's line script: the prefix keys (`_prefixKeys`), the holders, the line, the entry
+   * deadlines, the line metadata. `~l`, `~ld`, `~lm`, `~lidx`, `~lt`, `~ltd` after the prefix: no group
+   * collides with them, and the prefix hash tag puts them in the group's slot.
    */
-  private _lineKeys(group: string): [string, string, string, string, string] {
+  private _lineKeys(group: string): [string, string, string, string, string, string, string] {
     const name = this._key(group).slice(this._options.prefix.length + 1);
     return [
-      this._lineIndexKey(),
+      ...this._prefixKeys(),
       this._key(group),
       `${this._options.prefix}~l:${name}`,
       `${this._options.prefix}~ld:${name}`,
@@ -735,17 +859,22 @@ export class GroupConcurrency {
     return `${this._options.prefix}~lm:${this._key(group).slice(this._options.prefix.length + 1)}`;
   }
 
-  private _lineIndexKey(): string {
-    return `${this._options.prefix}~lidx`;
+  /** The line index, the ticket map (ticket → group of its entry), the ticket deadlines. */
+  private _prefixKeys(): [string, string, string] {
+    const prefix = this._options.prefix;
+    return [`${prefix}~lidx`, `${prefix}~lt`, `${prefix}~ltd`];
   }
 
   private async _take(script: string, group: string, holder: string, slot: Slot): Promise<AcquireResult> {
     const limitArg = GroupConcurrency._limitArg(slot.limit);
+    // With `line` the group's line deadlines are passed: a caller outside the line stands behind it.
+    const lineKeys = this._line === undefined ? [] : [this._lineKeys(group)[5]];
     const reply = await LuaScript.run(
       this._redis,
       script,
-      1,
+      1 + lineKeys.length,
       this._key(group),
+      ...lineKeys,
       GroupConcurrency._holder(holder),
       GroupConcurrency._ttl(slot.ttlMs),
       limitArg,
@@ -821,6 +950,7 @@ export class GroupConcurrency {
       return { sentAt: SlotLease.now(), result: { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs: null } };
     }
     const keys = [this._key(group), this._queueKey(group), this._queueDeadlineKey(group)] as const;
+    const lineKeys = this._line === undefined ? [] : [this._lineKeys(group)[5]];
     const name = GroupConcurrency._holder(holder);
     const args = [
       name,
@@ -846,8 +976,9 @@ export class GroupConcurrency {
         const reply = await LuaScript.run(
           this._redis,
           GROUP_CONCURRENCY_SCRIPTS.acquireQueued,
-          3,
+          3 + lineKeys.length,
           ...keys,
+          ...lineKeys,
           ...args,
         );
         if (!Array.isArray(reply) || reply.length !== 3) {

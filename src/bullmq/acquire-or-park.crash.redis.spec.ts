@@ -67,6 +67,7 @@ describeRedis('acquireOrPark: a worker killed at each fault point [needs REDIS_T
         connection: { host: hostname, port: Number(port), maxRetriesPerRequest: null },
       });
       const children: ChildProcess[] = [];
+      let startTimer: NodeJS.Timeout | undefined;
       try {
         for (let index = 0; index < 3; index += 1) {
           const child = fork(CHILD, [], {
@@ -93,8 +94,20 @@ describeRedis('acquireOrPark: a worker killed at each fault point [needs REDIS_T
           const [message] = (await once(child, 'message')) as [{ type: string }];
           expect(message.type).toBe('ready');
         }
-        const [victim] = children as [ChildProcess];
+        const [victim, ...others] = children as [ChildProcess, ...ChildProcess[]];
         const victimExit = once(victim, 'exit');
+        // The others start when the victim is dead (or after 15 s, so that a victim that never reached its
+        // point still fails the assertion below instead of hanging the case).
+        const startOthers = () => {
+          clearTimeout(startTimer);
+          for (const other of others) {
+            if (other.connected) {
+              other.send({ type: 'start' });
+            }
+          }
+        };
+        startTimer = setTimeout(startOthers, 15_000);
+        void victimExit.then(startOthers);
         await queue.addBulk(Array.from({ length: JOBS }, (_, index) => ({ name: 'w', data: { index } })));
         if (point === 'shutdown') {
           for (let poll = 0; poll < 200 && (await redis.zcard(`${prefix}~l:g`)) < 3; poll += 1) {
@@ -148,6 +161,7 @@ describeRedis('acquireOrPark: a worker killed at each fault point [needs REDIS_T
         });
         expect(await redis.zcard(`${prefix}~l:g`)).toBe(0);
       } finally {
+        clearTimeout(startTimer);
         await Promise.all(
           children.map(async (child) => {
             if (child.exitCode !== null || child.signalCode !== null) {

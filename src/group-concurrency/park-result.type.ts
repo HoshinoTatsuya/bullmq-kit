@@ -5,6 +5,9 @@ export interface ParkResult {
    * job was woken and admitted elsewhere in the meantime, or the entry was removed.
    */
   readonly position: number | null;
-  /** Entries this call woke (the caller's own entry included, if a slot was free for it). */
+  /**
+   * Entries this call handed to the waker (the caller's own entry included, if a slot was free for it).
+   * The wakes run in the background: `wakesSettled()` waits for them.
+   */
   readonly woke: number;
 }

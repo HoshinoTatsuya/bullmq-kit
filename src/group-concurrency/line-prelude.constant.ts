@@ -3,9 +3,11 @@ import { PRELUDE } from './scripts.constant';
 
 /**
  * The shared Lua of the parking scripts, after the group prelude (`now`, `prune`, `expireByLatest`,
- * `retryAfter`). KEYS[1] is always the line index of the prefix; every group then takes four keys in a
- * row: its holders, its line (score = sequence), the entry deadlines (score = Redis time), the line
- * metadata (`t:<holder>` ticket, `w:<holder>` last wake, `__seq`, `__limit`). Every key comes from
+ * `retryAfter`). KEYS[1..3] are the prefix-wide keys: the line index (score — the latest deadline of a
+ * group's line), the ticket map (hash, ticket → the group whose line holds it) and the ticket deadlines
+ * (score — the deadline of that entry). Every group then takes four keys in a row: its holders, its line
+ * (score = sequence), the entry deadlines (score = Redis time), the line metadata (`t:<holder>` ticket,
+ * `k:<ticket>` holder, `w:<holder>` wake stamp, `__seq`, `__limit`, `__gen`). Every key comes from
  * `KEYS`: the scripts build no key names, so they work on Redis Cluster (one slot through the prefix
  * hash tag) and on servers that refuse undeclared keys.
  *
@@ -13,15 +15,23 @@ import { PRELUDE } from './scripts.constant';
  *   increasing after the metadata key expired with an empty line, so an `unpark` guarded by an old
  *   sequence can never match a newer entry of the same holder. It also dates the entry: the head's age
  *   is `now − seq / 1000`. Exact in a double until the year 2255.
- * - `handOff` is the only place that decides who is woken: the first `free` entries of the line
- *   (`free = limit − live holders`), each at most once per `retryMs` (the `w:` stamp), and a woken entry
- *   gets at most `windowMs` to take its slot (its deadline is capped). It never touches the holders:
- *   the woken job takes its slot through the claim, with the same `ZCARD < limit` check as `acquire`.
+ * - An entry is the JOB's (its ticket), not the holder string's: `k:<ticket>` finds it when the job comes
+ *   back under another holder, and the ticket map finds it when the job comes back in another group.
+ * - `handOff` is the only place that decides who is woken: the first `free` live entries of the line
+ *   (`free = limit − live holders`). The woken entries RESERVE the free slots: a caller that is not one of
+ *   them is refused (`claim` admits by place in the line, `acquire` counts the live entries). The wake
+ *   stamp `w:` is `notBefore:gen:mode:intervalMs`: the entry is not woken again before `notBefore`; `gen`
+ *   is unique per wake, so a late answer to an older wake changes nothing; `mode` 0 — a wake was sent
+ *   and nothing confirmed it, 1 — the job was seen on its way (a promote, a state check), 2 — the job
+ *   took a slot of another group (not renewed, see `away`). An unconfirmed entry is woken again after
+ *   `retryMs`; a confirmed one is only checked, after an interval that doubles up to `windowMs / 2`.
+ *   A woken entry's deadline is capped to `windowMs` from the wake, and a confirmation renews it.
  * - `settle` keeps the line keys and the group's index entry alive until the latest entry deadline; an
- *   empty line deletes its keys and leaves the index.
+ *   empty line deletes its keys and leaves the index. Every script also removes a batch of index members
+ *   and ticket records whose deadline passed (`prunePrefix`): that cleanup does not depend on a sweeper.
  */
 export const LINE_PRELUDE = `${PRELUDE}
-local IDX = KEYS[1]
+local IDX, LT, LTD = KEYS[1], KEYS[2], KEYS[3]
 local expiredEntries = 0
 local function lineOf(offset, name)
   return { h = KEYS[offset], l = KEYS[offset + 1], ld = KEYS[offset + 2], lm = KEYS[offset + 3], name = name }
@@ -29,10 +39,27 @@ end
 local function asScore(value)
   return string.format('%.0f', value)
 end
+local function setDeadline(g, member, deadline)
+  redis.call('ZADD', g.ld, asScore(deadline), member)
+  local ticket = redis.call('HGET', g.lm, 't:' .. member)
+  if ticket and redis.call('HGET', LT, ticket) == g.name then
+    redis.call('ZADD', LTD, asScore(deadline), ticket)
+  end
+end
 local function dropEntry(g, member)
+  local ticket = redis.call('HGET', g.lm, 't:' .. member)
   redis.call('ZREM', g.l, member)
   redis.call('ZREM', g.ld, member)
   redis.call('HDEL', g.lm, 't:' .. member, 'w:' .. member)
+  if ticket then
+    if redis.call('HGET', g.lm, 'k:' .. ticket) == member then
+      redis.call('HDEL', g.lm, 'k:' .. ticket)
+    end
+    if redis.call('HGET', LT, ticket) == g.name then
+      redis.call('HDEL', LT, ticket)
+      redis.call('ZREM', LTD, ticket)
+    end
+  end
 end
 local function pruneLine(g)
   local dead = redis.call('ZRANGEBYSCORE', g.ld, '-inf', now, 'LIMIT', 0, ${LINE_DEFAULTS.PRUNE_BATCH})
@@ -41,11 +68,34 @@ local function pruneLine(g)
   end
   expiredEntries = expiredEntries + #dead
 end
+local function prunePrefix()
+  for _, name in ipairs(redis.call('ZRANGEBYSCORE', IDX, '-inf', now, 'LIMIT', 0, ${LINE_DEFAULTS.PREFIX_PRUNE_BATCH})) do
+    redis.call('ZREM', IDX, name)
+  end
+  for _, ticket in ipairs(redis.call('ZRANGEBYSCORE', LTD, '-inf', now, 'LIMIT', 0, ${LINE_DEFAULTS.PREFIX_PRUNE_BATCH})) do
+    redis.call('ZREM', LTD, ticket)
+    redis.call('HDEL', LT, ticket)
+  end
+end
 local function nextSeq(g)
   local last = tonumber(redis.call('HGET', g.lm, '__seq') or '0')
   local seq = math.max(last + 1, now * 1000)
   redis.call('HSET', g.lm, '__seq', asScore(seq))
   return seq
+end
+local function readStamp(g, member)
+  local raw = redis.call('HGET', g.lm, 'w:' .. member)
+  if not raw then
+    return nil, nil, nil, nil
+  end
+  local notBefore, mode, interval = string.match(raw, '^(%d+):%d+:(%d):(%d+)$')
+  return tonumber(notBefore), mode, tonumber(interval), raw
+end
+local function writeStamp(g, member, interval, mode)
+  local gen = redis.call('HINCRBY', g.lm, '__gen', 1)
+  local raw = asScore(now + interval) .. ':' .. gen .. ':' .. mode .. ':' .. asScore(interval)
+  redis.call('HSET', g.lm, 'w:' .. member, raw)
+  return raw
 end
 local function handOff(g, limit, retryMs, windowMs)
   local woke = {}
@@ -61,30 +111,57 @@ local function handOff(g, limit, retryMs, windowMs)
   if free <= 0 then
     return woke
   end
-  local entries = redis.call('ZRANGE', g.l, 0, free - 1, 'WITHSCORES')
   local cap = now + windowMs
-  for i = 1, #entries, 2 do
-    local member = entries[i]
-    local stamp = redis.call('HGET', g.lm, 'w:' .. member)
-    if not stamp or now - tonumber(stamp) >= retryMs then
-      redis.call('HSET', g.lm, 'w:' .. member, now)
-      local deadline = redis.call('ZSCORE', g.ld, member)
-      if not deadline or tonumber(deadline) > cap then
-        redis.call('ZADD', g.ld, cap, member)
-      end
-      woke[#woke + 1] = member
-      woke[#woke + 1] = redis.call('HGET', g.lm, 't:' .. member) or ''
-      woke[#woke + 1] = entries[i + 1]
+  local ceiling = math.max(retryMs, math.floor(windowMs / 2))
+  local start, live, rounds = 0, 0, 0
+  while live < free and rounds < 4 do
+    rounds = rounds + 1
+    local entries = redis.call('ZRANGE', g.l, start, start + free - live - 1, 'WITHSCORES')
+    if #entries == 0 then
+      break
     end
+    local dropped = 0
+    for i = 1, #entries, 2 do
+      local member = entries[i]
+      local deadline = redis.call('ZSCORE', g.ld, member)
+      if deadline and tonumber(deadline) <= now then
+        -- Expired (more than one prune batch at once): never woken, removed here.
+        dropEntry(g, member)
+        expiredEntries = expiredEntries + 1
+        dropped = dropped + 1
+      else
+        live = live + 1
+        local notBefore, mode, interval = readStamp(g, member)
+        if not notBefore or now >= notBefore then
+          if not deadline or tonumber(deadline) > cap then
+            setDeadline(g, member, cap)
+            deadline = cap
+          end
+          local after = retryMs
+          if mode == '1' or mode == '2' then
+            after = math.min(ceiling, math.max(retryMs, (interval or retryMs) * 2))
+          else
+            mode = '0'
+          end
+          local stamp = writeStamp(g, member, after, mode)
+          woke[#woke + 1] = member
+          woke[#woke + 1] = redis.call('HGET', g.lm, 't:' .. member) or ''
+          woke[#woke + 1] = entries[i + 1]
+          woke[#woke + 1] = stamp
+        end
+      end
+    end
+    start = start + #entries / 2 - dropped
   end
   return woke
 end
 -- Keeps the line keys and the index entry alive as long as the latest entry deadline. An empty line deletes
 -- its keys and leaves the index at once. Expiries are only ever extended, and only by a call that set a
--- deadline (the second argument): a deadline that moved down leaves the keys alive a little longer, still bounded by
--- the deadline they were set to. Index members whose deadline passed are pruned by the scripts that read
--- the index (indexPage); the index itself expires with its latest line.
+-- deadline (the second argument): a deadline that moved down leaves the keys alive a little longer, still
+-- bounded by the deadline they were set to. Every call removes a batch of the prefix's expired index
+-- members and ticket records.
 local function settle(g, deadline)
+  prunePrefix()
   if redis.call('ZCARD', g.l) == 0 then
     redis.call('DEL', g.l, g.ld, g.lm)
     redis.call('ZREM', IDX, g.name)
@@ -96,11 +173,21 @@ local function settle(g, deadline)
       redis.call('PEXPIRE', g.l, ttl)
       redis.call('PEXPIRE', g.ld, ttl)
       redis.call('PEXPIRE', g.lm, ttl)
-      redis.call('ZADD', IDX, deadline, g.name)
-      if redis.call('PTTL', IDX) < ttl then
-        redis.call('PEXPIRE', IDX, ttl)
+      redis.call('ZADD', IDX, asScore(deadline), g.name)
+    end
+    for _, key in ipairs({ IDX, LT, LTD }) do
+      if redis.call('PTTL', key) < ttl then
+        redis.call('PEXPIRE', key, ttl)
       end
     end
   end
+end
+-- The member of a ticket in this group's line, if the entry is that ticket's.
+local function memberOf(g, ticket)
+  local member = redis.call('HGET', g.lm, 'k:' .. ticket)
+  if member and redis.call('HGET', g.lm, 't:' .. member) == ticket then
+    return member
+  end
+  return nil
 end
 `;

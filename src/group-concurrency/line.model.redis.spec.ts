@@ -166,7 +166,8 @@ describeRedis('GroupConcurrency parking against a model [needs REDIS_TEST_URL]',
             group,
             holder,
             { limit, ttlMs: HOUR },
-            { ticket: holder, safetyDelayMs: HOUR },
+            // A ticket names one job: unique per group here, since a ticket waits in one line at a time.
+            { ticket: `${group}/${holder}`, safetyDelayMs: HOUR },
           );
           expect(`${action}: ${result.outcome}`).toBe(`${action}: ${outcome}`);
           if (result.seq !== null) {
@@ -195,7 +196,8 @@ describeRedis('GroupConcurrency parking against a model [needs REDIS_TEST_URL]',
         expect(
           `${context}: holders ${(await redis.zrange(`${prefix}:${group}`, 0, -1)).sort().join(',')}`,
         ).toBe(`${context}: holders ${[...holders].sort().join(',')}`);
-        expect(`${context}: woke ${woken.join(',')}`).toBe(`${context}: woke ${expected.join(',')}`);
+        const wokenHere = woken.map((ticket) => ticket.slice(group.length + 1));
+        expect(`${context}: woke ${wokenHere.join(',')}`).toBe(`${context}: woke ${expected.join(',')}`);
         wakes += expected.length;
         checkedSteps += 1;
       }

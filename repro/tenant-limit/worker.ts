@@ -169,7 +169,7 @@ sweeper?.start();
 
 async function parkProcessor(job: Job<JobData>, token?: string): Promise<void> {
   const holder = `${job.queueQualifiedName}:${job.id}`;
-  await acquireOrPark(job, token, {
+  const taken = await acquireOrPark(job, token, {
     slots: parking,
     group: job.data.tenant,
     holder,
@@ -178,7 +178,10 @@ async function parkProcessor(job: Job<JobData>, token?: string): Promise<void> {
   try {
     await work(job);
   } finally {
-    await parking.release(job.data.tenant, holder);
+    // `held`: the slot is another run's of the same job (a stalled job handed over); that run releases it.
+    if (taken === 'acquired') {
+      await parking.release(job.data.tenant, holder);
+    }
   }
 }
 

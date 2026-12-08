@@ -143,9 +143,12 @@ async function memory(redis, entries) {
     ...(mode === 'park'
       ? {
           line: {
-            wake: async (ticket) => {
-              issued.set(ticket.slice(ticket.indexOf('\n') + 1), performance.now());
-              return await waker(ticket);
+            wake: async (ticket, context) => {
+              // A check of a job already moved (`confirmed`) is not a hand-off: only the first wake is timed.
+              if (context?.confirmed !== true) {
+                issued.set(ticket.slice(ticket.indexOf('\n') + 1), performance.now());
+              }
+              return await waker(ticket, context);
             },
           },
         }
@@ -224,11 +227,13 @@ async function memory(redis, entries) {
         park: (...args) => slots.park(...args),
         unpark: (...args) => slots.unpark(...args),
       };
-      await acquireOrPark(job, token, { slots: counting, group: tenant, holder, slot });
+      const taken = await acquireOrPark(job, token, { slots: counting, group: tenant, holder, slot });
       try {
         await work();
       } finally {
-        await slots.release(tenant, holder);
+        if (taken === 'acquired') {
+          await slots.release(tenant, holder);
+        }
       }
     },
     { connection, concurrency: 50 },
@@ -285,6 +290,7 @@ async function memory(redis, entries) {
     }),
   );
   await worker.close();
+  await slots.wakesSettled();
   await queue.obliterate({ force: true });
   await queue.close();
   subscriber.disconnect();

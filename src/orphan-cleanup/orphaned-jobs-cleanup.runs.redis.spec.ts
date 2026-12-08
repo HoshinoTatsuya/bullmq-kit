@@ -140,7 +140,8 @@ describeRedis('OrphanedJobsCleanup: run [needs REDIS_TEST_URL]', () => {
         return redis.scan(...args);
       },
     });
-    const cleanup = new OrphanedJobsCleanup(counted, { queuePrefixes: [prefix()] });
+    // One SCAN page whatever other specs keep in the same Redis meanwhile: the count is of runs, not pages.
+    const cleanup = new OrphanedJobsCleanup(counted, { queuePrefixes: [prefix()], scanCount: 1_000_000 });
     const [first, second] = await Promise.all([cleanup.run(), cleanup.run()]);
     expect(second).toBe(first);
     expect(first.deleted).toBe(1);

@@ -88,8 +88,8 @@ describeRedis('acquireOrPark on BullMQ [needs REDIS_TEST_URL]', () => {
             name,
             async (job, token) => {
               const holder = `${job.queueQualifiedName}:${job.id}`;
-              await acquireOrPark(job, token, { slots, group: 'g', holder, slot }, options);
-              await slots.withAcquiredSlot('g', holder, slot.ttlMs, async () => {
+              const taken = await acquireOrPark(job, token, { slots, group: 'g', holder, slot }, options);
+              await slots.withAcquiredSlot('g', holder, taken, slot.ttlMs, async () => {
                 active += 1;
                 peak = Math.max(peak, active);
                 started.push(holder);
@@ -189,6 +189,7 @@ describeRedis('acquireOrPark on BullMQ [needs REDIS_TEST_URL]', () => {
       await until(async () => (await run.lineOrder()).length === 4);
       await run.queue.drain(true);
       await run.slots.release('g', 'blocker');
+      await run.slots.wakesSettled();
       expect(await run.lineOrder()).toEqual([]);
       expect(run.started).toEqual([]);
       expect(run.events.filter(([, event]) => event.kind === 'wake')).toHaveLength(4);
@@ -243,8 +244,9 @@ describeRedis('acquireOrPark on BullMQ [needs REDIS_TEST_URL]', () => {
       await run.queue.pause();
       await run.slots.release('g', 'blocker');
       sweeper.start();
-      // The head was woken into the paused queue; nobody fetches it, so after the claim window it loses
-      // its place and the sweeper wakes the next entry.
+      // The head was woken into the paused queue; nobody fetches it, and a check that finds it waiting in a
+      // paused queue does not renew it, so after the claim window it loses its place and the sweeper wakes
+      // the next entry.
       await until(async () => !(await run.lineOrder()).includes(head as string));
       await until(async () => (await redis.hexists(`${run.prefix}~lm:g`, `w:${second}`)) === 1);
       expect(run.events).toContainEqual(['g', { kind: 'expired', count: 1 }]);
@@ -430,7 +432,7 @@ describeRedis('acquireOrPark on BullMQ [needs REDIS_TEST_URL]', () => {
     }
   }, 30_000);
 
-  it('bullmqWaker: woken, in transit, gone, unwoken — read from BullMQ state, not from error messages', async () => {
+  it('bullmqWaker: woken, in transit, gone, unwoken, away — read from BullMQ state, not from error messages', async () => {
     const run = setUp();
     try {
       const wake = bullmqWaker([run.queue]);
@@ -444,6 +446,18 @@ describeRedis('acquireOrPark on BullMQ [needs REDIS_TEST_URL]', () => {
       expect(await wake(`bull:another-queue\n${delayed.id}`)).toBe(WAKE_OUTCOME.unwoken);
       expect(await wake('not a ticket')).toBe(WAKE_OUTCOME.gone);
       expect(() => bullmqWaker([run.queue, run.queue])).toThrow('listed twice');
+      // A CHECK (an earlier wake already moved the job) never promotes: a job delayed again by something
+      // other than its line (a retry backoff) is `away` and stays delayed.
+      const backoff = await run.queue.add('w', {}, { delay: MINUTE });
+      expect(await wake(ticket(backoff.id as string), { confirmed: true })).toBe(WAKE_OUTCOME.away);
+      expect(await run.queue.getJobState(backoff.id as string)).toBe('delayed');
+      expect(await wake(ticket(delayed.id as string), { confirmed: true })).toBe(WAKE_OUTCOME.inTransit);
+      expect(await wake(ticket('no-such-job'), { confirmed: true })).toBe(WAKE_OUTCOME.gone);
+      // A job waiting in a PAUSED queue is not on its way: `away`, its entry is not renewed.
+      await run.queue.pause();
+      expect(await wake(ticket(delayed.id as string), { confirmed: true })).toBe(WAKE_OUTCOME.away);
+      await run.queue.resume();
+      expect(await wake(ticket(delayed.id as string), { confirmed: true })).toBe(WAKE_OUTCOME.inTransit);
     } finally {
       await run.close();
     }

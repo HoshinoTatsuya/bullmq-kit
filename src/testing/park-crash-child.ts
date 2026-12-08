@@ -107,13 +107,13 @@ async function main(): Promise<void> {
           }
         },
       });
-      await acquireOrPark(
+      const taken = await acquireOrPark(
         parkable,
         token,
         { slots, group: 'g', holder, slot },
         { safetyDelayMs: config.safetyDelayMs },
       );
-      await slots.withAcquiredSlot('g', holder, config.ttlMs, async () => {
+      await slots.withAcquiredSlot('g', holder, taken, config.ttlMs, async () => {
         if (dying) {
           await new Promise(() => undefined);
         }
@@ -141,9 +141,20 @@ return size`,
         await plain.srem(runningKey, member);
       });
     },
-    { connection, concurrency: 4, lockDuration: 2_000, stalledInterval: 1_000, maxStalledCount: 1_000 },
+    {
+      connection,
+      concurrency: 4,
+      lockDuration: 2_000,
+      stalledInterval: 1_000,
+      maxStalledCount: 1_000,
+      // The victim works alone until it has died at its point: a process that took the jobs (or swept the
+      // line) first could leave the victim without the moment it dies at. The others start on `start`.
+      autorun: config.victim,
+    },
   );
-  sweeper.start();
+  if (config.victim) {
+    sweeper.start();
+  }
   await worker.waitUntilReady();
   process.on('message', (message: { type: string }) => {
     if (message.type === 'shutdown' && at('shutdown')) {
@@ -151,6 +162,10 @@ return size`,
       void worker.close();
       void sweeper.stop();
       setTimeout(() => void die(), 50);
+    }
+    if (message.type === 'start' && !config.victim) {
+      sweeper.start();
+      void worker.run();
     }
     if (message.type === 'stop') {
       void (async () => {

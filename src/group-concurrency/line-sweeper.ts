@@ -3,13 +3,18 @@ import { LINE_DEFAULTS } from './line-defaults.constant';
 import { WITH_SLOT } from './with-slot.constant';
 
 /**
- * Runs `sweepLines` on a timer: the healing of parking that does not depend on any release. A slot freed
- * by expiry (its holder died), by `clear` or by a raised limit is handed to the head of the line within
- * one period; so is an entry whose waker died between its script and its wake (after `promoteRetryMs`).
- * One pass at a time (the next starts `everyMs` after the previous one ended); the timer does not hold
- * the process; `stop()` waits for the pass in flight. One sweeper per process is enough; several
- * processes sweeping the same prefix cost more scripts, the wake stamps keep them from waking an entry
- * twice within `promoteRetryMs`.
+ * Runs `sweepLines` on a timer: the healing of parking that does not depend on any release, and the
+ * checks that keep a woken job's place while it waits in its queue. A pass is a whole cycle over the line
+ * index (`sweepLines` calls of `maxGroups` groups until the cursor wraps), so every group is visited once
+ * per `everyMs` plus the pass itself, however many groups have lines: a slot freed by expiry (its holder
+ * died), by `clear` or by a raised limit is handed to the head of the line within one period; so is an
+ * entry whose waker died between its script and its wake (after `promoteRetryMs`). Cost: one index read
+ * and one script per 25 groups per pass (10 000 groups — 400 scripts every `everyMs`); raise `everyMs`
+ * for very many groups. One pass at a time (the next starts `everyMs` after the previous one ended); the
+ * timer does not hold the process; `stop()` waits for the pass in flight. One sweeper per process whose
+ * waker knows the queues is enough; several processes sweeping the same prefix cost more scripts, the
+ * wake stamps keep them from waking an entry twice within `promoteRetryMs`. An entry whose queue no
+ * process with a sweeper knows is not woken by sweeps; it loses its place after `claimWindowMs`.
  */
 export class LineSweeper {
   private _timer: NodeJS.Timeout | undefined;
@@ -71,7 +76,12 @@ export class LineSweeper {
 
   private async _pass(): Promise<void> {
     try {
-      await this._slots.sweepLines({ maxGroups: this._maxGroups });
+      for (let call = 0; call < LINE_DEFAULTS.SWEEP_MAX_CALLS_PER_PASS && !this._stopped; call += 1) {
+        const { cycleDone } = await this._slots.sweepLines({ maxGroups: this._maxGroups });
+        if (cycleDone) {
+          break;
+        }
+      }
     } catch (error) {
       try {
         await this._onError?.(error);

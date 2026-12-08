@@ -102,28 +102,28 @@ The counter went negative because more releases arrived than slots were ever tak
 
 ### The parking side
 
-The run below added the PARK side (2026-12-08, the machine above). It ran on the host, not in the container: the container installs the repro's dependencies with `npm ci`, so the scripts ran from a scratch directory whose `node_modules` linked the repository's own BullMQ 6.7.7 and ioredis 6.1.1 and the `npm pack` tarball of this checkout, on Node.js 24.22.1 against `redis:8-alpine` (Redis 8.12.0) from `scripts/with-redis.sh`. The two AFTER sides of each round:
+The run below is of the PARK side after the parking fixes of 0.12.0 (2026-12-08, the machine above; the PARK worker releases only after `acquired`, as `withAcquiredSlot` does). It ran on the host, not in the container: the container installs the repro's dependencies with `npm ci`, so the scripts ran from a scratch directory whose `node_modules` linked the repository's own BullMQ 6.7.7 and ioredis 6.1.1 and the `npm pack` tarball of this checkout, on Node.js 24.22.1 against `redis:8-alpine` (Redis 8.12.0) from `scripts/with-redis.sh`. The two AFTER sides of each round:
 
 ```text
-round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.83 starts per job, 18 of 24 started after a job created later
-round 1  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.46 starts per job, 10 of 24 started after a job created later
-round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.42 starts per job, 18 of 24 started after a job created later
-round 2  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.54 starts per job, 8 of 24 started after a job created later
-round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.67 starts per job, 19 of 24 started after a job created later
-round 3  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.54 starts per job, 13 of 24 started after a job created later
-round 4  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.71 starts per job, 22 of 24 started after a job created later
-round 4  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.46 starts per job, 13 of 24 started after a job created later
-round 5  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.83 starts per job, 21 of 24 started after a job created later
-round 5  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.54 starts per job, 13 of 24 started after a job created later
+round 1  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.75 starts per job, 18 of 24 started after a job created later
+round 1  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.46 starts per job, 9 of 24 started after a job created later
+round 2  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.96 starts per job, 16 of 24 started after a job created later
+round 2  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.46 starts per job, 9 of 24 started after a job created later
+round 3  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.92 starts per job, 19 of 24 started after a job created later
+round 3  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.54 starts per job, 9 of 24 started after a job created later
+round 4  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.58 starts per job, 21 of 24 started after a job created later
+round 4  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.46 starts per job, 9 of 24 started after a job created later
+round 5  AFTER   GroupConcurrency: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 5.96 starts per job, 19 of 24 started after a job created later
+round 5  PARK    GroupConcurrency + acquireOrPark: peak 3 running (limit 3); failed attempts 6, stalled 4; 24/24 completed; 2.50 starts per job, 7 of 24 started after a job created later
 BullMQ workers: 3 processes x concurrency 4 (12 BullMQ slots before the kill, 8 after), 24 jobs of one tenant, limit 3; every 4th job fails once and is retried; the process running job-2 is killed when that job starts its work
-BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 3, 6, 6, 5, 6 (limit 3); exceeded the limit in 4 of 5 rounds
-BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 8, 8, 8, 6, 8 (limit 3); exceeded the limit in 5 of 5 rounds
+BEFORE  INCR/DECR, DECR in finally+stalled: peak per round 3, 6, 6, 6, 3 (limit 3); exceeded the limit in 3 of 5 rounds
+BEFORE  INCR/DECR, DECR in finally+failed+stalled+retry: peak per round 8, 8, 8, 8, 8 (limit 3); exceeded the limit in 5 of 5 rounds
 AFTER   GroupConcurrency: peak per round 3, 3, 3, 3, 3 (limit 3)
 PARK    GroupConcurrency + acquireOrPark: peak per round 3, 3, 3, 3, 3 (limit 3)
 OK: AFTER and PARK never ran more than 3
 ```
 
-Both kept the limit in every round. With parking a job was fetched 2.46 to 2.54 times on average against 5.42 to 5.83 with `acquireOrDelay`, and 8 to 13 of 24 jobs started after a job created later, against 18 to 22. The order is not exact here because jobs reach the line in the order three processes fetch them, every 4th job fails once and re-enters at the tail, and the killed process's jobs come back through BullMQ's stalled check; the exact FIFO case is in `src/bullmq/acquire-or-park.redis.spec.ts`.
+Both kept the limit in every round. With parking a job was fetched 2.46 to 2.54 times on average against 5.58 to 5.96 with `acquireOrDelay`, and 7 to 9 of 24 jobs started after a job created later, against 16 to 21 (the first version of parking: 8 to 13). The order is not exact here because jobs reach the line in the order three processes fetch them, every 4th job fails once and re-enters at the tail, and the killed process's jobs come back through BullMQ's stalled check; the exact FIFO case is in `src/bullmq/acquire-or-park.redis.spec.ts`.
 
 ### The moment of the kill
 

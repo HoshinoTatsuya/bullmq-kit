@@ -25,9 +25,15 @@ export const worker = new Worker<ReportJob>(
     const group = job.data.tenantId;
     const holder = `${job.queueQualifiedName}:${job.id}`;
     // At the limit the job parks (delayed, no attempt spent) and is woken in its turn.
-    await acquireOrPark(job, token, { slots, group, holder, slot: { limit: 3, ttlMs: 60_000 } });
-    // Work in the slot that acquireOrPark took: renewed every 20 s, released in `finally`.
-    await slots.withAcquiredSlot(group, holder, 60_000, async (signal) => {
+    const taken = await acquireOrPark(job, token, {
+      slots,
+      group,
+      holder,
+      slot: { limit: 3, ttlMs: 60_000 },
+    });
+    // Work in the slot that acquireOrPark took: renewed every 20 s, released in `finally` if `taken` is
+    // `acquired` (on `held` the slot is another run's of the same job, and that run releases it).
+    await slots.withAcquiredSlot(group, holder, taken, 60_000, async (signal) => {
       signal.throwIfAborted();
       // ... the work, listening to `signal`
     });
@@ -44,5 +50,7 @@ process.once('SIGTERM', () => {
   void (async () => {
     await worker.close();
     await sweeper.stop();
+    // Wakes run in the background (bounded by promoteRetryMs): let them finish before the connections close.
+    await slots.wakesSettled();
   })();
 });
