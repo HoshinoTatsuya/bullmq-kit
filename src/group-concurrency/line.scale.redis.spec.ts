@@ -123,15 +123,18 @@ describeRedis('GroupConcurrency parking at scale [needs REDIS_TEST_URL]', () => 
           inFlight += 1;
           wakes += 1;
           peak = Math.max(peak, inFlight);
+          // Every 50th call outlives its deadline on any machine: abandoned calls do not depend on speed.
+          const slow = wakes % 50 === 0;
           try {
+            if (slow) await sleep(3 * RETRY_MS);
             await probe.exists(ticket);
             return WAKE_OUTCOME.woken;
           } finally {
             inFlight -= 1;
           }
         },
-        // Short on purpose: under this load many calls outlive it and are abandoned (until 0.12.0 an
-        // abandoned call freed its place while it still ran, and this run saw 160 to 190 at once).
+        // Short on purpose: the slow calls above outlive it and are abandoned (until 0.12.0 an abandoned
+        // call freed its place while it still ran, and this run saw 160 to 190 at once).
         promoteRetryMs: RETRY_MS,
         claimWindowMs: MINUTE,
         onLineEvent: (_group, event) => {
