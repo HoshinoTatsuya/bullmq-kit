@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
 
 import { GroupRateLimit } from './group-rate-limit';
+import { RATE_LIMIT_SCRIPTS } from './rate-limit-scripts.constant';
 
 /**
  * A group rate on REAL Redis: the token bucket, server time. The assertions are
@@ -74,6 +75,154 @@ describeRedis('GroupRateLimit [needs REDIS_TEST_URL]', () => {
     await expect(limiter.take(' ', rate)).rejects.toThrow('group');
     expect(() => new GroupRateLimit(redis, { prefix: ' ' })).toThrow('prefix');
   });
+
+  it('a refusal writes nothing: the stored state and its deadline stay as the last grant left them', async () => {
+    const rate = { limit: 1, intervalMs: 3_600_000 };
+    expect((await limiter.take('g', rate)).outcome).toBe('acquired');
+    const stored = await redis.hgetall(`${prefix}:g`);
+    const ttl = await redis.pttl(`${prefix}:g`);
+    await sleep(5);
+    for (let i = 0; i < 20; i += 1) {
+      expect((await limiter.take('g', rate)).outcome).toBe('limit');
+    }
+    expect(await redis.hgetall(`${prefix}:g`)).toEqual(stored);
+    // PEXPIRE on a refusal would set the deadline anew; untouched, it only runs down.
+    expect(await redis.pttl(`${prefix}:g`)).toBeLessThan(ttl);
+  });
+
+  it('a state written by an older version (only `ts` in ms) is read: no refill beyond the elapsed time', async () => {
+    const rate = { limit: 10, intervalMs: 10_000 };
+    const [seconds, micros] = await redis.time();
+    const nowMs = Number(seconds) * 1000 + Number(micros) / 1000;
+    await redis.hset(`${prefix}:old`, 'tokens', '0', 'ts', String(nowMs));
+    const refused = await limiter.take('old', rate);
+    expect(refused.outcome).toBe('limit');
+    expect(refused.retryAfterMs).toBeGreaterThan(900);
+  });
+
+  /**
+   * The script with the server clock replaced by ARGV (the only change), on real Redis Lua: a take
+   * exactly `retryAfterMs` after a refusal must be granted. With milliseconds plus a fraction
+   * stored by `tostring` about 2 % of such takes were refused once more with `wait = 1`.
+   */
+  it('a take exactly retryAfterMs after the refusal is granted (server clock replaced by ARGV)', async () => {
+    const clocked = RATE_LIMIT_SCRIPTS.take.replace(
+      "local t = redis.call('TIME')",
+      'local t = { ARGV[4], ARGV[5] }',
+    );
+    expect(clocked).not.toBe(RATE_LIMIT_SCRIPTS.take);
+    const take = async (key: string, limit: number, intervalMs: number, atUs: bigint) =>
+      (await redis.eval(
+        clocked,
+        1,
+        key,
+        limit,
+        intervalMs,
+        1,
+        String(atUs / 1_000_000n),
+        String(atUs % 1_000_000n),
+      )) as [number, number, string];
+    let seed = 12_345;
+    const random = () => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return seed;
+    };
+    const refusedAgain: string[] = [];
+    let trials = 0;
+    for (const [limit, intervalMs] of [
+      [3, 1_000],
+      [7, 60_000],
+      [60, 60_000],
+      [9, 7_000],
+      [2, 3_600_000],
+      [997, 3],
+      [1_000, 7],
+      [13, 3],
+    ] as const) {
+      // Smaller steps than one token's refill, so that the bucket drains to a refusal.
+      const step = Math.max(1, Math.min(5_000, Math.floor((intervalMs * 1_000) / limit / 2)));
+      for (let trial = 0; trial < 120; trial += 1) {
+        const key = `${prefix}:exact-${limit}-${intervalMs}-${trial}`;
+        let at = 1_765_000_000_000_000n + BigInt(random()) * 1_000n + BigInt(random() % 1_000_000);
+        // A nearly empty bucket with a fractional balance (in both the current and the older layout).
+        await redis.hset(
+          key,
+          'tokens',
+          String((random() % 1_000_000) / 500_000),
+          'tus',
+          String(at),
+          'ts',
+          String(Number(at) / 1_000),
+        );
+        let reply = await take(key, limit, intervalMs, at);
+        for (let takes = 0; Number(reply[0]) === 1; takes += 1) {
+          if (takes > 2_000) {
+            throw new Error(
+              `${limit}/${intervalMs}ms: the bucket never drained (refill keeps up with the takes)`,
+            );
+          }
+          at += BigInt(random() % step);
+          reply = await take(key, limit, intervalMs, at);
+        }
+        const wait = Number(reply[1]);
+        const again = await take(key, limit, intervalMs, at + BigInt(wait) * 1_000n);
+        trials += 1;
+        if (Number(again[0]) === 0) {
+          refusedAgain.push(`${limit}/${intervalMs}ms wait=${wait} -> tokens=${again[2]} wait=${again[1]}`);
+        }
+        await redis.del(key);
+      }
+    }
+    // A full bucket drained in whole-millisecond steps: the needed wait comes out as an exact
+    // integer, and the refill computed at that moment can round to a hair below one token
+    // (0.9999999999999999), which only the grant tolerance answers.
+    for (const [limit, intervalMs] of [
+      [2, 1_000],
+      [3, 70],
+      [5, 70],
+      [3, 3_000],
+    ] as const) {
+      for (let trial = 0; trial < 100; trial += 1) {
+        const key = `${prefix}:whole-${limit}-${intervalMs}-${trial}`;
+        let at = 1_765_000_000_000_000n + BigInt(random()) * 1_000n;
+        let reply = await take(key, limit, intervalMs, at);
+        for (let takes = 0; Number(reply[0]) === 1; takes += 1) {
+          if (takes > 2_000) {
+            throw new Error(
+              `${limit}/${intervalMs}ms: the bucket never drained (refill keeps up with the takes)`,
+            );
+          }
+          at += BigInt(random() % Math.max(1, Math.floor(intervalMs / limit))) * 1_000n;
+          reply = await take(key, limit, intervalMs, at);
+        }
+        const wait = Number(reply[1]);
+        const again = await take(key, limit, intervalMs, at + BigInt(wait) * 1_000n);
+        trials += 1;
+        if (Number(again[0]) === 0) {
+          refusedAgain.push(`${limit}/${intervalMs}ms wait=${wait} -> tokens=${again[2]} wait=${again[1]}`);
+        }
+        await redis.del(key);
+      }
+    }
+    // One token per millisecond from an empty bucket: the wait is exactly 1 ms, and the clock must
+    // count it exactly. Seconds × 1000 + µs / 1000 in a double is off by up to 0.12 µs here,
+    // which is 0.00012 of a token short about half of the time; integer microseconds are exact.
+    for (let trial = 0; trial < 50; trial += 1) {
+      const key = `${prefix}:per-ms-${trial}`;
+      const at = 1_765_000_000_000_000n + BigInt(random()) * 1_000n + BigInt(random() % 1_000_000);
+      await redis.hset(key, 'tokens', '0', 'tus', String(at), 'ts', String(Number(at) / 1_000));
+      const reply = await take(key, 1_000, 1_000, at);
+      expect(reply.slice(0, 2)).toEqual([0, 1]);
+      const again = await take(key, 1_000, 1_000, at + 1_000n);
+      trials += 1;
+      if (Number(again[0]) === 0) {
+        refusedAgain.push(`1000/1000ms at=${at} -> tokens=${again[2]} wait=${again[1]}`);
+      }
+      await redis.del(key);
+    }
+    expect(trials).toBe(960 + 400 + 50);
+    expect(refusedAgain).toEqual([]);
+  }, 60_000);
 
   it('concurrent takes are atomic: 30 concurrent with a capacity of 10 — exactly 10', async () => {
     const results = await Promise.all(

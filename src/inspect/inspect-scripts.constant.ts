@@ -6,11 +6,22 @@ import { BULLMQ_KEYS as K } from '../orphan-cleanup/constants/bullmq-keys.consta
  * moment by Redis server time, with no drift between commands.
  *
  * KEYS — status indexes in `INSPECT_STATUSES` order. ARGV: the queue prefix with
- * `:`, the active scan cap. Job hashes and `:lock` are built in the script from the
- * prefix — as BullMQ itself and the cleanup do (in a cluster — the slot of the prefix's hash tag).
+ * `:`, the active scan cap, the expected type of each index, the waiting scan cap. Job hashes and
+ * `:lock` are built in the script from the prefix — as BullMQ itself and the cleanup do (in a
+ * cluster — the slot of the prefix's hash tag).
  *
  * Reply: `{now, counts..., oldestWaitTimestamp|-1, delayedWakeAt|-1, paused 0|1,
- * activeScanned, number of wrong-type keys, those keys..., stuck...}`.
+ * failedTotal|-1, known 0|1, activeScanned, number of wrong-type keys, those keys..., stuck...}`.
+ *
+ * The oldest waiting job: a Worker takes from the TAIL of `wait` (`RPOPLPUSH`); a plain job is
+ * pushed at the head (`LPUSH`), a `lifo` one at the tail (`RPUSH`). So the oldest plain job sits
+ * right before the lifo ones at the tail end, and the oldest lifo one there too, or at the head when
+ * only lifo jobs wait: the head and the last `maxWaitScan` are read. `prioritized` is scored
+ * `priority · 2^32 + counter`: the first job of each priority level is that level's oldest, and up
+ * to `maxWaitScan` levels are read. `failedTotal` is BullMQ's own failure counter
+ * (`<prefix>metrics:failed`, field `count`), present when Workers collect metrics. `known` — the
+ * queue has any key in Redis (`meta`, `id` or an index): a prefix with none is a typo or a queue
+ * kept elsewhere, not an empty queue.
  * The wake-up time of a delayed job is the BullMQ 5 and 6 delayed score: `wakeAt * 0x1000 + counter`.
  * Pause is the `paused` field of the `meta` hash (BullMQ 5 and 6; in 6 the waiting jobs stay in `wait` meanwhile).
  *
@@ -26,6 +37,7 @@ local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local prefix = ARGV[1]
 local maxActive = tonumber(ARGV[2])
+local maxWait = tonumber(ARGV[3 + #KEYS])
 local reply = { now }
 local usable = {}
 local unexpected = {}
@@ -45,15 +57,32 @@ for i, key in ipairs(KEYS) do
   end
 end
 local oldest = -1
+local function consider(id)
+  local ts = tonumber(redis.call('HGET', prefix .. id, '${K.JOB_TIMESTAMP_FIELD}'))
+  if ts and (oldest < 0 or ts < oldest) then
+    oldest = ts
+  end
+end
 for _, i in ipairs({ 1, 3 }) do
   if usable[i] then
-    local tail = redis.call('LINDEX', KEYS[i], -1)
-    if tail then
-      local ts = tonumber(redis.call('HGET', prefix .. tail, '${K.JOB_TIMESTAMP_FIELD}'))
-      if ts and (oldest < 0 or ts < oldest) then
-        oldest = ts
-      end
+    local head = redis.call('LINDEX', KEYS[i], 0)
+    if head then
+      consider(head)
     end
+    for _, id in ipairs(redis.call('LRANGE', KEYS[i], -maxWait, -1)) do
+      consider(id)
+    end
+  end
+end
+if usable[5] then
+  local from = '-inf'
+  for _ = 1, maxWait do
+    local first = redis.call('ZRANGEBYSCORE', KEYS[5], from, '+inf', 'WITHSCORES', 'LIMIT', 0, 1)
+    if not first[1] then
+      break
+    end
+    consider(first[1])
+    from = string.format('%.0f', (math.floor(tonumber(first[2]) / 4294967296) + 1) * 4294967296)
   end
 end
 reply[#reply + 1] = oldest
@@ -71,6 +100,17 @@ if redis.call('TYPE', meta)['ok'] == 'hash' and redis.call('HEXISTS', meta, '${K
 else
   reply[#reply + 1] = 0
 end
+local failedMetrics = prefix .. 'metrics:failed'
+local failedTotal = -1
+if redis.call('TYPE', failedMetrics)['ok'] == 'hash' then
+  failedTotal = tonumber(redis.call('HGET', failedMetrics, 'count')) or -1
+end
+reply[#reply + 1] = failedTotal
+local known = redis.call('EXISTS', meta, prefix .. '${K.NESTED_QUEUE_ID_SUFFIX}') > 0
+for i = 1, #KEYS do
+  known = known or redis.call('EXISTS', KEYS[i]) == 1
+end
+reply[#reply + 1] = known and 1 or 0
 local active = {}
 if usable[2] then
   active = redis.call('LRANGE', KEYS[2], -maxActive, -1)

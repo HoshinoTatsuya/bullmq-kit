@@ -22,11 +22,17 @@ export function toPrometheus(health: readonly QueueHealth[], metricPrefix = 'bul
   };
   const queue = (item: QueueHealth) => `queue="${label(item.prefix)}"`;
   metric(
+    'known',
+    'The queue has keys in this Redis (1); 0 — a mistyped prefix or a queue kept elsewhere: no job counts are emitted for it.',
+    'gauge',
+    health.map((item) => [queue(item), item.known ? 1 : 0]),
+  );
+  metric(
     'jobs',
     'Jobs in the status index.',
     'gauge',
     health.flatMap((item) =>
-      INSPECT_STATUSES.map((status): [string, number] => [
+      (item.known ? INSPECT_STATUSES : []).map((status): [string, number] => [
         `${queue(item)},state="${status}"`,
         item.counts[status],
       ]),
@@ -67,10 +73,29 @@ export function toPrometheus(health: readonly QueueHealth[], metricPrefix = 'bul
     ),
   );
   metric(
+    'failed_total',
+    "BullMQ's own count of failures (Worker metrics on); alert on its rate, not on the failed gauge.",
+    'counter',
+    health.flatMap((item) => (item.failedTotal === null ? [] : [[queue(item), item.failedTotal]])),
+  );
+  metric(
     'orphans',
     'Orphans (cleanup in dryRun).',
     'gauge',
     health.flatMap((item) => (item.orphans === null ? [] : [[queue(item), item.orphans]])),
+  );
+  // Only for queues whose orphans are counted: whether the count was taken. Not taken means a BullMQ
+  // version the cleanup does not know (or unreadable meta, a nested queue, a held lock): an alert on
+  // `orphans` alone would read the missing series as "no orphans".
+  metric(
+    'orphans_measured',
+    'Orphans were counted for the queue (1) or could not be (0, see orphansNote).',
+    'gauge',
+    health.flatMap((item) =>
+      item.orphans === null && item.orphansNote === null
+        ? []
+        : [[queue(item), item.orphans === null ? 0 : 1]],
+    ),
   );
   return lines.length === 0 ? '' : `${lines.join('\n')}\n`;
 }

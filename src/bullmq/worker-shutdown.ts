@@ -2,6 +2,7 @@ import { performance } from 'node:perf_hooks';
 
 import { DelayedError } from 'bullmq';
 
+import { errorText } from '../error-text';
 import { assertTimerMs } from './assert-timer-ms';
 import { ShutdownDeadlineError } from './shutdown-deadline.error';
 import type { ShutdownReport } from './shutdown-report.type';
@@ -17,7 +18,9 @@ import type { WorkerShutdownOptions } from './worker-shutdown-options.type';
  *     a blocking wait for a job that has already started: the Worker takes a job that arrives in it
  *     even after the pause (and after `close`). Such a job is not run but
  *     handed back untouched (`moveToDelayed(after handBackDelayMs)` + `DelayedError`,
- *     no attempt is spent) — `handedBack` in the report;
+ *     no attempt is spent) — `handedBack` in the report. If the hand-back is impossible (no token,
+ *     no `moveToDelayed`) or fails, the job runs like any other under the deadline and is
+ *     listed in `handBackFailed`: failing it would spend an attempt of a job nobody ran;
  *  2. wait for STARTED jobs to finish until the deadline (tracked by a processor wrapper,
  *     not by events: a job postponed with `DelayedError` emits neither `completed`
  *     nor `failed`);
@@ -40,8 +43,13 @@ export class WorkerShutdown {
   private _drained: (() => void) | undefined;
   private _closing: Promise<ShutdownReport> | undefined;
   private _stopping = false;
+  /** `worker.close` was called: from here a failed `close` stays cached (the Worker is closing). */
+  private _closeCalled = false;
+  /** Set once the deadline passed: a job that starts after it is aborted at once. */
+  private _deadlineError: ShutdownDeadlineError | undefined;
   private _handBackDelayMs = WorkerShutdown.DEFAULT_HAND_BACK_DELAY_MS;
   private readonly _handedBack: string[] = [];
+  private readonly _handBackFailed: { readonly id: string; readonly reason: string }[] = [];
 
   /**
    * Processor wrapper: tracks started jobs and a signal aborted by the shutdown
@@ -51,14 +59,18 @@ export class WorkerShutdown {
     processor: (job: J, token: string | undefined, signal: AbortSignal) => Promise<R>,
   ): (job: J, token?: string, signal?: AbortSignal) => Promise<R> {
     return async (job, token, signal) => {
-      if (this._stopping && typeof job.moveToDelayed === 'function' && token !== undefined) {
-        // Not "now": before the real pause this same Worker would take it again — in a loop.
-        await job.moveToDelayed(Date.now() + this._handBackDelayMs, token);
-        this._handedBack.push(String(job.id));
-        throw new DelayedError();
+      if (this._stopping) {
+        const refused = await this._handBack(job, token);
+        if (refused === undefined) {
+          throw new DelayedError();
+        }
+        this._handBackFailed.push({ id: String(job.id), reason: refused });
       }
       const controller = new AbortController();
       this._inFlight.set(job, controller);
+      if (this._deadlineError !== undefined) {
+        controller.abort(this._deadlineError);
+      }
       // BullMQ's signal is relayed as an event, not via AbortSignal.any: in some BullMQ versions
       // (5.72) it is not a native AbortSignal, and AbortSignal.any refuses — the job failed.
       const forward = () => controller.abort(signal?.reason);
@@ -90,12 +102,17 @@ export class WorkerShutdown {
   }
 
   /**
-   * Shut down; a repeated call gets the same report. Invalid options are
-   * refused BEFORE the first step, and the refusal is not cached: a retry with valid ones shuts down.
+   * Shut down; a repeated call gets the same report. Invalid options and a missing Worker
+   * (`attach` not called yet) are refused BEFORE the first step, and the refusal is not cached:
+   * a retry shuts down. So is a failure before `worker.close` is called (the pause rejected):
+   * the job intake is resumed and a second call starts over. A failure of `worker.close` itself stays.
    */
   public close(options: WorkerShutdownOptions): Promise<ShutdownReport> {
     if (this._closing === undefined) {
       try {
+        if (this._worker === undefined) {
+          throw new Error('WorkerShutdown: no Worker attached (attach)');
+        }
         assertTimerMs('deadlineMs', options.deadlineMs);
         assertTimerMs('abortGraceMs', options.abortGraceMs ?? WorkerShutdown.DEFAULT_ABORT_GRACE_MS);
         assertTimerMs(
@@ -105,9 +122,36 @@ export class WorkerShutdown {
       } catch (error) {
         return Promise.reject(error);
       }
-      this._closing = this._close(options);
+      // A failure before `worker.close` (the pause rejected: a custom Worker, a throwing telemetry
+      // trace) is not cached: the Worker still runs, and a second `close` must shut it down.
+      const closing = this._close(options).catch((error: unknown) => {
+        if (!this._closeCalled) {
+          this._closing = undefined;
+          this._stopping = false;
+        }
+        throw error;
+      });
+      this._closing = closing;
     }
     return this._closing;
+  }
+
+  /** Hands a job taken after the shutdown began back to the queue; the refusal text, if it cannot. */
+  private async _handBack(job: TrackedJob, token: string | undefined): Promise<string | undefined> {
+    if (typeof job.moveToDelayed !== 'function') {
+      return 'the job has no moveToDelayed';
+    }
+    if (token === undefined) {
+      return 'no token (BullMQ passes one to every processor; this call did not)';
+    }
+    try {
+      // Not "now": before the real pause this same Worker would take it again — in a loop.
+      await job.moveToDelayed(Date.now() + this._handBackDelayMs, token);
+    } catch (error) {
+      return errorText(error);
+    }
+    this._handedBack.push(String(job.id));
+    return undefined;
   }
 
   private async _close({
@@ -115,10 +159,7 @@ export class WorkerShutdown {
     abortGraceMs = WorkerShutdown.DEFAULT_ABORT_GRACE_MS,
     handBackDelayMs = WorkerShutdown.DEFAULT_HAND_BACK_DELAY_MS,
   }: WorkerShutdownOptions): Promise<ShutdownReport> {
-    const worker = this._worker;
-    if (worker === undefined) {
-      throw new Error('WorkerShutdown: no Worker attached (attach)');
-    }
+    const worker = this._worker as ShutdownableWorker;
     const started = performance.now();
     this._handBackDelayMs = handBackDelayMs;
     this._stopping = true;
@@ -126,16 +167,19 @@ export class WorkerShutdown {
     const drained = await this._waitDrained(deadlineMs);
     const interrupted = drained ? [] : this.inFlight();
     if (!drained) {
+      this._deadlineError = new ShutdownDeadlineError(deadlineMs);
       for (const controller of this._inFlight.values()) {
-        controller.abort(new ShutdownDeadlineError(deadlineMs));
+        controller.abort(this._deadlineError);
       }
       await this._waitDrained(abortGraceMs);
     }
+    this._closeCalled = true;
     await worker.close(!drained);
     return {
       drained,
       interrupted,
       handedBack: [...this._handedBack],
+      handBackFailed: [...this._handBackFailed],
       durationMs: Math.round(performance.now() - started),
     };
   }

@@ -73,4 +73,13 @@ export interface CleanupReport {
   readonly unsupportedQueues: readonly UnsupportedQueue[];
   /** The run lock is held by another run — no cleanup was done. */
   readonly lockedOut: boolean;
+  /**
+   * Deferred deduplication jobs (`<prefix>:dn:<id>`, `keepLastIfActive`) dropped together with the
+   * orphan they waited for (in dryRun: would be dropped). BullMQ does the same when it removes a job:
+   * the deferred job is promoted only when the active one finishes, which an orphan never does, so
+   * its payload was already stranded. Counted so that the loss is visible.
+   */
+  readonly droppedDeduplicationNext: number;
+  /** Their keys — a sample up to `reportKeysLimit`. */
+  readonly droppedDeduplicationNextKeys: readonly string[];
 }

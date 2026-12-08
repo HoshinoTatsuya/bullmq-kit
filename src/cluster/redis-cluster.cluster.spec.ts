@@ -101,6 +101,9 @@ describeCluster('Redis Cluster [needs REDIS_CLUSTER_TEST_NODES]', () => {
     expect((await pool.acquire('p', 'A', 'h', { poolLimit: 1, ttlMs: 60_000 })).outcome).toBe('acquired');
     expect((await pool.acquire('p', 'B', 'h', { poolLimit: 1, ttlMs: 60_000 })).outcome).toBe('limit');
     expect(() => new FairShare(cluster, { prefix: 'fs' })).toThrow('hash tag');
+    expect(await pool.heartbeat('p', 'A', 'h', 60_000)).toBe(true);
+    const leased = await pool.withSlot('p', 'B', 'w', { poolLimit: 2, ttlMs: 60_000 }, async () => 'ran');
+    expect(leased).toEqual({ outcome: 'acquired', value: 'ran' });
     const rate = new GroupRateLimit(cluster, { prefix: `rl-${randomUUID()}` });
     expect((await rate.take('t', { limit: 1, intervalMs: 60_000 })).outcome).toBe('acquired');
     expect((await rate.take('t', { limit: 1, intervalMs: 60_000 })).outcome).toBe('limit');
@@ -237,19 +240,35 @@ describeCluster('Redis Cluster [needs REDIS_CLUSTER_TEST_NODES]', () => {
       });
       await cluster.set(`${prefix}:de:d1`, 'lost');
 
+      // With a lock: the lock and its shared run state share a slot (a key without a tag gets `{lock}:state`).
+      const lockKey = `cleanup-lock-${randomUUID()}`;
       const report = await new OrphanedJobsCleanup(cluster, {
         queuePrefixes: [prefix],
         scanClients: () => cluster.nodes('master'),
+        runLockKey: lockKey,
       }).run();
 
-      expect(report).toMatchObject({ scanned: 2, deleted: 1, unsupportedQueues: [] });
+      expect(report).toMatchObject({ scanned: 2, deleted: 1, unsupportedQueues: [], lockedOut: false });
+      expect(await cluster.pttl(`{${lockKey}}:state`)).toBeGreaterThan(0);
+      await cluster.del(`{${lockKey}}:state`);
+      expect(
+        () =>
+          new OrphanedJobsCleanup(cluster, {
+            queuePrefixes: [`bull:${name}`],
+            scanClients: () => cluster.nodes('master'),
+          }),
+      ).toThrow('hash tag');
+      expect(() => new QueueInspector(cluster, { queuePrefixes: [`bull:${name}`] })).toThrow('hash tag');
       expect(await cluster.exists(`${prefix}:lost`)).toBe(0);
       expect(await cluster.exists(`${prefix}:de:d1`)).toBe(0);
       expect(await cluster.type(`${prefix}:live`)).toBe('hash');
       expect(() => new OrphanedJobsCleanup(cluster, { queuePrefixes: [prefix] })).toThrow('scanClients');
 
-      const [health] = await new QueueInspector(cluster, { queuePrefixes: [prefix] }).inspect();
-      expect(health?.counts.wait).toBe(1);
+      const [health, missing] = await new QueueInspector(cluster, {
+        queuePrefixes: [prefix, `${bullPrefix}:typo-${name}`],
+      }).inspect();
+      expect(health).toMatchObject({ known: true, counts: { wait: 1 } });
+      expect(missing?.known).toBe(false);
     } finally {
       await queue.obliterate({ force: true });
       await queue.close();

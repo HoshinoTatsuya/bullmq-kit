@@ -12,7 +12,7 @@ import { SEMVER_PATTERN as VERSION } from './constants/semver-pattern.constant';
  */
 export function unsupportedBullmqVersion(raw: unknown): string | null {
   if (typeof raw !== 'string' || raw === '') {
-    return 'the queue meta has no BullMQ version (the queue was not created by new Queue or meta was deleted)';
+    return 'the queue meta has no BullMQ version (the queue was not created by new Queue, meta was deleted, the prefix is mistyped, or the queue is not kept in Redis, as on the PostgreSQL backend of BullMQ 6)';
   }
   if (!raw.startsWith(SUPPORTED.META_PREFIX)) {
     return `meta.version "${raw}" is not BullMQ`;

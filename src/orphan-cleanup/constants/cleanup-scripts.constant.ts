@@ -141,8 +141,20 @@ if listUnverified then
   return ${V.unverifiable}
 end
 local fields = redis.call('HMGET', jobKey, '${K.JOB_TIMESTAMP_FIELD}', '${K.JOB_DEDUPLICATION_ID_FIELD}', ${K.JOB_SHAPE_FIELDS.map((field) => `'${field}'`).join(', ')})
-if not fields[1] and not untimestampedConfirmed then
-  return ${V.untimestamped}
+if not fields[1] then
+  -- Only what a late write into a deleted job leaves: every field is one BullMQ writes into a job hash.
+  local known = { ${K.JOB_HASH_FIELDS.map((field) => `['${field}'] = true`).join(', ')} }
+  if redis.call('HLEN', jobKey) > ${K.JOB_HASH_FIELDS.length} then
+    return ${V.notJob}
+  end
+  for _, field in ipairs(redis.call('HKEYS', jobKey)) do
+    if not known[field] then
+      return ${V.notJob}
+    end
+  end
+  if not untimestampedConfirmed then
+    return ${V.untimestamped}
+  end
 end
 if fields[1] then
   for i = 3, #fields do
@@ -169,8 +181,13 @@ if fields[2] then
   end
   dedupKey = queuePrefix .. '${K.DEDUPLICATION_KEY_PREFIX}' .. fields[2]
 end
+-- The deferred next job (dn:<id>) that waited for this orphan to finish: dropped with its key.
+local droppedNext = ''
+if dedupKey and redis.call('GET', dedupKey) == jobId and redis.call('EXISTS', dedupNextKey) == 1 then
+  droppedNext = dedupNextKey
+end
 if dryRun then
-  return ${V.wouldDelete}
+  return { ${V.wouldDelete}, droppedNext }
 end
 redis.call('DEL', jobKey)
 for i = 2 + indexCount, #KEYS do
@@ -184,7 +201,53 @@ end
 if dedupKey and redis.call('GET', dedupKey) == jobId then
   redis.call('DEL', dedupKey, dedupNextKey)
 end
-return ${V.deleted}
+return { ${V.deleted}, droppedNext }
+`,
+  /**
+   * KEYS — the queue's sorted-set indexes outside the snapshot (`maxSnapshotZsetSize`), all with the
+   * queue prefix (one slot in a cluster). ARGV — candidate ids. Reply: per id 1 — it is in one of them
+   * (alive), 0 — not. A job found here is not passed to `checkAndDelete`, whose batch is sized for
+   * a walk of the lists that such a job never reaches.
+   */
+  inSortedSets: `
+local reply = {}
+for i, id in ipairs(ARGV) do
+  reply[i] = 0
+  for _, key in ipairs(KEYS) do
+    if redis.call('TYPE', key)['ok'] == 'zset' and redis.call('ZSCORE', key, id) then
+      reply[i] = 1
+      break
+    end
+  end
+end
+return reply
+`,
+  /** KEYS[1] — the shared run state. Reply: `{seconds, microseconds}` of the server TIME, then the fields and values. */
+  loadRunState: `
+local t = redis.call('TIME')
+local reply = { t[1], t[2] }
+for _, item in ipairs(redis.call('HGETALL', KEYS[1])) do
+  reply[#reply + 1] = item
+end
+return reply
+`,
+  /**
+   * KEYS[1] — the run lock, KEYS[2] — the shared run state (the lock's hash tag: one slot). ARGV: the
+   * lock token, the state TTL ms, then fields and values. Written only while OUR lock is held: a run
+   * whose lock expired and was taken by another does not overwrite that run's state. Reply 1 — written.
+   */
+  saveRunState: `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+redis.call('DEL', KEYS[2])
+for i = 3, #ARGV, 2 do
+  redis.call('HSET', KEYS[2], ARGV[i], ARGV[i + 1])
+end
+if #ARGV > 2 then
+  redis.call('PEXPIRE', KEYS[2], ARGV[2])
+end
+return 1
 `,
   /**
    * KEYS[1] — `P:meta` (only for routing in a cluster: the slot of the prefix's hash tag).

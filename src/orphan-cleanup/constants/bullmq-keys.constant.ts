@@ -33,6 +33,42 @@ export const BULLMQ_KEYS = {
    * lets through everything that is not in the list.
    */
   JOB_SHAPE_FIELDS: ['name', 'opts'],
+  /**
+   * Every field BullMQ 5.72 to 6.7 writes into a job hash: storeJob.lua (`name`, `data`, `opts`,
+   * `timestamp`, `delay`, `priority` and the optional `parentKey`, `parent`, `rjk`, `deid`, `pb`)
+   * and the later writes of the job scripts and `Job` (progress, the finish fields, the attempt
+   * counters `ats`/`atm`/`stc`, `defa`, `nrjid`, the telemetry `tm`). A hash WITHOUT `timestamp` is
+   * deleted (with `deleteUntimestamped`) only if every one of its fields is here: that is what a
+   * late write into a deleted job leaves. A foreign hash (`{owner, counter}`) in the queue key space
+   * is `notJob`. A spec drives real BullMQ through its job life cycle and checks that every field it
+   * writes is in the list, for every BullMQ the suite runs against.
+   */
+  JOB_HASH_FIELDS: [
+    'name',
+    'data',
+    'opts',
+    'timestamp',
+    'delay',
+    'priority',
+    'parentKey',
+    'parent',
+    'rjk',
+    'deid',
+    'pb',
+    'progress',
+    'processedOn',
+    'finishedOn',
+    'returnvalue',
+    'failedReason',
+    'stacktrace',
+    'attemptsMade',
+    'ats',
+    'atm',
+    'stc',
+    'defa',
+    'nrjid',
+    'tm',
+  ],
   /** `<jobKey>:lock` — the lock of the worker holding the job; a live lock means the job is alive. */
   JOB_LOCK_SUFFIX: 'lock',
   /**

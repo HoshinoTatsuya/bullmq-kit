@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
 
-import { Queue } from 'bullmq';
+import { Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
+import { LuaScript } from '../lua-script';
+import { BULLMQ_SUPPORTED_VERSIONS } from '../orphan-cleanup/constants/bullmq-supported-versions.constant';
+import { OrphanedJobsCleanup } from '../orphan-cleanup/orphaned-jobs-cleanup';
 import { awaitQueueMeta } from '../testing/await-queue-meta';
+import { INSPECT_SCRIPTS } from './inspect-scripts.constant';
 import { QueueInspector } from './queue-inspector';
 import { toPrometheus } from './to-prometheus';
 
@@ -209,6 +213,7 @@ describeRedis('QueueInspector [needs REDIS_TEST_URL]', () => {
     const text = toPrometheus([
       {
         prefix: 'a"b\\c',
+        known: true,
         counts: {
           wait: 0,
           active: 0,
@@ -225,10 +230,203 @@ describeRedis('QueueInspector [needs REDIS_TEST_URL]', () => {
         oldestWaitAgeMs: null,
         delayedOverdueMs: null,
         failedIncrease: null,
+        failedNetChange: null,
+        failedTotal: null,
         orphans: null,
+        orphansNote: null,
       },
     ]);
     expect(text).toContain('queue="a\\"b\\\\c"');
+  });
+
+  const connection = () => {
+    const { hostname, port } = new URL(url as string);
+    return { host: hostname, port: Number(port), maxRetriesPerRequest: null };
+  };
+  const hourAgo = () => String(Date.now() - 3_600_000);
+
+  it('a fresh lifo job does not hide an hour-old backlog: the tail end is read, not only the last job', async () => {
+    await queue.add('old', {}, { jobId: 'old-1' });
+    await queue.add('old', {}, { jobId: 'old-2' });
+    await redis.hset(`${prefix()}:old-1`, 'timestamp', hourAgo());
+    await redis.hset(`${prefix()}:old-2`, 'timestamp', hourAgo());
+    for (let i = 0; i < 3; i += 1) {
+      await queue.add('urgent', {}, { jobId: `lifo-${i}`, lifo: true });
+    }
+    // BullMQ pushes lifo jobs at the tail, where Workers take from.
+    expect(await redis.lindex(`${prefix()}:wait`, -1)).toBe('lifo-2');
+    const [health] = await new QueueInspector(redis, { queuePrefixes: [prefix()] }).inspect();
+    expect(health?.oldestWaitAgeMs).toBeGreaterThan(3_500_000);
+    // Only lifo jobs: the oldest is at the head.
+    await queue.drain();
+    await queue.add('first', {}, { jobId: 'lifo-old', lifo: true });
+    await redis.hset(`${prefix()}:lifo-old`, 'timestamp', hourAgo());
+    for (let i = 0; i < 3; i += 1) {
+      await queue.add('urgent', {}, { jobId: `lifo-new-${i}`, lifo: true });
+    }
+    const [lifoOnly] = await new QueueInspector(redis, {
+      queuePrefixes: [prefix()],
+      maxWaitScan: 1,
+    }).inspect();
+    expect(lifoOnly?.oldestWaitAgeMs).toBeGreaterThan(3_500_000);
+  });
+
+  it('prioritized jobs count: the oldest of every priority level, not only of the top one', async () => {
+    await queue.add('top', {}, { jobId: 'top', priority: 1 });
+    await queue.add('low', {}, { jobId: 'low-old', priority: 9 });
+    await queue.add('low', {}, { jobId: 'low-new', priority: 9 });
+    await redis.hset(`${prefix()}:low-old`, 'timestamp', hourAgo());
+    const [health] = await new QueueInspector(redis, { queuePrefixes: [prefix()] }).inspect();
+    expect(health?.counts.prioritized).toBe(3);
+    expect(health?.oldestWaitAgeMs).toBeGreaterThan(3_500_000);
+    const [capped] = await new QueueInspector(redis, { queuePrefixes: [prefix()], maxWaitScan: 1 }).inspect();
+    expect(capped?.oldestWaitAgeMs).toBeLessThan(60_000);
+  });
+
+  const failing = (extra: Record<string, unknown> = {}): Worker =>
+    new Worker(
+      name,
+      async (): Promise<unknown> => {
+        throw new Error('boom');
+      },
+      { connection: connection(), ...extra },
+    );
+  const failures = async (worker: Worker, count: number) => {
+    let seen = 0;
+    await new Promise<void>((resolve) => {
+      worker.on('failed', () => {
+        seen += 1;
+        if (seen === count) {
+          resolve();
+        }
+      });
+    });
+  };
+
+  it('failedIncrease is never negative: removed and retried failed jobs show in failedNetChange only', async () => {
+    const worker = failing();
+    const failed = failures(worker, 3);
+    await queue.addBulk([1, 2, 3].map((i) => ({ name: 'j', data: {}, opts: { jobId: `f${i}` } })));
+    await failed;
+    await worker.close();
+    const inspector = new QueueInspector(redis, { queuePrefixes: [prefix()] });
+    const [first] = await inspector.inspect();
+    expect(first).toMatchObject({ failedIncrease: null, failedNetChange: null, failedTotal: null });
+    await (await queue.getJob('f1'))?.remove();
+    await (await queue.getJob('f2'))?.retry('failed');
+    const [second] = await inspector.inspect();
+    expect(second).toMatchObject({ failedIncrease: 0, failedNetChange: -2 });
+  });
+
+  it('with Worker metrics failedIncrease counts failures that retention removed, and failed_total is a counter', async () => {
+    const worker = failing({ metrics: { maxDataPoints: 60 } });
+    const add = (from: number) =>
+      queue.addBulk(
+        [0, 1, 2].map((i) => ({
+          name: 'j',
+          data: {},
+          opts: { jobId: `r${from + i}`, removeOnFail: { count: 2 } },
+        })),
+      );
+    const inspector = new QueueInspector(redis, { queuePrefixes: [prefix()] });
+    let failed = failures(worker, 3);
+    await add(0);
+    await failed;
+    const [first] = await inspector.inspect();
+    failed = failures(worker, 3);
+    await add(10);
+    await failed;
+    await worker.close();
+    const [second] = await inspector.inspect();
+    expect(second?.counts.failed).toBe(2);
+    expect(second).toMatchObject({ failedNetChange: 0, failedIncrease: 3 });
+    expect((second?.failedTotal ?? 0) - (first?.failedTotal ?? 0)).toBe(3);
+    expect(toPrometheus([second as NonNullable<typeof second>])).toContain(
+      `# TYPE bullmq_queue_failed_total counter\nbullmq_queue_failed_total{queue="${prefix()}"} ${second?.failedTotal}`,
+    );
+  });
+
+  it('a prefix with no keys at all (a typo, a queue kept elsewhere) is not known and emits no job counts', async () => {
+    const typo = `${prefix()}-typo`;
+    const [health, real] = await new QueueInspector(redis, { queuePrefixes: [typo, prefix()] }).inspect();
+    expect(health).toMatchObject({ prefix: typo, known: false });
+    expect(real).toMatchObject({ known: true });
+    const text = toPrometheus([health as NonNullable<typeof health>, real as NonNullable<typeof real>]);
+    expect(text).toContain(`bullmq_queue_known{queue="${typo}"} 0`);
+    expect(text).not.toContain(`bullmq_jobs{queue="${typo}"`);
+    expect(text).not.toContain(`bullmq_queue_jobs{queue="${typo}"`);
+    expect(text).toContain(`bullmq_queue_jobs{queue="${prefix()}",state="wait"} 0`);
+  });
+
+  it('orphans of a queue on an unsupported BullMQ version are not "0": null, a note and orphans_measured 0', async () => {
+    const newer = BULLMQ_SUPPORTED_VERSIONS.RANGES.map(({ MAX_MINOR }) => MAX_MINOR).at(
+      -1,
+    ) as readonly number[];
+    await redis.hset(`${prefix()}:meta`, 'version', `bullmq:${newer[0]}.${Number(newer[1]) + 1}.0`);
+    await redis.hset(`${prefix()}:lost`, { name: 'n', data: '{}', opts: '{}', timestamp: hourAgo() });
+    const [health] = await new QueueInspector(redis, {
+      queuePrefixes: [prefix()],
+      orphans: { logger: { log: () => undefined, warn: () => undefined } },
+    }).inspect();
+    expect(health?.orphans).toBeNull();
+    expect(health?.orphansNote).toMatch(/^not counted: BullMQ .* is newer than the last tested minor/);
+    const text = toPrometheus([health as NonNullable<typeof health>]);
+    expect(text).toContain(`bullmq_queue_orphans_measured{queue="${prefix()}"} 0`);
+    expect(text).not.toContain('bullmq_queue_orphans{');
+  });
+
+  it('queues are inspected `concurrency` at a time and orphans counted one at a time, in queue order', async () => {
+    const names = Array.from({ length: 6 }, (_, i) => `${prefix()}-${i}`);
+    for (const each of names) {
+      await redis.hset(
+        `${each}:meta`,
+        'version',
+        (await redis.hget(`${prefix()}:meta`, 'version')) as string,
+      );
+    }
+    let inFlight = 0;
+    let peak = 0;
+    const run = LuaScript.run.bind(LuaScript);
+    jest.spyOn(LuaScript, 'run').mockImplementation(async (client, script, ...args) => {
+      const counted = script === INSPECT_SCRIPTS.queueHealth;
+      if (counted) {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      try {
+        return await run(client, script, ...args);
+      } finally {
+        if (counted) {
+          inFlight -= 1;
+        }
+      }
+    });
+    let runs = 0;
+    let runPeak = 0;
+    const cleanupRun = OrphanedJobsCleanup.prototype.run;
+    jest.spyOn(OrphanedJobsCleanup.prototype, 'run').mockImplementation(async function (
+      this: OrphanedJobsCleanup,
+    ) {
+      runs += 1;
+      runPeak = Math.max(runPeak, runs);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      try {
+        return await cleanupRun.call(this);
+      } finally {
+        runs -= 1;
+      }
+    });
+    const report = await new QueueInspector(redis, {
+      queuePrefixes: names,
+      concurrency: 3,
+      orphans: true,
+    }).inspect();
+    expect(report.map(({ prefix: each }) => each)).toEqual(names);
+    expect(report.map(({ orphans }) => orphans)).toEqual(names.map(() => 0));
+    expect(peak).toBe(3);
+    expect(runPeak).toBe(1);
+    await redis.del(...names.map((each) => `${each}:meta`));
   });
 
   it('an empty queue list and an invalid cap are refused', () => {
@@ -236,5 +434,13 @@ describeRedis('QueueInspector [needs REDIS_TEST_URL]', () => {
     expect(() => new QueueInspector(redis, { queuePrefixes: ['x'], maxActiveScan: 0 })).toThrow(
       'maxActiveScan',
     );
+    for (const field of ['maxWaitScan', 'concurrency', 'orphansConcurrency'] as const) {
+      expect(() => new QueueInspector(redis, { queuePrefixes: ['x'], [field]: 0 })).toThrow(field);
+    }
+    // In a cluster every queue's keys must share a slot.
+    expect(() => new QueueInspector(redis, { queuePrefixes: ['{t}:x', 'x'], cluster: true })).toThrow(
+      "hash tag {…} (BullMQ's own scripts need it too): x",
+    );
+    expect(() => new QueueInspector(redis, { queuePrefixes: ['{t}:x'], cluster: true })).not.toThrow();
   });
 });

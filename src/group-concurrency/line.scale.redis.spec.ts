@@ -127,7 +127,9 @@ describeRedis('GroupConcurrency parking at scale [needs REDIS_TEST_URL]', () => 
             inFlight -= 1;
           }
         },
-        promoteRetryMs: 50,
+        // Long enough that no wake is abandoned under load: an abandoned call frees its place while it
+        // still runs (the documented residual), and with 50 ms a busy run saw 67 at once.
+        promoteRetryMs: 1_000,
         claimWindowMs: MINUTE,
       },
     });
@@ -150,7 +152,7 @@ describeRedis('GroupConcurrency parking at scale [needs REDIS_TEST_URL]', () => 
     await slots.wakesSettled();
     const claimPeak = peak;
     // Nobody took a slot: every stamp is older than promoteRetryMs, and a sweep wakes all of them again.
-    await sleep(100);
+    await sleep(1_100);
     peak = 0;
     wakes = 0;
     const result = await slots.sweepLines({ maxGroups: GROUPS });

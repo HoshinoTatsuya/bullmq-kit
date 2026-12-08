@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { errorText } from '../error-text';
 import { clientKeyPrefix } from '../group-concurrency/client-key-prefix';
+import { redisHashTag } from '../group-concurrency/redis-hash-tag';
 import { BULLMQ_KEYS } from './constants/bullmq-keys.constant';
 import { BULLMQ_SUPPORTED_VERSIONS } from './constants/bullmq-supported-versions.constant';
 import { CLEANUP_DEFAULTS } from './constants/cleanup-defaults.constant';
@@ -39,7 +41,12 @@ interface RunState {
   truncatedBy: StopReason | null;
   readonly unsnapshotted: string[];
   readonly unsupported: UnsupportedQueue[];
+  droppedNext: number;
+  readonly droppedNextKeys: string[];
 }
+
+/** Process-wide: an unsupported BullMQ version is announced once per queue and version. */
+const ANNOUNCED_UNSUPPORTED = new Set<string>();
 
 /**
  * Yield the event loop: `setImmediate`, not `await Promise.resolve()` — the
@@ -77,7 +84,13 @@ const INTERNAL_SUFFIXES: ReadonlySet<string> = new Set(BULLMQ_KEYS.INTERNAL);
  *
  * Scheduling is the caller's (`@Cron`, setInterval): the library does not depend on
  * Nest. Concurrent `run()` calls on one instance are one run (the second call
- * gets the same report); across replicas — `runLockKey`.
+ * gets the same report); across replicas — `runLockKey`. With `runLockKey` the walk state is
+ * kept in Redis next to the lock (`CLEANUP_DEFAULTS.RUN_STATE_TTL_MS`): the replica that wins
+ * the next run continues where the last one stopped.
+ *
+ * Durations (the run cap, the grace of hashes without `timestamp`) are measured with a
+ * monotonic clock: a step of the system clock neither deletes early nor holds a run past its
+ * lock. Observations shared through Redis are in Redis server time.
  */
 export class OrphanedJobsCleanup {
   private readonly _max: number;
@@ -94,24 +107,31 @@ export class OrphanedJobsCleanup {
   private readonly _reportKeysLimit: number;
   private readonly _now: () => number;
   private readonly _scripts: ScriptRunner;
+  /** `<runLockKey>:state` in the lock's hash slot; `undefined` — no lock, the state is process memory. */
+  private readonly _stateKey: string | undefined;
+  /**
+   * Added to `_now()` for observations kept across runs: 0 in process memory; with the shared
+   * state, Redis server time minus `_now()` at the moment the state was loaded.
+   */
+  private _clockOffset = 0;
 
   /**
    * Hash without `timestamp` → when it was first seen as an orphan (only with
-   * `deleteUntimestamped`). Process memory, not Redis: our own keys in the
-   * queue's key space would themselves become candidates. A restart only postpones
+   * `deleteUntimestamped`), by `_now() + _clockOffset`. Process memory, or with `runLockKey`
+   * the shared run state (outside the queue key space). Without the lock a restart postpones
    * the deletion.
    */
-  private readonly _untimestampedSince = new Map<string, number>();
+  private _untimestampedSince = new Map<string, number>();
 
   /**
    * The SCAN position at which a run stopped on a cap, per node and queue.
    * The next run continues from it instead of from zero: otherwise every run
    * would look at the same first keys, and orphans further along the cursor would
-   * never be cleaned up. The node is the client object itself: a node that dropped out of
-   * `scanClients` after a failover takes its cursors with it, and one node's cursor is not
-   * applied to another.
+   * never be cleaned up. The node is its `host:port` (or its place in the list for a client
+   * without them): the id survives a restart and is the same for every replica. A node that
+   * dropped out of `scanClients` after a failover loses its cursors at the end of the run.
    */
-  private readonly _cursors = new WeakMap<CleanupScanner, Map<string, CursorState>>();
+  private _cursors = new Map<string, Map<string, CursorState>>();
 
   /**
    * Queues the node has already walked to the end in the CURRENT walk cycle. A run
@@ -120,7 +140,7 @@ export class OrphanedJobsCleanup {
    * the last nodes of the cluster. A finished node is skipped
    * until all nodes in the list complete the cycle.
    */
-  private readonly _finished = new WeakMap<CleanupScanner, Set<string>>();
+  private _finished = new Map<string, Set<string>>();
 
   /**
    * Candidates collected by a run and not checked before the time cap, per
@@ -130,7 +150,7 @@ export class OrphanedJobsCleanup {
    * indexes and the lock at the moment of deletion, so a job that came alive in the meantime
    * stays.
    */
-  private readonly _pending = new Map<string, string[]>();
+  private _pending = new Map<string, string[]>();
 
   /** Which queue the next run starts with: the one where the previous run stopped. */
   private _resumeQueue = 0;
@@ -187,7 +207,7 @@ export class OrphanedJobsCleanup {
     );
     this._highShare = _options.highOrphanShare ?? CLEANUP_DEFAULTS.HIGH_ORPHAN_SHARE;
     this._deleteUntimestamped = _options.deleteUntimestamped === true;
-    this._now = _options.now ?? Date.now;
+    this._now = _options.now ?? (() => performance.now());
     this._scripts = new ScriptRunner(_redis);
     // An empty node list is a refusal, like an empty queue list: a walk over "nothing"
     // would answer "no orphans", indistinguishable from correct operation.
@@ -217,6 +237,24 @@ export class OrphanedJobsCleanup {
       throw new Error(
         'OrphanedJobsCleanup: the run lock requires a finite maxRunMs — the lock duration is derived from it',
       );
+    }
+    const cluster = _options.cluster ?? (_redis as { isCluster?: unknown }).isCluster === true;
+    const untagged = _options.queuePrefixes.filter((prefix) => redisHashTag(prefix) === null);
+    if (cluster && untagged.length > 0) {
+      // The check script reads a queue's indexes, meta and deduplication keys together: without a
+      // tag they are in different slots, and every queue would be "unsupported" or CROSSSLOT.
+      throw new Error(
+        `OrphanedJobsCleanup: in Redis Cluster a queue prefix needs a hash tag {…} (BullMQ's own scripts need it too): ${untagged.join(', ')}`,
+      );
+    }
+    const lockKey = _options.runLockKey;
+    if (lockKey !== undefined) {
+      if (redisHashTag(lockKey) === null && /[{}]/.test(lockKey)) {
+        throw new Error(
+          `OrphanedJobsCleanup: runLockKey "${lockKey}" has braces but no hash tag: give it one ({…}), its run state must share its slot`,
+        );
+      }
+      this._stateKey = redisHashTag(lockKey) === null ? `{${lockKey}}:state` : `${lockKey}:state`;
     }
   }
 
@@ -259,6 +297,8 @@ export class OrphanedJobsCleanup {
       unsnapshotted: [],
       unsupported: [],
       untimestampedSeen: new Set(),
+      droppedNext: 0,
+      droppedNextKeys: [],
     };
     const lock = await this._takeLock();
     if (lock === false) {
@@ -266,13 +306,17 @@ export class OrphanedJobsCleanup {
       return this._report(state, startedAt, true);
     }
     try {
+      if (lock !== null) {
+        await this._loadState();
+      }
       const scanners = await this._resolveScanners();
+      const nodes = scanners.map((scanner, index) => nodeId(scanner, index));
       const prefixes = this._options.queuePrefixes;
       const first = this._resumeQueue % prefixes.length;
       for (let step = 0; step < prefixes.length; step += 1) {
         const index = (first + step) % prefixes.length;
         const prefix = prefixes[index] as string;
-        await this._cleanupQueue(prefix, scanners, state, startedAt);
+        await this._cleanupQueue(prefix, scanners, nodes, state, startedAt);
         if (state.truncatedBy !== null) {
           // The next run starts with this queue and its saved cursor.
           this._resumeQueue = index;
@@ -288,6 +332,16 @@ export class OrphanedJobsCleanup {
             this._untimestampedSince.delete(key);
           }
         }
+      }
+      // A node that left the list (failover) takes its cursors with it.
+      for (const node of [...this._cursors.keys(), ...this._finished.keys()]) {
+        if (!nodes.includes(node)) {
+          this._cursors.delete(node);
+          this._finished.delete(node);
+        }
+      }
+      if (lock !== null) {
+        await this._saveState(lock);
       }
     } finally {
       if (lock !== null) {
@@ -311,27 +365,139 @@ export class OrphanedJobsCleanup {
     return scanners;
   }
 
-  private _finishedOf(scanner: CleanupScanner): Set<string> {
-    let finished = this._finished.get(scanner);
+  private _finishedOf(node: string): Set<string> {
+    let finished = this._finished.get(node);
     if (finished === undefined) {
       finished = new Set();
-      this._finished.set(scanner, finished);
+      this._finished.set(node, finished);
     }
     return finished;
   }
 
-  private _cursorsOf(scanner: CleanupScanner): Map<string, CursorState> {
-    let cursors = this._cursors.get(scanner);
+  private _cursorsOf(node: string): Map<string, CursorState> {
+    let cursors = this._cursors.get(node);
     if (cursors === undefined) {
       cursors = new Map();
-      this._cursors.set(scanner, cursors);
+      this._cursors.set(node, cursors);
     }
     return cursors;
+  }
+
+  /** The time observations kept across runs are compared in (see `_clockOffset`). */
+  private _observedAt(): number {
+    return this._now() + this._clockOffset;
+  }
+
+  /**
+   * Replaces the walk state with the one in Redis (another replica may have advanced it). A failure is
+   * not the run's failure: the walk goes on from this process's own state, which only repeats keys.
+   */
+  private async _loadState(): Promise<void> {
+    let reply: unknown;
+    try {
+      reply = await this._scripts.eval(CLEANUP_SCRIPTS.loadRunState, 1, this._stateKey as string);
+    } catch (error) {
+      this._options.logger?.warn(
+        `[OrphanCleanup] the shared run state was not read (continuing from this process): ${errorText(error)}`,
+      );
+      return;
+    }
+    const values = Array.isArray(reply) ? reply.map(String) : [];
+    const serverMs = Number(values[0]) * 1_000 + Math.floor(Number(values[1]) / 1_000);
+    this._clockOffset = Number.isFinite(serverMs) ? serverMs - this._now() : 0;
+    const cursors = new Map<string, Map<string, CursorState>>();
+    const finished = new Map<string, Set<string>>();
+    const pending = new Map<string, string[]>();
+    const untimestamped = new Map<string, number>();
+    let resume = 0;
+    for (let index = 2; index + 1 < values.length; index += 2) {
+      let field: unknown;
+      let value: unknown;
+      try {
+        field = JSON.parse(values[index] as string);
+        value = JSON.parse(values[index + 1] as string);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(field) || !field.every((part) => typeof part === 'string')) {
+        continue;
+      }
+      const [kind, first, second] = field as string[];
+      if (kind === 'c' && first !== undefined && second !== undefined && isCursorState(value)) {
+        const node = cursors.get(first) ?? new Map<string, CursorState>();
+        node.set(second, value);
+        cursors.set(first, node);
+      } else if (kind === 'f' && first !== undefined && second !== undefined) {
+        const node = finished.get(first) ?? new Set<string>();
+        node.add(second);
+        finished.set(first, node);
+      } else if (kind === 'p' && first !== undefined && Array.isArray(value)) {
+        pending.set(first, value.map(String));
+      } else if (kind === 'u' && first !== undefined && typeof value === 'number') {
+        untimestamped.set(first, value);
+      } else if (kind === 'r' && typeof value === 'string') {
+        resume = Math.max(0, this._options.queuePrefixes.indexOf(value));
+      }
+    }
+    this._cursors = cursors;
+    this._finished = finished;
+    this._pending = pending;
+    this._untimestampedSince = untimestamped;
+    this._resumeQueue = resume;
+  }
+
+  /** Writes the walk state next to the lock while it is still ours. A failure is a warning. */
+  private async _saveState(token: string): Promise<void> {
+    const pairs: string[] = [];
+    const put = (field: readonly string[], value: unknown) => {
+      pairs.push(JSON.stringify(field), JSON.stringify(value));
+    };
+    put(['r'], this._options.queuePrefixes[this._resumeQueue % this._options.queuePrefixes.length]);
+    for (const [node, byQueue] of this._cursors) {
+      for (const [prefix, cursor] of byQueue) {
+        put(['c', node, prefix], cursor);
+      }
+    }
+    for (const [node, prefixes] of this._finished) {
+      for (const prefix of prefixes) {
+        put(['f', node, prefix], 1);
+      }
+    }
+    let pendingLeft: number = CLEANUP_DEFAULTS.MAX_SHARED_PENDING;
+    for (const [prefix, ids] of this._pending) {
+      const kept = ids.slice(0, pendingLeft);
+      pendingLeft -= kept.length;
+      if (kept.length > 0) {
+        put(['p', prefix], kept);
+      }
+    }
+    for (const [key, since] of [...this._untimestampedSince].slice(
+      0,
+      CLEANUP_DEFAULTS.MAX_SHARED_UNTIMESTAMPED,
+    )) {
+      put(['u', key], since);
+    }
+    try {
+      await this._scripts.eval(
+        CLEANUP_SCRIPTS.saveRunState,
+        2,
+        this._options.runLockKey as string,
+        this._stateKey as string,
+        token,
+        CLEANUP_DEFAULTS.RUN_STATE_TTL_MS,
+        ...pairs,
+      );
+    } catch (error) {
+      this._options.logger?.warn(
+        `[OrphanCleanup] the shared run state was not written (the next run repeats part of the walk): ${errorText(error)}`,
+      );
+    }
   }
 
   private async _cleanupQueue(
     prefix: string,
     scanners: readonly CleanupScanner[],
+    nodes: readonly string[],
     state: RunState,
     startedAt: number,
   ): Promise<void> {
@@ -349,16 +515,16 @@ export class OrphanedJobsCleanup {
       // `meta` is not a hash (WRONGTYPE) or Redis refused: this queue is not cleaned,
       // the others are. An exception would fail the whole run, and the queues after
       // this one would never be cleaned.
-      state.unsupported.push({
-        prefix,
-        version: null,
-        reason: `queue meta is unreadable: ${errorText(error)}`,
-      });
+      const reason = `queue meta is unreadable: ${errorText(error)}`;
+      state.unsupported.push({ prefix, version: null, reason });
+      this._announceUnsupported(prefix, 'meta unreadable', reason);
       return;
     }
     const reason = unsupportedBullmqVersion(raw);
     if (reason !== null) {
-      state.unsupported.push({ prefix, version: typeof raw === 'string' ? raw : null, reason });
+      const version = typeof raw === 'string' ? raw : null;
+      state.unsupported.push({ prefix, version, reason });
+      this._announceUnsupported(prefix, version, reason);
       return;
     }
     // The index snapshot comes BEFORE the hash walk: a hash and its index entry are created
@@ -396,18 +562,19 @@ export class OrphanedJobsCleanup {
     // Prefixes of possible nested queues: keys `<prefix>:<P>:meta` and `<prefix>:<P>:id`.
     const nestedSuspects = new Set<string>();
     const pattern = `${escapeGlob(prefix)}:*`;
-    if (scanners.every((scanner) => this._finished.get(scanner)?.has(prefix) === true)) {
+    if (nodes.every((node) => this._finished.get(node)?.has(prefix) === true)) {
       // All nodes in the list finished the cycle — the next one starts from zero on each.
-      for (const scanner of scanners) {
-        this._finished.get(scanner)?.delete(prefix);
+      for (const node of nodes) {
+        this._finished.get(node)?.delete(prefix);
       }
     }
-    scanning: for (const scanner of scanners) {
-      const finished = this._finishedOf(scanner);
+    scanning: for (const [position, scanner] of scanners.entries()) {
+      const node = nodes[position] as string;
+      const finished = this._finishedOf(node);
       if (finished.has(prefix)) {
         continue;
       }
-      const cursors = this._cursorsOf(scanner);
+      const cursors = this._cursorsOf(node);
       const saved = cursors.get(prefix);
       let cursor = saved?.cursor ?? SCAN_CURSOR_START;
       // Keys of the page where the previous run stopped that were already looked at.
@@ -461,14 +628,81 @@ export class OrphanedJobsCleanup {
     if (nested.length > 0) {
       // Jobs of a nested queue cannot be told from orphans by this queue's indexes: until
       // it is moved out of the key space, this queue is not cleaned at all.
-      state.unsupported.push({
-        prefix,
-        version: raw as string,
-        reason: `the queue key space contains other BullMQ queues (nested prefix): ${nested.join(', ')}`,
-      });
+      const reason = `the queue key space contains other BullMQ queues (nested prefix): ${nested.join(', ')}`;
+      state.unsupported.push({ prefix, version: raw as string, reason });
+      this._announceUnsupported(prefix, 'nested', reason);
       return;
     }
-    await this._verifyAndDelete(prefix, candidates, snapshot.listLength, state, startedAt);
+    const unsnapshottedSets = state.unsnapshotted.filter((key) =>
+      BULLMQ_KEYS.ZSET_STATUSES.some((status) => key === `${prefix}:${status}`),
+    );
+    const remaining = await this._dropAliveInSortedSets(prefix, candidates, unsnapshottedSets, state);
+    await this._verifyAndDelete(prefix, remaining, snapshot.listLength, state, startedAt);
+  }
+
+  /**
+   * Candidates that are in a sorted set outside the snapshot (a huge `completed`) are alive: found in
+   * one script per `ZSET_PREFILTER_BATCH` ids, they never reach the check-and-delete batches, whose
+   * size is cut for a walk of the lists such a job never needs. Without the pre-pass thousands of
+   * live `completed` jobs went one script per pipeline: a round trip each.
+   */
+  private async _dropAliveInSortedSets(
+    prefix: string,
+    candidates: readonly string[],
+    sortedSets: readonly string[],
+    state: RunState,
+  ): Promise<readonly string[]> {
+    if (sortedSets.length === 0 || candidates.length === 0) {
+      return candidates;
+    }
+    const remaining: string[] = [];
+    for (let start = 0; start < candidates.length; start += CLEANUP_DEFAULTS.ZSET_PREFILTER_BATCH) {
+      const batch = candidates.slice(start, start + CLEANUP_DEFAULTS.ZSET_PREFILTER_BATCH);
+      let flags: unknown;
+      try {
+        flags = await this._scripts.eval(
+          CLEANUP_SCRIPTS.inSortedSets,
+          sortedSets.length,
+          ...sortedSets,
+          ...batch,
+        );
+      } catch {
+        // Not "alive" and not "gone": the check-and-delete script looks at them one by one.
+        remaining.push(...batch);
+        continue;
+      }
+      for (const [index, jobId] of batch.entries()) {
+        if (Array.isArray(flags) && Number(flags[index]) === 1) {
+          this._untimestampedSince.delete(`${prefix}:${jobId}`);
+          this._keep(state, 'alive', `${prefix}:${jobId}`);
+        } else {
+          remaining.push(jobId);
+        }
+      }
+      await yieldToEventLoop();
+    }
+    return remaining;
+  }
+
+  /**
+   * A queue left out of the cleanup (an unsupported BullMQ version, unreadable meta, a nested queue)
+   * stays out until something changes: it is in the report and, with a logger, in its warnings.
+   * Without a logger it is a process warning (`BULLMQ_KIT_UNSUPPORTED_VERSION`, printed to stderr by
+   * Node's default handler), once per queue and cause (the version): a routine BullMQ minor bump must
+   * not read as "no orphans".
+   */
+  private _announceUnsupported(prefix: string, cause: string | null, reason: string): void {
+    if (this._options.logger !== undefined) {
+      return;
+    }
+    const id = `${prefix}\0${cause ?? ''}`;
+    if (ANNOUNCED_UNSUPPORTED.has(id)) {
+      return;
+    }
+    ANNOUNCED_UNSUPPORTED.add(id);
+    process.emitWarning(`OrphanedJobsCleanup: queue ${prefix} is not cleaned: ${reason}`, {
+      code: 'BULLMQ_KIT_UNSUPPORTED_VERSION',
+    });
   }
 
   /** Which of the suspected prefixes are BullMQ queues (markers — `BULLMQ_KEYS.NESTED_QUEUE_*`). */
@@ -591,7 +825,7 @@ export class OrphanedJobsCleanup {
         return;
       }
       const batch = jobIds.slice(start, start + batchSize);
-      const now = this._now();
+      const now = this._observedAt();
       const calls = batch.map((jobId): readonly [number, ...(string | number)[]] => {
         const jobKey = `${prefix}:${jobId}`;
         const since = this._untimestampedSince.get(jobKey);
@@ -620,7 +854,19 @@ export class OrphanedJobsCleanup {
           this._keep(state, 'errors', `${prefix}:${jobId}`);
           continue;
         }
-        this._account(state, `${prefix}:${jobId}`, Number(reply[1]), now);
+        const value = reply[1];
+        const verdict = Number(Array.isArray(value) ? value[0] : value);
+        const droppedNext = Array.isArray(value) ? String(value[1] ?? '') : '';
+        if (
+          droppedNext !== '' &&
+          (verdict === ORPHAN_VERDICT.deleted || verdict === ORPHAN_VERDICT.wouldDelete)
+        ) {
+          state.droppedNext++;
+          if (state.droppedNextKeys.length < this._reportKeysLimit) {
+            state.droppedNextKeys.push(droppedNext);
+          }
+        }
+        this._account(state, `${prefix}:${jobId}`, verdict, now);
       }
       await yieldToEventLoop();
     }
@@ -629,10 +875,14 @@ export class OrphanedJobsCleanup {
   private _account(state: RunState, key: string, verdict: number, now: number): void {
     if (verdict === ORPHAN_VERDICT.untimestamped) {
       state.untimestampedSeen.add(key);
+      const cap =
+        this._stateKey === undefined
+          ? CLEANUP_DEFAULTS.MAX_UNTIMESTAMPED_TRACKED
+          : CLEANUP_DEFAULTS.MAX_SHARED_UNTIMESTAMPED;
       if (
         this._deleteUntimestamped &&
         !this._untimestampedSince.has(key) &&
-        this._untimestampedSince.size < CLEANUP_DEFAULTS.MAX_UNTIMESTAMPED_TRACKED
+        this._untimestampedSince.size < cap
       ) {
         this._untimestampedSince.set(key, now);
       }
@@ -715,6 +965,8 @@ export class OrphanedJobsCleanup {
       unsnapshottedIndexes: state.unsnapshotted,
       unsupportedQueues: state.unsupported,
       lockedOut,
+      droppedDeduplicationNext: state.droppedNext,
+      droppedDeduplicationNextKeys: state.droppedNextKeys,
     };
   }
 
@@ -744,6 +996,12 @@ export class OrphanedJobsCleanup {
     for (const queue of report.unsupportedQueues) {
       logger.warn(`[OrphanCleanup] queue ${queue.prefix} was not cleaned: ${queue.reason}`);
     }
+    if (report.droppedDeduplicationNext > 0) {
+      logger.warn(
+        `[OrphanCleanup] ${report.droppedDeduplicationNext} deferred deduplication job(s) dropped with their orphan` +
+          ` (${report.dryRun ? 'would be dropped' : 'dropped'}, as BullMQ does on removal): ${report.droppedDeduplicationNextKeys.join(', ')}`,
+      );
+    }
     if (report.unsnapshottedIndexes.length > 0) {
       logger.warn(
         `[OrphanCleanup] indexes above the snapshot cap: ${report.unsnapshottedIndexes.join(', ')}` +
@@ -751,6 +1009,23 @@ export class OrphanedJobsCleanup {
       );
     }
   }
+}
+
+/** A node's id in the walk state: `host:port` of an ioredis client, otherwise its place in the list. */
+function nodeId(scanner: CleanupScanner, index: number): string {
+  const options = (scanner as { options?: { host?: unknown; port?: unknown } }).options;
+  return typeof options?.host === 'string' && options.port !== undefined
+    ? `${options.host}:${String(options.port)}`
+    : `#${index}`;
+}
+
+function isCursorState(value: unknown): value is CursorState {
+  const candidate = value as { cursor?: unknown; done?: unknown } | null;
+  return (
+    typeof candidate?.cursor === 'string' &&
+    Array.isArray(candidate.done) &&
+    candidate.done.every((key) => typeof key === 'string')
+  );
 }
 
 function positive(name: string, value: number): number {

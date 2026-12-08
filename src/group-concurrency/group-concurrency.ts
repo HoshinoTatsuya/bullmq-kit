@@ -18,11 +18,11 @@ import type { LineSweepResult } from './line-sweep-result.type';
 import type { ParkOptions } from './park-options.type';
 import type { ParkResult } from './park-result.type';
 import { redisHashTag } from './redis-hash-tag';
+import { runLeased } from './run-leased';
 import { GROUP_CONCURRENCY_SCRIPTS, SCRIPT_REPLY } from './scripts.constant';
 import { settleWithin } from './settle-within';
 import { SlotLease } from './slot-lease';
 import { SlotLostError } from './slot-lost.error';
-import { SlotLostDuringWorkError } from './slot-lost-during-work.error';
 import { SlotWaiters } from './slot-waiters';
 import type { WaitForSlotOptions } from './wait-for-slot-options.type';
 import { WITH_SLOT } from './with-slot.constant';
@@ -884,37 +884,17 @@ export class GroupConcurrency {
     work: (signal: AbortSignal) => Promise<T>,
     release: boolean,
   ): Promise<T> {
-    const controller = new AbortController();
-    const lease = new SlotLease(
-      ttlMs,
-      sentAt,
-      () => this.heartbeat(group, holder, ttlMs),
-      (reason) => controller.abort(new SlotLostError(group, holder, reason)),
+    return await runLeased(
+      {
+        group,
+        holder,
+        ttlMs,
+        sentAt,
+        heartbeat: () => this.heartbeat(group, holder, ttlMs),
+        release: release ? () => this.release(group, holder) : undefined,
+      },
+      work,
     );
-    lease.start();
-    try {
-      const value = await work(controller.signal);
-      // The work returned, but the slot was lost during it (the work did not listen to the signal
-      // or could not abort a call already in progress): others may already have entered the group.
-      // Answering `acquired` would be a silent success, indistinguishable from work under the slot.
-      if (controller.signal.aborted) {
-        throw new SlotLostDuringWorkError(controller.signal.reason as SlotLostError, value);
-      }
-      return value;
-    } finally {
-      lease.stop();
-      if (release) {
-        // Bounded by how long the slot can still exist: after a loss that is at most the loss margin
-        // (`ttlMs / 10`), not another whole `ttlMs` — a release after the slot expired frees nothing. The
-        // release is still sent (its errors swallowed), so it lands if the network comes back in time.
-        const releasing = this.release(group, holder);
-        releasing.catch(() => undefined);
-        const left = Math.ceil(lease.remainingMs());
-        if (left > 0) {
-          await settleWithin(releasing, left);
-        }
-      }
-    }
   }
 
   /**

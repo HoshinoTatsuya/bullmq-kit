@@ -2,8 +2,12 @@ import { ACQUIRE_OUTCOME } from '../group-concurrency/acquire-outcome.constant';
 import type { AcquireOutcome } from '../group-concurrency/acquire-outcome.type';
 import { clientKeyPrefix } from '../group-concurrency/client-key-prefix';
 import type { GroupConcurrencyRedis } from '../group-concurrency/group-concurrency-redis.type';
+import { invokeHook } from '../group-concurrency/invoke-hook';
 import { redisHashTag } from '../group-concurrency/redis-hash-tag';
+import { runLeased } from '../group-concurrency/run-leased';
+import { SlotLease } from '../group-concurrency/slot-lease';
 import { WITH_SLOT } from '../group-concurrency/with-slot.constant';
+import type { WithSlotResult } from '../group-concurrency/with-slot-result.type';
 import { LuaScript } from '../lua-script';
 import type { FairAcquireResult } from './fair-acquire-result.type';
 import type { FairShareOptions } from './fair-share-options.type';
@@ -19,8 +23,13 @@ import type { FairSlot } from './fair-slot.type';
  *
  * The pool is a set of holders with a TTL (as in `GroupConcurrency`): a release is
  * idempotent, a crashed holder frees its slot by TTL, time is the Redis
- * server's. The `retryAfterMs` hint is the worst case; for a deferred retry use
- * `acquireOrDelay` (exponential from a small delay).
+ * server's. The `retryAfterMs` hint is when the refusal's reason can end without other activity;
+ * for a deferred retry use `acquireOrDelay` (exponential from a small delay).
+ *
+ * Holding a slot: `heartbeat` extends a live one and answers `false` for one that is gone (a repeated
+ * `acquire` would take a new slot instead and hide the loss); `withSlot` renews, aborts the work on
+ * loss and releases, as in `GroupConcurrency`. There is no waiting for a slot, no line and no
+ * parking here (`acquireOrPark` takes a `GroupConcurrency`).
  */
 export class FairShare {
   public constructor(
@@ -58,6 +67,10 @@ export class FairShare {
     if (!Number.isInteger(waitTtl) || waitTtl <= 0) {
       throw new Error(`waitTtlMs must be an integer greater than zero, got ${waitTtl}`);
     }
+    const pending = slot.pending ?? -1;
+    if (slot.pending !== undefined && (!Number.isInteger(pending) || pending < 1)) {
+      throw new Error(`pending must be an integer of at least 1, got ${slot.pending}`);
+    }
     const reply = await LuaScript.run(
       this._redis,
       FAIR_SHARE_SCRIPTS.acquire,
@@ -69,6 +82,7 @@ export class FairShare {
       slot.poolLimit,
       weight,
       waitTtl,
+      pending,
     );
     if (!Array.isArray(reply) || reply.length !== 4) {
       throw new Error(`unexpected reply from the pool script: ${String(reply)}`);
@@ -84,12 +98,71 @@ export class FairShare {
       throw new Error(`unexpected reply from the pool script: code ${String(reply[0])}`);
     }
     const wait = Number(reply[1]);
+    const hook = this._options.onOutcome;
+    if (hook !== undefined) {
+      invokeHook(() => hook(group, outcome, pool));
+    }
     return {
       outcome,
       retryAfterMs: outcome === ACQUIRE_OUTCOME.limit && wait >= 0 ? wait : null,
       share: Number(reply[2]),
       held: Number(reply[3]),
     };
+  }
+
+  /**
+   * Extend the holder's LIVE slot. `false` means there is no slot (released or expired): take a new one
+   * with `acquire`. Unlike a repeated `acquire`, which re-takes an expired slot (`acquired`), this
+   * reports the loss.
+   */
+  public async heartbeat(pool: string, group: string, holder: string, ttlMs: number): Promise<boolean> {
+    if (!Number.isInteger(ttlMs) || ttlMs <= 0 || ttlMs > WITH_SLOT.MAX_TTL_MS) {
+      throw new Error(`ttlMs must be an integer from 1 to ${WITH_SLOT.MAX_TTL_MS}, got ${ttlMs}`);
+    }
+    const reply = await LuaScript.run(
+      this._redis,
+      FAIR_SHARE_SCRIPTS.heartbeat,
+      3,
+      ...this._keys(pool),
+      FairShare._name('group', group),
+      FairShare._name('holder', holder),
+      ttlMs,
+    );
+    return Number(reply) === 1;
+  }
+
+  /**
+   * Work in a pool slot: acquire, renew every `ttlMs / 3`, abort the work's signal on loss and release in
+   * `finally` — the same lease as `GroupConcurrency.withSlot` (a loss after the work returned rejects
+   * with `SlotLostDuringWorkError`; a `held` slot is renewed but not released; the release waits at most
+   * as long as the slot can still exist). If the pool refuses, the work does not start: `limit` with the
+   * hint.
+   */
+  public async withSlot<T>(
+    pool: string,
+    group: string,
+    holder: string,
+    slot: FairSlot,
+    work: (signal: AbortSignal) => Promise<T>,
+  ): Promise<WithSlotResult<T>> {
+    const sentAt = SlotLease.now();
+    const taken = await this.acquire(pool, group, holder, slot);
+    if (taken.outcome === ACQUIRE_OUTCOME.limit) {
+      return { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs: taken.retryAfterMs };
+    }
+    const value = await runLeased(
+      {
+        group,
+        holder,
+        ttlMs: slot.ttlMs,
+        sentAt,
+        heartbeat: () => this.heartbeat(pool, group, holder, slot.ttlMs),
+        release:
+          taken.outcome === ACQUIRE_OUTCOME.acquired ? () => this.release(pool, group, holder) : undefined,
+      },
+      work,
+    );
+    return { outcome: taken.outcome, value };
   }
 
   /** Release the group holder's slot. Idempotent. `true` means the slot existed. */

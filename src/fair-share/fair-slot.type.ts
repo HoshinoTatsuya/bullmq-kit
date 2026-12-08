@@ -12,4 +12,13 @@ export interface FairSlot {
    * otherwise it "disappears" between retries, and a large group takes the whole pool.
    */
   readonly waitTtlMs?: number;
+  /**
+   * How many of the group's jobs wait for a slot, this one included (an integer ≥ 1; not known by
+   * default). A waiting group stays waiting after a grant while it is below its share, so that a
+   * larger group does not fill the pool behind its first slot; `pending: 1` says this was its last
+   * job, so it stops blocking others at once instead of after `waitTtlMs`. `pending` above 1 on a
+   * grant below the share makes the group waiting (for `waitTtlMs`) even if it was never refused:
+   * otherwise a group that got its first slots from a pool with room does not count as wanting more.
+   */
+  readonly pending?: number;
 }

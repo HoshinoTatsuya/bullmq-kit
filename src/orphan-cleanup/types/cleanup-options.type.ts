@@ -74,8 +74,21 @@ export interface OrphanedJobsCleanupOptions {
    * Run lock key (`SET NX PX`). Otherwise several replicas with one schedule
    * start the cleanup at the same time — the same work N times and N-fold load on
    * Redis. If it is held, the run is not done (`lockedOut: true`). The TTL is `maxRunMs` plus
-   * a margin; only our own lock is released.
+   * a margin; only our own lock is released. With the lock, the walk state (cursors, carried-over
+   * candidates, sightings of hashes without `timestamp`) is kept in Redis at `<runLockKey>:state`
+   * (or `{<runLockKey>}:state` for a key without a hash tag, so that both share a slot) for
+   * `CLEANUP_DEFAULTS.RUN_STATE_TTL_MS`: whichever replica wins the next run continues the walk.
+   * Keep the key outside the queue key spaces.
    */
   readonly runLockKey?: string;
+  /**
+   * Redis Cluster: every queue prefix must carry a hash tag `{…}` (refused in the constructor
+   * otherwise). By default taken from the client (`isCluster` on an ioredis Cluster).
+   */
+  readonly cluster?: boolean;
+  /**
+   * The clock for durations, ms (the run cap, the grace of hashes without `timestamp`); a monotonic
+   * one by default (`performance.now()`), so that a step of the system clock changes neither. For tests.
+   */
   readonly now?: () => number;
 }

@@ -81,6 +81,24 @@ export const CLEANUP_DEFAULTS = {
   REPORT_KEYS_LIMIT: 100,
   /** Run lock TTL margin above `maxRunMs`: the last batch finishes after the time check. */
   RUN_LOCK_MARGIN_MS: 30_000,
+  /**
+   * With `runLockKey` the walk state (SCAN cursors per node and queue, finished nodes, carried-over
+   * candidates, the queue to resume with, hashes without `timestamp` waiting for their second
+   * sighting) is kept in Redis next to the lock, so that the replica that wins the next run (or a
+   * restarted process) continues the walk instead of starting at zero. It expires this long after
+   * the last run: a cleanup scheduled less often than weekly starts its walk over each time.
+   */
+  RUN_STATE_TTL_MS: 604_800_000,
+  /** Cap on the carried-over candidates kept in the shared run state (the rest are found by the next cycle). */
+  MAX_SHARED_PENDING: 10_000,
+  /** Cap on hashes without `timestamp` tracked in the shared run state (above it their deletion is postponed). */
+  MAX_SHARED_UNTIMESTAMPED: 10_000,
+  /**
+   * Candidates checked against the sorted sets outside the snapshot in one script before the
+   * check-and-delete batches: a job found there is alive, and it does not shrink the batches that
+   * the list walk sizes.
+   */
+  ZSET_PREFILTER_BATCH: 500,
 } as const;
 
 deepFreeze(CLEANUP_DEFAULTS);

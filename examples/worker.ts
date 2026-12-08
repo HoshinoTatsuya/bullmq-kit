@@ -60,6 +60,6 @@ process.once('SIGTERM', () => {
 
 export async function replayDeadLetters(): Promise<void> {
   for (const entry of await dead.getJobs(['wait'])) {
-    await retryDeadLetter(entry, queue); // 'retried' (same job) or 'readded' (same id)
+    await retryDeadLetter(entry, queue); // 'retried' (same job), 'readded' (same id) or 'already-retried'
   }
 }

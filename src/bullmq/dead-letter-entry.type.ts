@@ -1,3 +1,5 @@
+import type { DeadLetterReplay } from './dead-letter-replay.type';
+
 /** Data of a dead-letter queue job: the original job and why it died. */
 export interface DeadLetterEntry {
   /** Name of the original queue. */
@@ -12,4 +14,6 @@ export interface DeadLetterEntry {
   readonly attemptsMade: number;
   /** Time of the final failure (BullMQ `finishedOn`), ms; `null` — not recorded. */
   readonly failedAt: number | null;
+  /** Written by `retryDeadLetter`: absent until the entry is replayed. */
+  readonly replay?: DeadLetterReplay;
 }

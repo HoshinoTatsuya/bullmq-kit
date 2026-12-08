@@ -1214,12 +1214,38 @@ describeRedis('OrphanedJobsCleanup on BullMQ [needs REDIS_TEST_URL]', () => {
 
     it('a Redis Cluster client without scanClients is refused in the constructor', () => {
       const clusterLike = Object.assign(Object.create(redis) as Redis, { isCluster: true });
-      expect(() => new OrphanedJobsCleanup(clusterLike, { queuePrefixes: [prefix()] })).toThrow(
-        'scanClients',
-      );
+      const tagged = `{t}:${prefix()}`;
+      expect(() => new OrphanedJobsCleanup(clusterLike, { queuePrefixes: [tagged] })).toThrow('scanClients');
       expect(
-        () => new OrphanedJobsCleanup(clusterLike, { queuePrefixes: [prefix()], scanClients: [redis] }),
+        () => new OrphanedJobsCleanup(clusterLike, { queuePrefixes: [tagged], scanClients: [redis] }),
       ).not.toThrow();
+    });
+
+    /** Without a tag the queue's keys are in different slots: every run would report the queue unsupported. */
+    it('in a cluster a queue prefix without a hash tag is refused in the constructor', () => {
+      const clusterLike = Object.assign(Object.create(redis) as Redis, { isCluster: true });
+      expect(
+        () =>
+          new OrphanedJobsCleanup(clusterLike, {
+            queuePrefixes: [`{t}:${prefix()}`, prefix()],
+            scanClients: [redis],
+          }),
+      ).toThrow(`hash tag {…} (BullMQ's own scripts need it too): ${prefix()}`);
+      expect(
+        () =>
+          new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()], cluster: true, scanClients: [redis] }),
+      ).toThrow('hash tag');
+      expect(
+        () =>
+          new OrphanedJobsCleanup(clusterLike, {
+            queuePrefixes: [prefix()],
+            cluster: false,
+            scanClients: [redis],
+          }),
+      ).not.toThrow();
+      expect(
+        () => new OrphanedJobsCleanup(redis, { queuePrefixes: [prefix()], runLockKey: 'lock}x' }),
+      ).toThrow('runLockKey');
     });
 
     it('glob metacharacters in the prefix are literal: an orphan of queue "q[1]" is found', async () => {

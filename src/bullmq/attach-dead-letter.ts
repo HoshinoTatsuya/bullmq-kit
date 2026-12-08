@@ -9,13 +9,18 @@ import type { FailedJobEmitter } from './failed-job-emitter.type';
  * the original data. Otherwise failed accumulates and is removed by the retention policy
  * (`removeOnFail`) together with the reason — nothing left to investigate.
  *
- * Finality is judged by the job state (`failed`), not by the event: the Worker emits the
+ * Finality is judged by the job state, not by the event: the Worker emits the
  * `failed` event on EVERY failed attempt, and a job that is being retried
- * would end up in the dead-letter queue while alive. The copy id is deterministic (queue, id,
+ * would end up in the dead-letter queue while alive. A job in `failed` is final; so is a job
+ * already gone (`unknown`) whose Worker-side object carries `finishedOn`, which is what
+ * `removeOnFail: true` or `{ count: 0 }` leaves: BullMQ deletes the job before the event, and the
+ * copy is made from the Worker's job object. The copy id is deterministic (queue, id,
  * failure time): a repeated delivery of the event does not multiply copies.
  *
  * The copy is made on a process event: a process that crashed between the failure and the copy
- * does not make the copy. This is an investigation helper, not a delivery guarantee.
+ * does not make the copy. This is an investigation helper, not a delivery guarantee. A job failed
+ * by the stalled checker (`maxStalledCount` exceeded) gets no Worker `failed` event at all (the
+ * Worker emits only `stalled` with the id; BullMQ 5.72 to 6.7), so it is not copied either.
  *
  * Returns an unsubscribe function. A write failure goes to `onError` (otherwise it is silent: a Worker
  * event is no place for an exception, it would crash the process).

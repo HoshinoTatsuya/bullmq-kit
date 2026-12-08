@@ -28,8 +28,8 @@ module.exports = {
   roots: ['<rootDir>/src'],
   testMatch: ['**/*.spec.ts'],
   // Redis Cluster specs are a separate run (`test:cluster`, jest.cluster.config.js):
-  // they need a cluster, not a single Redis.
-  testPathIgnorePatterns: ['/node_modules/', '\\.cluster\\.spec\\.ts$'],
+  // they need a cluster, not a single Redis. So are the PostgreSQL backend specs (`test:postgres`).
+  testPathIgnorePatterns: ['/node_modules/', '\\.cluster\\.spec\\.ts$', '\\.postgres\\.spec\\.ts$'],
   transform: { '^.+\\.ts$': ['ts-jest', { tsconfig: 'tsconfig.json' }] },
   maxWorkers: 2,
   clearMocks: true,

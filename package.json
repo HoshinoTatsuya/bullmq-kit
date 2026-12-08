@@ -83,7 +83,7 @@
     "build": "rimraf dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.examples.json",
     "lint": "biome check src examples",
-    "test": "pnpm run test:latest && pnpm run test:bullmq5 && pnpm run test:bullmq6-oldest && pnpm run test:oldest && pnpm run test:cluster && pnpm run test:valkey && pnpm run test:valkey-cluster",
+    "test": "pnpm run test:latest && pnpm run test:bullmq5 && pnpm run test:bullmq6-oldest && pnpm run test:oldest && pnpm run test:cluster && pnpm run test:valkey && pnpm run test:valkey-cluster && pnpm run test:postgres",
     "test:latest": "REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh jest-groups --out .jest-report.json -- node_modules/.bin/jest && jest-assert-no-skipped .jest-report.json",
     "test:bullmq5": "BULLMQ_UNDER_TEST=bullmq-5 scripts/with-redis.sh jest-groups --out .jest-report-bullmq5.json -- node_modules/.bin/jest && jest-assert-no-skipped .jest-report-bullmq5.json",
     "test:bullmq6-oldest": "BULLMQ_UNDER_TEST=bullmq-6-oldest IOREDIS_UNDER_TEST=ioredis-5 REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh jest-groups --out .jest-report-bullmq6-oldest.json -- node_modules/.bin/jest && jest-assert-no-skipped .jest-report-bullmq6-oldest.json",
@@ -92,6 +92,7 @@
     "prepublishOnly": "pnpm run typecheck && pnpm run test && pnpm run test:consumers && pnpm run build",
     "test:cluster": "scripts/with-redis-cluster.sh jest-groups --out .jest-report-cluster.json -- node_modules/.bin/jest -c jest.cluster.config.js && jest-assert-no-skipped .jest-report-cluster.json",
     "test:valkey-cluster": "REDIS_TEST_IMAGE=valkey/valkey:8-alpine REDIS_TEST_EXPECT_SERVER=valkey scripts/with-redis-cluster.sh jest-groups --out .jest-report-valkey-cluster.json -- node_modules/.bin/jest -c jest.cluster.config.js && jest-assert-no-skipped .jest-report-valkey-cluster.json",
+    "test:postgres": "REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh scripts/with-postgres.sh jest-groups --out .jest-report-postgres.json -- node_modules/.bin/jest -c jest.postgres.config.js && jest-assert-no-skipped .jest-report-postgres.json && BULLMQ_UNDER_TEST=bullmq-6-oldest IOREDIS_UNDER_TEST=ioredis-5 REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh scripts/with-postgres.sh jest-groups --out .jest-report-postgres-bullmq6-oldest.json -- node_modules/.bin/jest -c jest.postgres.config.js && jest-assert-no-skipped .jest-report-postgres-bullmq6-oldest.json",
     "test:consumers": "scripts/consumer-matrix.sh"
   },
   "publishConfig": {
@@ -120,6 +121,7 @@
     "ioredis": "6.1.1",
     "ioredis-5": "npm:ioredis@5.11.1",
     "jest": "30.5.2",
+    "pg": "8.23.1",
     "rimraf": "6.1.3",
     "ts-jest": "29.4.5",
     "typescript": "5.9.3"

@@ -6,7 +6,7 @@ const redis = new Redis();
 
 const cleanup = new OrphanedJobsCleanup(redis, {
   queuePrefixes: ['bull:emails', 'bull:reports'],
-  // Without a logger a refused queue (unknown BullMQ version, nested queue) is visible only in the report.
+  // Without a logger a refused queue (unknown BullMQ version, nested queue) is one process warning.
   logger: console,
   // Replicas running the same schedule do the work once.
   runLockKey: 'myapp:orphan-cleanup-lock',
