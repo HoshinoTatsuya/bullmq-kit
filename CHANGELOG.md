@@ -5,6 +5,22 @@ All notable changes to this package are documented here. The format follows
 [semantic versioning](https://semver.org/) with the pre-1.0 convention that a
 minor version may break the API (each such version has a **Migration** section).
 
+## [0.11.2] — 2026-12-08
+
+No change to the package code (`src/` outside the specs is the same as in 0.11.1).
+
+### Tests
+- Valkey 8 runs: `test:valkey` (BullMQ 6 + ioredis 6, `valkey/valkey:8-alpine`) and `test:valkey-cluster` (a three-master Valkey cluster), both part of `pnpm test` and so of CI and `prepublishOnly`.
+- `scripts/with-redis.sh` and `scripts/with-redis-cluster.sh` print the server they got before the command, from `INFO server` (`scripts/print-redis-server.cjs`): Valkey keeps `redis_version` at 7.2.4, so the line reads `server_name` and `valkey_version`. With `REDIS_TEST_EXPECT_SERVER` the run refuses a server of another kind; the Valkey runs set it, so a `REDIS_TEST_URL` already set in the shell cannot turn them into a Redis run.
+- `scripts/with-redis-cluster.sh` runs an image named in `REDIS_TEST_IMAGE` in docker even where `redis-server` is installed; until now a local `redis-server` took precedence and the image was ignored.
+- `.gitignore` covers every `.jest-report*.json`.
+
+### Benchmarks and reproductions
+- `repro/compose.yml`: `REPRO_REDIS_IMAGE` replaces the pinned Redis image (default unchanged). The `versions:` line names the server as it reports itself (`valkey 8.1.12 (reports redis_version 7.2.4)`; Redis prints as before), and `repro/run.sh` prints the image it asked for. CI runs the reproductions against `valkey/valkey:8-alpine` as a second step.
+
+### Documentation
+- Compatibility: Valkey 8.1.12 is tested (2026-12-08): the full suite with BullMQ 6.7.7 + ioredis 6.1.1, BullMQ 5.81.5 + ioredis 6.1.1 and BullMQ 5.72.0 + ioredis 5.11.1 (343 tests each), a three-master Valkey cluster (6 tests) and the reproductions (AFTER at peak 3 in every round). Dragonfly and BullMQ Pro remain not tested.
+
 ## [0.11.1] — 2026-12-08
 
 No change to the package code (`src/` outside the specs is the same as in 0.11.0).

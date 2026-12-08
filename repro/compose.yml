@@ -4,10 +4,12 @@
 # The repository is mounted read-only (`z`: relabelled for SELinux hosts such as Fedora and RHEL, a no-op
 # elsewhere); everything is installed and built inside the container. Both images are pinned by digest
 # (the multi-arch index), so a rerun gets the same Redis and Node.js as the published numbers.
+# REPRO_REDIS_IMAGE replaces the server image (e.g. valkey/valkey:8-alpine; it must have redis-server and
+# redis-cli, as the Valkey images do as links); the run prints the server name and version it got.
 name: bullmq-kit-repro
 services:
   redis:
-    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    image: ${REPRO_REDIS_IMAGE:-redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483}
     command: ["redis-server", "--loglevel", "warning", "--save", "", "--appendonly", "no"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

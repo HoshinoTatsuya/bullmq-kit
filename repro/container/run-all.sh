@@ -27,10 +27,18 @@ tar -xzf "${TARBALL}" -C /work/repro/node_modules/@hoshinotatsuya/bullmq-kit --s
 
 cd /work/repro
 ./node_modules/.bin/tsc -p tsconfig.json
-echo "versions: node $(node --version), bullmq $(node -p "require('bullmq/package.json').version"), ioredis $(node -p "require('ioredis/package.json').version"), redis $(node -e "
+# The server as it reports itself: Redis has no server_name; Valkey says server_name:valkey and keeps
+# redis_version at 7.2.4 for clients, so its own version is valkey_version.
+echo "versions: node $(node --version), bullmq $(node -p "require('bullmq/package.json').version"), ioredis $(node -p "require('ioredis/package.json').version"), $(node -e "
 const { Redis } = require('ioredis');
 const r = new Redis(process.env.REDIS_URL);
-r.info('server').then((s) => { console.log(/redis_version:(\S+)/.exec(s)[1]); r.disconnect(); });
+r.info('server').then((s) => {
+  const f = Object.fromEntries(s.split(/\r?\n/).filter((l) => l.includes(':')).map((l) => [l.slice(0, l.indexOf(':')), l.slice(l.indexOf(':') + 1)]));
+  const name = f.server_name || 'redis';
+  const own = f[name + '_version'] || f.redis_version;
+  console.log(own === f.redis_version ? name + ' ' + own : name + ' ' + own + ' (reports redis_version ' + f.redis_version + ')');
+  r.disconnect();
+});
 "), @hoshinotatsuya/bullmq-kit $(node -p "require('@hoshinotatsuya/bullmq-kit/package.json').version") (built from this checkout)"
 
 SCRIPTS="${REPRO_SCRIPTS:-counter-vs-holders bullmq-tenant-limit}"

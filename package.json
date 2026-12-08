@@ -1,6 +1,6 @@
 {
   "name": "@hoshinotatsuya/bullmq-kit",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "description": "Redis-backed concurrency, rate and fair-share limits per group for BullMQ workers, plus orphaned job cleanup, queue inspection, graceful Worker shutdown and a dead-letter queue.",
   "keywords": [
     "bullmq",
@@ -83,13 +83,15 @@
     "build": "rimraf dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.examples.json",
     "lint": "biome check src examples",
-    "test": "pnpm run test:latest && pnpm run test:bullmq5 && pnpm run test:bullmq6-oldest && pnpm run test:oldest && pnpm run test:cluster",
+    "test": "pnpm run test:latest && pnpm run test:bullmq5 && pnpm run test:bullmq6-oldest && pnpm run test:oldest && pnpm run test:cluster && pnpm run test:valkey && pnpm run test:valkey-cluster",
     "test:latest": "REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh jest-groups --out .jest-report.json -- node_modules/.bin/jest && jest-assert-no-skipped .jest-report.json",
     "test:bullmq5": "BULLMQ_UNDER_TEST=bullmq-5 scripts/with-redis.sh jest-groups --out .jest-report-bullmq5.json -- node_modules/.bin/jest && jest-assert-no-skipped .jest-report-bullmq5.json",
     "test:bullmq6-oldest": "BULLMQ_UNDER_TEST=bullmq-6-oldest IOREDIS_UNDER_TEST=ioredis-5 REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh jest-groups --out .jest-report-bullmq6-oldest.json -- node_modules/.bin/jest && jest-assert-no-skipped .jest-report-bullmq6-oldest.json",
     "test:oldest": "BULLMQ_UNDER_TEST=bullmq-oldest IOREDIS_UNDER_TEST=ioredis-5 scripts/with-redis.sh jest-groups --out .jest-report-oldest.json -- node_modules/.bin/jest && jest-assert-no-skipped .jest-report-oldest.json",
+    "test:valkey": "REDIS_TEST_IMAGE=valkey/valkey:8-alpine REDIS_TEST_EXPECT_SERVER=valkey scripts/with-redis.sh jest-groups --out .jest-report-valkey.json -- node_modules/.bin/jest && jest-assert-no-skipped .jest-report-valkey.json",
     "prepublishOnly": "pnpm run typecheck && pnpm run test && pnpm run test:consumers && pnpm run build",
     "test:cluster": "scripts/with-redis-cluster.sh jest-groups --out .jest-report-cluster.json -- node_modules/.bin/jest -c jest.cluster.config.js && jest-assert-no-skipped .jest-report-cluster.json",
+    "test:valkey-cluster": "REDIS_TEST_IMAGE=valkey/valkey:8-alpine REDIS_TEST_EXPECT_SERVER=valkey scripts/with-redis-cluster.sh jest-groups --out .jest-report-valkey-cluster.json -- node_modules/.bin/jest -c jest.cluster.config.js && jest-assert-no-skipped .jest-report-valkey-cluster.json",
     "test:consumers": "scripts/consumer-matrix.sh"
   },
   "publishConfig": {

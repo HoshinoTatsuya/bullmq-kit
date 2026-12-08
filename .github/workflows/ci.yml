@@ -24,10 +24,12 @@ jobs:
       - run: pnpm run lint
       # The reproduction scripts (repro/); they are type-checked inside the repro job against the packed package.
       - run: pnpm exec biome check repro
-      # Five runs (BullMQ 5/6 x ioredis 5/6 x Redis 7.4/8, plus a three-master
-      # Redis Cluster). Each run starts its own throwaway Redis in docker
-      # (scripts/with-redis.sh, scripts/with-redis-cluster.sh) and fails if any
-      # test was skipped.
+      # Seven runs (BullMQ 5/6 x ioredis 5/6 x Redis 7.4/8, a three-master
+      # Redis Cluster, and Valkey 8 single and three-master cluster). Each run
+      # starts its own throwaway server in docker (scripts/with-redis.sh,
+      # scripts/with-redis-cluster.sh), prints the server it got (INFO server),
+      # and fails if any test was skipped; the Valkey runs also fail on any
+      # server other than Valkey.
       - run: pnpm test
       # The packed tarball installed into throwaway projects with ioredis 5/6,
       # BullMQ 5/6 and TypeScript 5.9/6.0/7, CJS and ESM.
@@ -50,3 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: sh repro/run.sh
+      # The same scripts against Valkey 8 instead of the pinned Redis; the versions line names the server.
+      - run: sh repro/run.sh
+        env:
+          REPRO_REDIS_IMAGE: valkey/valkey:8-alpine

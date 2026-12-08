@@ -563,13 +563,14 @@ The package fails closed — "could not determine" never means "allowed":
 |---|---|
 | Node.js | ≥ 24 |
 | Redis | 7.4 and 8; Redis Cluster 7.4 (three masters) |
+| Valkey | 8.1.12 (`valkey/valkey:8-alpine`, 2026-12-08): the full suite with BullMQ 6.7.7 + ioredis 6.1.1, BullMQ 5.81.5 + ioredis 6.1.1 and BullMQ 5.72.0 + ioredis 5.11.1 (343 tests each), a three-master Valkey cluster (6 tests) and the reproductions (`repro/run.sh`: AFTER peak 3 in every round); `pnpm test` repeats the first and the cluster |
 | `ioredis` | 5 (5.11.1) and 6 (6.1.1) |
 | `bullmq` | 5 and 6 (peer `^5 \|\| ^6`); orphan cleanup only for 5.72.0–5.81.x and 6.0.0–6.7.x |
 | TypeScript (consumer) | 5.9, 6.0, 7 — CJS and ESM, checked on the packed tarball |
 
 Do not test against `ioredis-mock`: its Lua uses 32-bit integers, `TIME × 1000` overflows, and slot deadlines do not work there at all. Dragonfly rejects undeclared keys by default (BullMQ itself requires `--default_lua_flags=allow-undeclared-keys` there).
 
-**Not tested:** Valkey, Dragonfly, BullMQ Pro. The scripts use only commands that Valkey also has (`TIME`, sorted sets, `PUBLISH`, `EVALSHA`), but no test run has been made against it.
+**Not tested:** Dragonfly, BullMQ Pro. Valkey reports `redis_version:7.2.4` for client compatibility; its own version is `valkey_version`.
 
 ## Testing and development
 
@@ -577,12 +578,12 @@ Do not test against `ioredis-mock`: its Lua uses 32-bit integers, `TIME × 1000`
 pnpm install
 pnpm run typecheck   # src and examples/
 pnpm run lint        # biome
-pnpm test            # five runs, see below; needs docker
+pnpm test            # seven runs, see below; needs docker
 pnpm run test:consumers  # the packed tarball in throwaway projects; needs network access to the npm registry
 pnpm run build
 ```
 
-`pnpm test` runs the suite five times through `jest-groups` (groups of at most 300 tests, at most 2 workers, one group after another), each time against a throwaway Redis in docker, and fails if any test was skipped (a suite without Redis is red, not green):
+`pnpm test` runs the suite seven times through `jest-groups` (groups of at most 300 tests, at most 2 workers, one group after another), each time against a throwaway Redis in docker, and fails if any test was skipped (a suite without Redis is red, not green):
 
 | Script | BullMQ | ioredis | Redis |
 |---|---|---|---|
@@ -591,6 +592,10 @@ pnpm run build
 | `test:bullmq6-oldest` | 6.0.0 (`bullmq-6-oldest`) | 5 (`ioredis-5`) | 8 |
 | `test:oldest` | 5.72.0 (`bullmq-oldest`) | 5 (`ioredis-5`) | 7.4 |
 | `test:cluster` | latest 6 | 6 | Redis Cluster 7.4, three masters (docker, or local `redis-server` processes) |
+| `test:valkey` | latest 6 | 6 | Valkey 8 (`valkey/valkey:8-alpine`) |
+| `test:valkey-cluster` | latest 6 | 6 | Valkey 8 cluster, three masters (always docker) |
+
+Before the tests each run prints the server it got, read from `INFO server` (`[redis-test] server: valkey 8.1.12 (reports redis_version 7.2.4); image: valkey/valkey:8-alpine`), and the Valkey runs refuse any other server (`REDIS_TEST_EXPECT_SERVER=valkey`), so an address already set in the shell cannot turn them into a Redis run.
 
 The substitution is jest's `moduleNameMapper` (`BULLMQ_UNDER_TEST`, `IOREDIS_UNDER_TEST`): it applies to the whole module graph, including ioredis inside BullMQ 6 (a peer there). Set `REDIS_TEST_URL` / `REDIS_CLUSTER_TEST_NODES` to use an existing Redis instead of docker.
 

@@ -15,9 +15,10 @@ REPRO_ROUNDS=10 sh repro/run.sh bullmq-tenant-limit
 REPRO_FAILING=0 sh repro/run.sh bullmq-tenant-limit          # the control run: no attempt fails
 REPRO_RELEASES='finally;finally,stalled' sh repro/run.sh bullmq-tenant-limit   # BEFORE variants to compare
 REPRO_VICTIM=job-10 sh repro/run.sh bullmq-tenant-limit      # kill the worker later in the run
+REPRO_REDIS_IMAGE=valkey/valkey:8-alpine sh repro/run.sh      # another server image instead of the pinned Redis
 ```
 
-`REPRO_RELEASES` lists BEFORE variants separated by `;`, each a comma-separated set of the places where the counter releases: `finally`, `failed`, `stalled`, `retry`. The default is `finally,stalled;finally,failed,stalled,retry`. `REPRO_VICTIM` names the job whose start triggers the kill, `job-0` to `job-23` (default `job-2`, see below why the moment matters).
+`REPRO_RELEASES` lists BEFORE variants separated by `;`, each a comma-separated set of the places where the counter releases: `finally`, `failed`, `stalled`, `retry`. The default is `finally,stalled;finally,failed,stalled,retry`. `REPRO_VICTIM` names the job whose start triggers the kill, `job-0` to `job-23` (default `job-2`, see below why the moment matters). `REPRO_REDIS_IMAGE` replaces the pinned Redis image (the image needs `redis-server` and `redis-cli`; the Valkey images have them as links); the `versions:` line names the server as it reports itself in `INFO server`, e.g. `valkey 8.1.12 (reports redis_version 7.2.4)`, because Valkey keeps `redis_version` at 7.2.4 for clients. With `valkey/valkey:8-alpine` (Valkey 8.1.12) on 2026-12-08 both scripts passed, AFTER at peak 3 in every round.
 
 `run.sh` is `docker compose -p bullmq-kit-repro-<pid> -f repro/compose.yml up --attach repro --abort-on-container-exit --exit-code-from repro` followed by `docker compose down`; its exit code is the scripts' exit code. The project name carries the shell's pid, so two runs on one machine do not share containers. It starts Redis 8.12.0 and Node.js 24.11.0 (`redis:8.12.0-alpine` and `node:24.11.0-alpine`, both pinned by digest in [`compose.yml`](./compose.yml), so a rerun gets the same images as the output below). The repository is mounted read-only, with `:z` so that SELinux hosts (Fedora, RHEL) relabel it; elsewhere the flag does nothing. Inside the container [`container/run-all.sh`](./container/run-all.sh):
 

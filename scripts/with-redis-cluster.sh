@@ -5,8 +5,14 @@
 # redis`) — nodes as processes; otherwise — in ONE docker container: the nodes see each
 # other via 127.0.0.1, and a client on the host via the same ports (announce-ip
 # 127.0.0.1, ports mapped one to one). Everything is torn down on any outcome.
+# An image named in REDIS_TEST_IMAGE always runs in docker, even where redis-server is installed:
+# a run asked for that image must not get the local binary instead.
+# Before the command it prints the server it got (scripts/print-redis-server.cjs, first node) and,
+# with REDIS_TEST_EXPECT_SERVER set, refuses a server of another kind.
 set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
 if [[ -n "${REDIS_CLUSTER_TEST_NODES:-}" ]]; then
+  REDIS_TEST_IMAGE_USED="none (REDIS_CLUSTER_TEST_NODES was already set)" node "${HERE}/print-redis-server.cjs"
   exec "$@"
 fi
 IMAGE="${REDIS_TEST_IMAGE:-redis:7.4-alpine}"
@@ -28,7 +34,7 @@ started=""
 for _ in 1 2 3 4 5; do
   BASE=$(( 20000 + RANDOM % 20000 ))
   PORTS="${BASE} $((BASE + 1)) $((BASE + 2))"
-  if command -v redis-server >/dev/null 2>&1; then
+  if [[ -z "${REDIS_TEST_IMAGE:-}" ]] && command -v redis-server >/dev/null 2>&1; then
     ok=1
     for port in ${PORTS}; do
       if ! redis-server --port "${port}" --dir "${WORKDIR}" --cluster-config-file "nodes-${port}.conf" \
@@ -83,4 +89,6 @@ for _ in $(seq 1 100); do
   sleep 0.2
 done
 cli -p "${BASE}" cluster info | grep -q "cluster_state:ok" || { echo "the cluster did not form" >&2; exit 1; }
+if [[ "${started}" == "docker" ]]; then USED="${IMAGE}"; else USED="local $(command -v redis-server)"; fi
+REDIS_CLUSTER_TEST_NODES="$(echo ${NODES} | tr ' ' ',')" REDIS_TEST_IMAGE_USED="${USED}" node "${HERE}/print-redis-server.cjs"
 REDIS_CLUSTER_TEST_NODES="$(echo ${NODES} | tr ' ' ',')" "$@"

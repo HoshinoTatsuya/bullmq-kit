@@ -11,6 +11,8 @@ compose() {
 }
 REPRO_SCRIPTS="$*"
 export REPRO_SCRIPTS
+# REPRO_REDIS_IMAGE (optional) replaces the pinned Redis image; the container prints what it got.
+echo "server image: ${REPRO_REDIS_IMAGE:-pinned in compose.yml (redis:8.12.0-alpine)}"
 rc=0
 compose up --attach repro --abort-on-container-exit --exit-code-from repro || rc=$?
 compose down --volumes --remove-orphans >/dev/null 2>&1 || true
