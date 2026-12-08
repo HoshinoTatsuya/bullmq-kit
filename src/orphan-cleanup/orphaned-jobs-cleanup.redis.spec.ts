@@ -247,6 +247,53 @@ describeRedis('OrphanedJobsCleanup on BullMQ [needs REDIS_TEST_URL]', () => {
   });
 
   /**
+   * Why the cleanup DROPS a deferred deduplication job with its orphan instead of re-adding it: BullMQ's own
+   * removal of the job it waited for drops it too (`removeJob` deletes `dn:<id>`), and creating a job from
+   * `dn:` is BullMQ-internal code (`moveToFinished`: a new id, the `de:` key, a flow parent, the queue it
+   * enters) that differs between 5.72 and 5.81. Pinned on every BullMQ under test.
+   */
+  it('BullMQ drops a deferred deduplication job when the job it waits for is removed', async () => {
+    const { hostname, port } = new URL(url as string);
+    const connection = { host: hostname, port: Number(port), maxRetriesPerRequest: null };
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The lock is not renewed, so the active job can be removed once it lapses.
+    const worker = new Worker(name, async () => await gate, {
+      connection,
+      skipLockRenewal: true,
+      skipStalledCheck: true,
+      lockDuration: 200,
+    });
+    try {
+      const first = await queue.add('d', {}, { deduplication: { id: 'dedup-r', keepLastIfActive: true } });
+      for (let i = 0; i < 100 && !(await first.isActive()); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await queue.add('d', { last: true }, { deduplication: { id: 'dedup-r', keepLastIfActive: true } });
+      const next = `${prefix()}:dn:dedup-r`;
+      // Fixture control: the deferred job exists, and the first one is active without a lock.
+      expect(await redis.type(next)).toBe('hash');
+      for (let i = 0; i < 100 && (await redis.exists(`${prefix()}:${first.id}:lock`)) === 1; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(await first.isActive()).toBe(true);
+      await first.remove();
+      expect(await redis.exists(next, `${prefix()}:de:dedup-r`)).toBe(0);
+      expect(await queue.getJobCounts('wait', 'active', 'delayed', 'prioritized')).toEqual({
+        wait: 0,
+        active: 0,
+        delayed: 0,
+        prioritized: 0,
+      });
+    } finally {
+      release();
+      await worker.close();
+    }
+  });
+
+  /**
    * A job in EACH status index with an old `timestamp` and no grace: only the
    * index holds it. Two paths: the index is visible to the snapshot (the job does not become a
    * candidate) and the index appeared after the snapshot (the check in the script holds it).

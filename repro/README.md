@@ -123,6 +123,8 @@ PARK    GroupConcurrency + acquireOrPark: peak per round 3, 3, 3, 3, 3 (limit 3)
 OK: AFTER and PARK never ran more than 3
 ```
 
+A rerun on the final 0.12.0 build (the hard `wakeConcurrency` ceiling and the heads index of the independent check), the same host setup later that day: PARK at peak 3 in all 5 rounds, 2.42 to 2.54 starts per job and 7 to 11 of 24 started after a job created later; AFTER 5.33 to 5.96 starts per job and 18 to 19; the BEFORE counter peaked at 6 in every round with `finally` + `stalled` and at 7 or 8 with the four places.
+
 Both kept the limit in every round. With parking a job was fetched 2.46 to 2.54 times on average against 5.58 to 5.96 with `acquireOrDelay`, and 7 to 9 of 24 jobs started after a job created later, against 16 to 21 (the first version of parking: 8 to 13). The order is not exact here because jobs reach the line in the order three processes fetch them, every 4th job fails once and re-enters at the tail, and the killed process's jobs come back through BullMQ's stalled check; the exact FIFO case is in `src/bullmq/acquire-or-park.redis.spec.ts`.
 
 ### The moment of the kill

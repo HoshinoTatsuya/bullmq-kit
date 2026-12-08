@@ -19,8 +19,14 @@ import type { WorkerShutdownOptions } from './worker-shutdown-options.type';
  *     even after the pause (and after `close`). Such a job is not run but
  *     handed back untouched (`moveToDelayed(after handBackDelayMs)` + `DelayedError`,
  *     no attempt is spent) — `handedBack` in the report. If the hand-back is impossible (no token,
- *     no `moveToDelayed`) or fails, the job runs like any other under the deadline and is
- *     listed in `handBackFailed`: failing it would spend an attempt of a job nobody ran;
+ *     no `moveToDelayed`) or fails, it is listed in `handBackFailed`, and failing it would spend an
+ *     attempt of a job nobody ran. While the drain is still waiting, such a job runs like any other
+ *     under the deadline (`ran: true`). Once the drain is over (it resolved, or the deadline passed)
+ *     there is no time left for it: it is NOT run (`ran: false`), BullMQ gets a `DelayedError` and
+ *     leaves it active without spending an attempt, its lock is no longer extended, and the stalled
+ *     checker returns it to the queue after `lockDuration` — the fate of a job interrupted by the
+ *     deadline. Running it there would hold a plain `close()` for the job's whole length, past the
+ *     deadline and so past the grace period;
  *  2. wait for STARTED jobs to finish until the deadline (tracked by a processor wrapper,
  *     not by events: a job postponed with `DelayedError` emits neither `completed`
  *     nor `failed`);
@@ -45,11 +51,15 @@ export class WorkerShutdown {
   private _stopping = false;
   /** `worker.close` was called: from here a failed `close` stays cached (the Worker is closing). */
   private _closeCalled = false;
-  /** Set once the deadline passed: a job that starts after it is aborted at once. */
-  private _deadlineError: ShutdownDeadlineError | undefined;
+  /** The first drain wait is over (drained, or the deadline passed): a job that cannot be handed back is not run. */
+  private _drainOver = false;
   private _handBackDelayMs = WorkerShutdown.DEFAULT_HAND_BACK_DELAY_MS;
   private readonly _handedBack: string[] = [];
-  private readonly _handBackFailed: { readonly id: string; readonly reason: string }[] = [];
+  private readonly _handBackFailed: {
+    readonly id: string;
+    readonly reason: string;
+    readonly ran: boolean;
+  }[] = [];
 
   /**
    * Processor wrapper: tracks started jobs and a signal aborted by the shutdown
@@ -64,13 +74,15 @@ export class WorkerShutdown {
         if (refused === undefined) {
           throw new DelayedError();
         }
-        this._handBackFailed.push({ id: String(job.id), reason: refused });
+        const ran = !this._drainOver;
+        this._handBackFailed.push({ id: String(job.id), reason: refused, ran });
+        if (!ran) {
+          // No time is left for it: BullMQ leaves it active, and the stalled checker returns it.
+          throw new DelayedError();
+        }
       }
       const controller = new AbortController();
       this._inFlight.set(job, controller);
-      if (this._deadlineError !== undefined) {
-        controller.abort(this._deadlineError);
-      }
       // BullMQ's signal is relayed as an event, not via AbortSignal.any: in some BullMQ versions
       // (5.72) it is not a native AbortSignal, and AbortSignal.any refuses — the job failed.
       const forward = () => controller.abort(signal?.reason);
@@ -128,6 +140,7 @@ export class WorkerShutdown {
         if (!this._closeCalled) {
           this._closing = undefined;
           this._stopping = false;
+          this._drainOver = false;
         }
         throw error;
       });
@@ -165,11 +178,12 @@ export class WorkerShutdown {
     this._stopping = true;
     await worker.pause(true);
     const drained = await this._waitDrained(deadlineMs);
+    this._drainOver = true;
     const interrupted = drained ? [] : this.inFlight();
     if (!drained) {
-      this._deadlineError = new ShutdownDeadlineError(deadlineMs);
+      const deadlineError = new ShutdownDeadlineError(deadlineMs);
       for (const controller of this._inFlight.values()) {
-        controller.abort(this._deadlineError);
+        controller.abort(deadlineError);
       }
       await this._waitDrained(abortGraceMs);
     }

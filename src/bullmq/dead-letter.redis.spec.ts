@@ -156,6 +156,62 @@ describeRedis('dead-letter queue [needs REDIS_TEST_URL]', () => {
     return entry;
   };
 
+  it('a job that exceeded maxStalledCount is copied: BullMQ fails it on the next fetch, with a Worker failed event', async () => {
+    let release: () => void = () => undefined;
+    const hang = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const taken: string[] = [];
+    // A takes the job and never renews its lock: the job stalls while A still "runs" it.
+    const stuck = new Worker(
+      name,
+      async (job) => {
+        taken.push(String(job.id));
+        await hang;
+      },
+      { connection: connection(), skipLockRenewal: true, skipStalledCheck: true, lockDuration: 300 },
+    );
+    let checker: Worker | undefined;
+    let detach: () => void = () => undefined;
+    let ranOnChecker = 0;
+    const failedEvents: string[] = [];
+    try {
+      await queue.add('j', { n: 1 }, { jobId: 'j1', attempts: 3 });
+      await until(async () => taken.length === 1);
+      // Started only now, so that the stuck Worker is the one that took the job.
+      checker = new Worker(
+        name,
+        async () => {
+          ranOnChecker += 1;
+        },
+        { connection: connection(), stalledInterval: 200, maxStalledCount: 0 },
+      );
+      checker.on('failed', (_job, error) => failedEvents.push(`${error.name}: ${error.message}`));
+      detach = attachDeadLetter(checker, dead);
+      // Two stalled checks after the lock expired: the first marks the job, the second moves it.
+      for (let i = 0; i < 500 && (await dead.count()) === 0; i += 1) {
+        await sleep(20);
+      }
+      expect(await dead.count()).toBe(1);
+    } finally {
+      detach();
+      release();
+      await stuck.close(true);
+      await checker?.close();
+    }
+    // BullMQ 5.72 to 6.7: the stalled checker moves the job back to wait with a deferred failure, and
+    // the Worker that fetches it fails it without running it.
+    expect({ ranOnChecker, failedEvents, state: await queue.getJobState('j1') }).toEqual({
+      ranOnChecker: 0,
+      failedEvents: ['UnrecoverableError: job stalled more than allowable limit'],
+      state: 'failed',
+    });
+    expect((await theEntry()).data).toMatchObject({
+      jobId: 'j1',
+      failedReason: 'job stalled more than allowable limit',
+    });
+  });
+
   it('the removal fails once: the next replay of the same entry removes it and requeues nothing', async () => {
     await deadLetterOnce();
     const entry = await theEntry();
@@ -197,6 +253,53 @@ describeRedis('dead-letter queue [needs REDIS_TEST_URL]', () => {
     expect(again?.data.replay?.requeued).toBeUndefined();
     expect(await retryDeadLetter(again as NonNullable<typeof again>, queue)).toBe('already-retried');
     expect(await queue.getWaitingCount()).toBe(1);
+    expect(await dead.count()).toBe(0);
+  });
+
+  it('the requeued mark is lost and the job then completed and was removed: the next call refuses instead of running it twice', async () => {
+    await deadLetterOnce();
+    const entry = await theEntry();
+    let writes = 0;
+    const cut: DeadLetterReplayEntry = {
+      data: entry.data,
+      remove: () => entry.remove(),
+      updateData: async (data) => {
+        writes += 1;
+        if (writes === 2) {
+          throw new Error('Command timed out');
+        }
+        await entry.updateData(data);
+      },
+    };
+    await expect(retryDeadLetter(cut, queue)).rejects.toThrow('Command timed out');
+    // The requeue landed: the job runs, completes and is removed by its retention.
+    let runs = 0;
+    const worker = new Worker(
+      name,
+      async () => {
+        runs += 1;
+      },
+      { connection: connection(), removeOnComplete: { count: 0 } },
+    );
+    try {
+      await until(async () => runs === 1 && (await queue.getJobState('j1')) === 'unknown');
+    } finally {
+      await worker.close();
+    }
+    const again = await dead.getJob(entry.id as string);
+    // Fixture control: only the start of the replay is recorded.
+    expect(again?.data.replay?.startedAt).toEqual(expect.any(Number));
+    expect(again?.data.replay?.requeued).toBeUndefined();
+    await expect(retryDeadLetter(again as NonNullable<typeof again>, queue)).rejects.toThrow(
+      'cannot tell whether',
+    );
+    expect(await queue.getJobState('j1')).toBe('unknown');
+    expect(await dead.count()).toBe(1);
+    // The operator checked that the job did not run: an explicit choice re-adds it.
+    expect(
+      await retryDeadLetter(again as NonNullable<typeof again>, queue, { assumeNotRequeued: true }),
+    ).toBe('readded');
+    expect(await queue.getJobState('j1')).toBe('waiting');
     expect(await dead.count()).toBe(0);
   });
 

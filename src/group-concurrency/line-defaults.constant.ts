@@ -32,10 +32,16 @@ export const LINE_DEFAULTS = {
   SWEEP_MAX_GROUPS: 100,
   /** `LineSweeper`: calls per pass at most, a bound against an index that grows faster than a pass reads it. */
   SWEEP_MAX_CALLS_PER_PASS: 10_000,
-  /** Groups per sweep script: 4 keys each, so one script declares at most 4 × 25 + 1 keys. */
+  /** Groups per sweep script: 4 keys each, so one script declares at most 4 × 25 + 4 keys. */
   SWEEP_GROUPS_PER_SCRIPT: 25,
   /** `lineSummary`: groups read per call. */
   SUMMARY_MAX_GROUPS: 1_000,
+  /**
+   * `lineSummary`: rounds of the exact oldest head at most (each reads the `SWEEP_GROUPS_PER_SCRIPT` oldest
+   * stored heads and re-reads their lines). A further round is needed only when the oldest stored heads
+   * turned out expired: after this many the oldest live head found is returned.
+   */
+  HEAD_ROUNDS: 4,
   /**
    * Expired entries removed per script call. A burst of entries that expire together (a dead fleet) is
    * removed over several calls instead of one long script: a call that removed a full batch is followed

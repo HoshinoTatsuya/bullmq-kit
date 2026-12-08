@@ -51,6 +51,20 @@ REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh node bench/park-deep-wait.
 
 200 jobs: 0.57 s parked against 1.30 s with the loop; 2,000 jobs: 5.67 s parked against 30.20 s with the loop.
 
+## Rerun on the final 0.12.0 build, median and range of 3 rounds
+
+`park-load-final.jsonl` (one `result` object per line, the same commands and order): the build after the independent check of the third review (a hard `wakeConcurrency` ceiling, one wake per entry while it waits for its place, the heads index of the exact oldest age), the same machine later the same day.
+
+| load | mode | total | starts per job | scripts (package + BullMQ) | Redis CPU, ms | out of order (of refused), max places | tenant B: first start / finish, ms |
+|---|---|---|---|---|---|---|---|
+| 200 jobs | `acquireOrDelay` | 1.44 s (1.37–1.49) | 2.48 | 699 + 1,449 | 107 (104–126) | 170 (179), 178 | — |
+| 200 jobs | `acquireOrPark` | 0.70 s (0.64–0.77) | 1.95 | 1,019 + 1,202 | 148 (139–157) | 7 (189), 5 | — |
+| 200 jobs | `withSlot` wait | 0.59 s (0.57–0.61) | 1.00 | 675 + 478 | 62 (54–62) | — | — |
+| 2,000 A + 50 B | `acquireOrDelay` | 30.05 s (29.88–30.45) | 5.23 | 12,778 + 27,278 | 1,514 (1,491–1,710) | 1,851 (1,871), 1,870 | 388 / 920 |
+| 2,000 A + 50 B | `acquireOrPark` | 5.59 s (5.57–5.60) | 1.99 | 10,239 + 11,381 | 1,045 (1,012–1,099) | 76 (1,989), 8 | 551 / 668 |
+
+At 200 jobs every mode ran 10 to 25% slower than in the table above, `acquireOrDelay` and `withSlot` included, which the changes do not touch: the machine's state, not the change. The ratios held (parking about twice as fast as the loop at 200 jobs and 5.4 times at 2,000, with the same starts per job and the same package scripts at 2,000). Memory: 536 bytes per parked entry again (the heads index is one member per group, not per entry). `park-deep-wait` was not rerun.
+
 ## Not measured here
 
 A burst of 20 000 or 100 000 jobs in front of another tenant, waking by handle against `getJob` with large payloads, periodic worker kills under load, a Redis Cluster run.

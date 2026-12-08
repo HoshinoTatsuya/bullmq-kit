@@ -236,7 +236,7 @@ export class GroupConcurrency {
     }
     const limits = groups.map(({ limit }) => GroupConcurrency._limitArg(limit));
     // With `line` the groups' line deadlines follow: their parked entries go first.
-    const lineKeys = this._line === undefined ? [] : groups.map(({ group }) => this._lineKeys(group)[5]);
+    const lineKeys = this._line === undefined ? [] : groups.map(({ group }) => this._lineKeys(group)[6]);
     const reply = await LuaScript.run(
       this._redis,
       GROUP_CONCURRENCY_SCRIPTS.acquireMany,
@@ -299,7 +299,7 @@ export class GroupConcurrency {
       const reply = await LuaScript.run(
         this._redis,
         LINE_SCRIPTS.releaseHandOff,
-        9,
+        10,
         ...this._lineKeys(group),
         this._queueKey(group),
         this._queueDeadlineKey(group),
@@ -398,7 +398,7 @@ export class GroupConcurrency {
     const reply = await LuaScript.run(
       this._redis,
       LINE_SCRIPTS.claim,
-      7,
+      8,
       ...this._lineKeys(group),
       GroupConcurrency._holder(holder),
       GroupConcurrency._ttl(slot.ttlMs),
@@ -453,7 +453,7 @@ export class GroupConcurrency {
     const keys = this._lineKeys(group);
     let reply: unknown;
     try {
-      reply = await LuaScript.run(this._redis, LINE_SCRIPTS.park, 7, ...keys, ...args);
+      reply = await LuaScript.run(this._redis, LINE_SCRIPTS.park, 8, ...keys, ...args);
     } catch (error) {
       line.handOff.emit(group, { kind: 'park-failed', error });
       throw error;
@@ -491,8 +491,14 @@ export class GroupConcurrency {
    * `LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT` groups, about `maxGroups` distinct groups (whole ZSCAN pages;
    * `sampled` says how many). The cursor is kept in this instance: with more groups than `maxGroups`,
    * consecutive calls rotate through the index, so every group is in some sample — `parked`,
-   * `oldestAgeMs` and `longest` describe the sampled groups only, and a whole picture takes
+   * `inTransit` and `longest` describe the sampled groups only, and a whole picture takes
    * `groups / maxGroups` calls. Raise `maxGroups` above the number of groups for exact totals.
+   *
+   * `oldestAgeMs` is exact over ALL groups of the prefix in every call: the line scripts keep each group's
+   * head in a heads index (`~lh`, one `ZADD` per script), and the summary reads its oldest members and
+   * re-reads their lines (one more script per `LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT` candidates), since a
+   * stored head whose entry expired unpruned is older than the line's live head. More rounds are needed
+   * only while the oldest stored heads keep turning out expired (at most `LINE_DEFAULTS.HEAD_ROUNDS`).
    */
   public async lineSummary({
     maxGroups = LINE_DEFAULTS.SUMMARY_MAX_GROUPS,
@@ -522,14 +528,57 @@ export class GroupConcurrency {
     this._summaryCursor = cursor;
     const snapshots = await this._snapshots([...groups]);
     const heads = snapshots.flatMap(({ oldestAgeMs }) => (oldestAgeMs === null ? [] : [oldestAgeMs]));
+    const oldest = await this._oldestHeadAgeMs();
+    const sampledOldest = heads.length === 0 ? null : Math.max(...heads);
     return {
       groups: size,
       sampled: snapshots.length,
       parked: snapshots.reduce((sum, { length }) => sum + length, 0),
       inTransit: snapshots.reduce((sum, { inTransit }) => sum + inTransit, 0),
-      oldestAgeMs: heads.length === 0 ? null : Math.max(...heads),
+      oldestAgeMs:
+        oldest === null ? sampledOldest : sampledOldest === null ? oldest : Math.max(oldest, sampledOldest),
       longest: snapshots.reduce((max, { length }) => Math.max(max, length), 0),
     };
+  }
+
+  /**
+   * The age of the oldest live head of the prefix, from the heads index. A stored head is never younger
+   * than the line's live head (pruning an expired entry only moves the head later), so once the oldest
+   * re-read candidate is at least as old as the youngest stored candidate, no other group can be older.
+   */
+  private async _oldestHeadAgeMs(): Promise<number | null> {
+    const count = LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT;
+    let best: number | null = null;
+    for (let round = 0; round < LINE_DEFAULTS.HEAD_ROUNDS; round += 1) {
+      const reply = await LuaScript.run(this._redis, LINE_SCRIPTS.heads, 4, ...this._prefixKeys(), count);
+      if (
+        !Array.isArray(reply) ||
+        reply.length !== 2 ||
+        !Array.isArray(reply[0]) ||
+        reply[0].length % 2 !== 0
+      ) {
+        throw new Error(`unexpected reply from the line heads script: ${String(reply)}`);
+      }
+      const pairs = reply[0] as unknown[];
+      if (pairs.length === 0) {
+        return best;
+      }
+      const names: string[] = [];
+      let youngestStored = Number.POSITIVE_INFINITY;
+      for (let index = 0; index < pairs.length; index += 2) {
+        names.push(String(pairs[index]));
+        youngestStored = Math.min(youngestStored, Number(pairs[index + 1]));
+      }
+      for (const { oldestAgeMs } of await this._snapshots(names)) {
+        if (oldestAgeMs !== null && (best === null || oldestAgeMs > best)) {
+          best = oldestAgeMs;
+        }
+      }
+      if (Number(reply[1]) <= names.length || (best !== null && best >= youngestStored)) {
+        return best;
+      }
+    }
+    return best;
   }
 
   /**
@@ -586,9 +635,9 @@ export class GroupConcurrency {
       const reply = await LuaScript.run(
         this._redis,
         LINE_SCRIPTS.sweep,
-        3 + batch.length * 4,
+        4 + batch.length * 4,
         ...this._prefixKeys(),
-        ...batch.flatMap((group) => this._lineKeys(group).slice(3)),
+        ...batch.flatMap((group) => this._lineKeys(group).slice(4)),
         line.retryMs,
         line.windowMs,
         ...batch,
@@ -624,7 +673,7 @@ export class GroupConcurrency {
         const reply = await LuaScript.run(
           this._redis,
           LINE_SCRIPTS.leave,
-          7,
+          8,
           ...this._lineKeys(other),
           ticket,
           line.retryMs,
@@ -640,7 +689,7 @@ export class GroupConcurrency {
         const reply = await LuaScript.run(
           this._redis,
           LINE_SCRIPTS.away,
-          7,
+          8,
           ...this._lineKeys(other),
           ticket,
           line.retryMs,
@@ -704,7 +753,7 @@ export class GroupConcurrency {
           const reply = await LuaScript.run(
             this._redis,
             LINE_SCRIPTS.unparkMany,
-            7,
+            8,
             ...this._lineKeys(group),
             retryMs,
             windowMs,
@@ -732,7 +781,7 @@ export class GroupConcurrency {
           LuaScript.run(
             this._redis,
             LINE_SCRIPTS.transit,
-            7,
+            8,
             ...this._lineKeys(group),
             holder,
             seq,
@@ -763,7 +812,7 @@ export class GroupConcurrency {
     return await LuaScript.run(
       this._redis,
       LINE_SCRIPTS.unpark,
-      7,
+      8,
       ...this._lineKeys(group),
       GroupConcurrency._holder(holder),
       seq,
@@ -821,7 +870,7 @@ export class GroupConcurrency {
     const reply = await LuaScript.run(
       this._redis,
       LINE_SCRIPTS.indexPage,
-      3,
+      4,
       ...this._prefixKeys(),
       cursor,
       count,
@@ -839,9 +888,9 @@ export class GroupConcurrency {
       const reply = await LuaScript.run(
         this._redis,
         LINE_SCRIPTS.snapshot,
-        3 + batch.length * 4,
+        4 + batch.length * 4,
         ...this._prefixKeys(),
-        ...batch.flatMap((group) => this._lineKeys(group).slice(3)),
+        ...batch.flatMap((group) => this._lineKeys(group).slice(4)),
         ...batch,
       );
       if (!Array.isArray(reply) || reply.length !== batch.length) {
@@ -899,10 +948,10 @@ export class GroupConcurrency {
 
   /**
    * The keys of a group's line script: the prefix keys (`_prefixKeys`), the holders, the line, the entry
-   * deadlines, the line metadata. `~l`, `~ld`, `~lm`, `~lidx`, `~lt`, `~ltd` after the prefix: no group
+   * deadlines, the line metadata. `~l`, `~ld`, `~lm`, `~lidx`, `~lt`, `~ltd`, `~lh` after the prefix: no group
    * collides with them, and the prefix hash tag puts them in the group's slot.
    */
-  private _lineKeys(group: string): [string, string, string, string, string, string, string] {
+  private _lineKeys(group: string): [string, string, string, string, string, string, string, string] {
     const name = this._key(group).slice(this._options.prefix.length + 1);
     return [
       ...this._prefixKeys(),
@@ -917,16 +966,16 @@ export class GroupConcurrency {
     return `${this._options.prefix}~lm:${this._key(group).slice(this._options.prefix.length + 1)}`;
   }
 
-  /** The line index, the ticket map (ticket → group of its entry), the ticket deadlines. */
-  private _prefixKeys(): [string, string, string] {
+  /** The line index, the ticket map (ticket → group of its entry), the ticket deadlines, the line heads. */
+  private _prefixKeys(): [string, string, string, string] {
     const prefix = this._options.prefix;
-    return [`${prefix}~lidx`, `${prefix}~lt`, `${prefix}~ltd`];
+    return [`${prefix}~lidx`, `${prefix}~lt`, `${prefix}~ltd`, `${prefix}~lh`];
   }
 
   private async _take(script: string, group: string, holder: string, slot: Slot): Promise<AcquireResult> {
     const limitArg = GroupConcurrency._limitArg(slot.limit);
     // With `line` the group's line deadlines are passed: a caller outside the line stands behind it.
-    const lineKeys = this._line === undefined ? [] : [this._lineKeys(group)[5]];
+    const lineKeys = this._line === undefined ? [] : [this._lineKeys(group)[6]];
     const reply = await LuaScript.run(
       this._redis,
       script,
@@ -1008,7 +1057,7 @@ export class GroupConcurrency {
       return { sentAt: SlotLease.now(), result: { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs: null } };
     }
     const keys = [this._key(group), this._queueKey(group), this._queueDeadlineKey(group)] as const;
-    const lineKeys = this._line === undefined ? [] : [this._lineKeys(group)[5]];
+    const lineKeys = this._line === undefined ? [] : [this._lineKeys(group)[6]];
     const name = GroupConcurrency._holder(holder);
     const args = [
       name,

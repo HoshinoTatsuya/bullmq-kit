@@ -224,6 +224,63 @@ describeRedis('GroupRateLimit [needs REDIS_TEST_URL]', () => {
     expect(refusedAgain).toEqual([]);
   }, 60_000);
 
+  /**
+   * The bucket counts elapsed time in whole microseconds, as `TIME` gives it. A rate whose token takes a whole
+   * number of microseconds that is not a multiple of 125 (1 000 per 7 ms: one per 7 µs) refills exactly one
+   * token after exactly that long. A clock kept as milliseconds in a double (seconds × 1000 + µs / 1000) lies
+   * on a grid of 2^-12 ms (0.24 µs) at today's timestamps, so the same 7 µs comes out up to 0.24 µs short or
+   * long: a token short by up to 0.035 about half of the time, refused with a hint of a whole millisecond.
+   */
+  it('a whole token of elapsed microseconds refills exactly one token (server clock replaced by ARGV)', async () => {
+    const clocked = RATE_LIMIT_SCRIPTS.take.replace(
+      "local t = redis.call('TIME')",
+      'local t = { ARGV[4], ARGV[5] }',
+    );
+    expect(clocked).not.toBe(RATE_LIMIT_SCRIPTS.take);
+    const take = async (key: string, limit: number, intervalMs: number, atUs: bigint) =>
+      (await redis.eval(
+        clocked,
+        1,
+        key,
+        limit,
+        intervalMs,
+        1,
+        String(atUs / 1_000_000n),
+        String(atUs % 1_000_000n),
+      )) as [number, number, string];
+    let seed = 54_321;
+    const random = () => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return seed;
+    };
+    const refused: string[] = [];
+    let trials = 0;
+    for (const [limit, intervalMs, tokenUs] of [
+      [1_000, 7, 7n],
+      [1_000, 3, 3n],
+      [100, 1, 10n],
+      [1_000, 1, 1n],
+    ] as const) {
+      for (let trial = 0; trial < 50; trial += 1) {
+        const key = `${prefix}:token-us-${limit}-${intervalMs}-${trial}`;
+        const at = 1_765_000_000_000_000n + BigInt(random()) * 1_000n + BigInt(random() % 1_000_000);
+        // An empty bucket at `at`, written directly: takes would set a TTL of a few real milliseconds, and the
+        // key would expire while the simulated clock stands still.
+        await redis.hset(key, 'tokens', '0', 'tus', String(at), 'ts', String(Number(at) / 1_000));
+        // Fixture control: it is empty at `at`.
+        expect((await take(key, limit, intervalMs, at))[0]).toBe(0);
+        const again = await take(key, limit, intervalMs, at + tokenUs);
+        trials += 1;
+        if (Number(again[0]) !== 1) {
+          refused.push(`${limit}/${intervalMs}ms at=${at} -> tokens=${again[2]} wait=${again[1]}`);
+        }
+        await redis.del(key);
+      }
+    }
+    expect(trials).toBe(200);
+    expect(refused).toEqual([]);
+  }, 120_000);
+
   it('concurrent takes are atomic: 30 concurrent with a capacity of 10 — exactly 10', async () => {
     const results = await Promise.all(
       Array.from({ length: 30 }, () => limiter.take('hot', { limit: 10, intervalMs: 60_000 })),

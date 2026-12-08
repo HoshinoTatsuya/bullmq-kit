@@ -16,6 +16,13 @@ import type { RetryTargetQueue } from './retry-target-queue.type';
  * (the removal failed, or the processor that ran it crashed) only removes it and answers
  * `'already-retried'`; so does a started replay whose original is no longer in that failure
  * (it is queued, running, done, or failed again later with its own entry).
+ *
+ * One case cannot be told apart: a started replay without `requeued` whose original is GONE. Either
+ * the requeue never happened (the process died before it, and retention had removed the original), or
+ * it did and the mark was lost (a timeout), and the job then ran and was removed by its own retention.
+ * Re-adding it would run the job a second time in the second case, so the call refuses (an error that
+ * names the job and `startedAt`) and leaves the entry. After checking that the job did not run (its
+ * logs, its side effects), pass `assumeNotRequeued: true` to re-add it.
  */
 export async function retryDeadLetter(
   entry: DeadLetterReplayEntry,
@@ -40,6 +47,14 @@ export async function retryDeadLetter(
     return finish('already-retried');
   }
   const original = await target.getJob(data.jobId);
+  if (original === undefined && started !== undefined && options.assumeNotRequeued !== true) {
+    throw new Error(
+      `retryDeadLetter: a replay of job ${data.jobId} started at ${started.startedAt} and was not recorded as ` +
+        `requeued, and the job is no longer in "${target.name}": cannot tell whether that replay requeued it ` +
+        '(and the job then ran and was removed) or not. Check that the job did not run, then call again with ' +
+        '`assumeNotRequeued: true` to add it anew',
+    );
+  }
   const inFailed = original !== undefined && (await original.getState()) === 'failed';
   if (original !== undefined && !inFailed) {
     if (started !== undefined) {

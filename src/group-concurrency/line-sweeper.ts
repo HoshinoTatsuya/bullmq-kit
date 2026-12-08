@@ -14,8 +14,8 @@ import { WITH_SLOT } from './with-slot.constant';
  * per `maxGroups` groups and one script per 25 groups per pass (10 000 groups, measured on Redis 8.12: 550
  * scripts and 70 ms of Redis CPU per pass, about 1.4% of a core every 5 s); raise `everyMs` for very many
  * groups. One pass at a time (the next starts about
- * `everyMs` after the previous one ended, ± `jitter`, so replicas started together do not sweep in
- * lockstep); the timer does not hold the process; `stop()` waits for the pass in flight.
+ * `everyMs` after the previous one ended, ± `jitter` and never above the Node timer limit, so replicas
+ * started together do not sweep in lockstep); the timer does not hold the process; `stop()` waits for the pass in flight.
  *
  * Several processes sweeping the same prefix each make every pass (the wake stamps keep them from waking
  * an entry twice within `promoteRetryMs`, so the cost is scripts, not double wakes: 50 replicas over 10 000
@@ -103,7 +103,8 @@ export class LineSweeper {
 
   private _delay(): number {
     const spread = this._everyMs * this._jitter * (2 * Math.random() - 1);
-    return Math.max(1, Math.round(this._everyMs + spread));
+    // Capped by the Node timer limit: `everyMs` may be up to it, and Node turns a larger delay into 1 ms.
+    return Math.min(WITH_SLOT.MAX_TTL_MS, Math.max(1, Math.round(this._everyMs + spread)));
   }
 
   private _schedule(generation: number, delayMs: number): void {

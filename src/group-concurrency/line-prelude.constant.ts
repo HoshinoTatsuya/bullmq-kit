@@ -3,9 +3,11 @@ import { PRELUDE } from './scripts.constant';
 
 /**
  * The shared Lua of the parking scripts, after the group prelude (`now`, `prune`, `expireByLatest`,
- * `retryAfter`). KEYS[1..3] are the prefix-wide keys: the line index (score — the latest deadline of a
- * group's line), the ticket map (hash, ticket → the group whose line holds it) and the ticket deadlines
- * (score — the deadline of that entry). Every group then takes four keys in a row: its holders, its line
+ * `retryAfter`). KEYS[1..4] are the prefix-wide keys: the line index (score — the latest deadline of a
+ * group's line), the ticket map (hash, ticket → the group whose line holds it), the ticket deadlines
+ * (score — the deadline of that entry) and the heads (score — the sequence of the group's first entry, so
+ * the lowest score is the oldest head of the prefix; `settle` keeps it, see `lineSummary`). Every group
+ * then takes four keys in a row: its holders, its line
  * (score = sequence), the entry deadlines (score = Redis time), the line metadata (`t:<holder>` ticket,
  * `k:<ticket>` holder, `w:<holder>` wake stamp, `__seq`, `__limit`, `__gen`). Every key comes from
  * `KEYS`: the scripts build no key names, so they work on Redis Cluster (one slot through the prefix
@@ -33,7 +35,7 @@ import { PRELUDE } from './scripts.constant';
  *   and ticket records whose deadline passed (`prunePrefix`): that cleanup does not depend on a sweeper.
  */
 export const LINE_PRELUDE = `${PRELUDE}
-local IDX, LT, LTD = KEYS[1], KEYS[2], KEYS[3]
+local IDX, LT, LTD, LHEAD = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local expiredEntries = 0
 local function lineOf(offset, name)
   return { h = KEYS[offset], l = KEYS[offset + 1], ld = KEYS[offset + 2], lm = KEYS[offset + 3], name = name }
@@ -73,6 +75,7 @@ end
 local function prunePrefix()
   for _, name in ipairs(redis.call('ZRANGEBYSCORE', IDX, '-inf', now, 'LIMIT', 0, ${LINE_DEFAULTS.PREFIX_PRUNE_BATCH})) do
     redis.call('ZREM', IDX, name)
+    redis.call('ZREM', LHEAD, name)
   end
   for _, ticket in ipairs(redis.call('ZRANGEBYSCORE', LTD, '-inf', now, 'LIMIT', 0, ${LINE_DEFAULTS.PREFIX_PRUNE_BATCH})) do
     redis.call('ZREM', LTD, ticket)
@@ -157,16 +160,19 @@ local function handOff(g, limit, retryMs, windowMs)
   end
   return woke
 end
--- Keeps the line keys and the index entry alive as long as the latest entry deadline. An empty line deletes
--- its keys and leaves the index at once. Expiries are only ever extended, and only by a call that set a
+-- Keeps the line keys and the index entry alive as long as the latest entry deadline, and the group's head in
+-- the heads index current (every script that changes a line ends here). An empty line deletes its keys and
+-- leaves both indexes at once. Expiries are only ever extended, and only by a call that set a
 -- deadline (the second argument): a deadline that moved down leaves the keys alive a little longer, still
 -- bounded by the deadline they were set to. Every call removes a batch of the prefix's expired index
 -- members and ticket records.
 local function settle(g, deadline)
   prunePrefix()
-  if redis.call('ZCARD', g.l) == 0 then
+  local head = redis.call('ZRANGE', g.l, 0, 0, 'WITHSCORES')
+  if not head[2] then
     redis.call('DEL', g.l, g.ld)
     redis.call('ZREM', IDX, g.name)
+    redis.call('ZREM', LHEAD, g.name)
     -- The metadata keeps only the sequence floor, until the server clock has passed it: a new entry of the
     -- same holder in the same millisecond would otherwise get the very sequence of the entry just removed,
     -- and a late unpark guarded by the old one would remove it.
@@ -180,6 +186,7 @@ local function settle(g, deadline)
     end
     return
   end
+  redis.call('ZADD', LHEAD, head[2], g.name)
   if deadline then
     local ttl = math.max(1, deadline - now)
     if redis.call('PTTL', g.l) < ttl then
@@ -188,7 +195,7 @@ local function settle(g, deadline)
       redis.call('PEXPIRE', g.lm, ttl)
       redis.call('ZADD', IDX, asScore(deadline), g.name)
     end
-    for _, key in ipairs({ IDX, LT, LTD }) do
+    for _, key in ipairs({ IDX, LT, LTD, LHEAD }) do
       if redis.call('PTTL', key) < ttl then
         redis.call('PEXPIRE', key, ttl)
       end

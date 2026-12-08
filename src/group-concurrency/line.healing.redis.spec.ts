@@ -296,6 +296,36 @@ describeRedis('GroupConcurrency parking: healing [needs REDIS_TEST_URL]', () => 
     ]);
   });
 
+  it('F4b: wakeConcurrency is a hard ceiling: abandoned calls keep their places until they settle, and a full house is reported once', async () => {
+    const hung: Array<(outcome: WakeOutcome) => void> = [];
+    answer = () => new Promise<WakeOutcome>((resolve) => hung.push(resolve));
+    const slots = make({ promoteRetryMs: 100, claimWindowMs: MINUTE, wakeConcurrency: 2 });
+    for (const group of ['a', 'b', 'c']) {
+      await slots.claim(group, 'H', one);
+      await park(slots, `P${group}`, { group });
+    }
+    for (const group of ['a', 'b', 'c']) {
+      await slots.release(group, 'H');
+    }
+    // Three times the deadline: both calls were abandoned long ago, and still the third has not started.
+    await sleep(300);
+    expect(woken.map(({ ticket }) => ticket)).toEqual(['t-Pa', 't-Pb']);
+    const full = events.filter(
+      ([, event]) =>
+        event.kind === 'wake-failed' && String((event as { error: unknown }).error).includes('wake places'),
+    );
+    expect(full).toHaveLength(1);
+    // One abandoned call settles: its place goes to the waiting wake.
+    hung[0]?.(WAKE_OUTCOME.woken);
+    for (let poll = 0; poll < 100 && woken.length < 3; poll += 1) {
+      await sleep(5);
+    }
+    expect(woken.map(({ ticket }) => ticket)).toEqual(['t-Pa', 't-Pb', 't-Pc']);
+    for (const resolve of hung) {
+      resolve(WAKE_OUTCOME.woken);
+    }
+  });
+
   it('W6: with parked entries, acquire, reserve, acquireMany, withSlot and acquireWaiting of an instance with `line` stand behind the line', async () => {
     const subscriber = new Redis(url as string, { maxRetriesPerRequest: null });
     try {

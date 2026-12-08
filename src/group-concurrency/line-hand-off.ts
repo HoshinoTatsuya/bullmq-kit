@@ -8,6 +8,7 @@ import type { LineOptions } from './line-options.type';
 import type { ProbedEntry } from './probed-entry.type';
 import { WAKE_OUTCOME } from './wake-outcome.constant';
 import type { WakeOutcome } from './wake-outcome.type';
+import type { WakeResult } from './wake-result.type';
 import { WakeTimeoutError } from './wake-timeout.error';
 import type { WokenEntry } from './woken-entry.type';
 
@@ -28,10 +29,15 @@ import type { WokenEntry } from './woken-entry.type';
  * Wakes are DETACHED from the caller's path (`dispatch`): a waker that hangs (a queue's Redis that does
  * not answer) must not hold a claim, a park or a release that the group's Redis has already answered.
  * Each wake has `promoteRetryMs` to answer — after that its entry is due to be woken again anyway — and at
- * most `wakeConcurrency` wakes and checks of this instance run at once (the others wait their turn; their
- * deadline starts when they start). Every stamp the scripts write gets its own wake: a newer stamp (a park
- * that re-checked capacity while an older wake was still running) is never skipped, the older wake's
- * answer is stale and its follow-up changes nothing. Nothing here throws: a failed wake is reported and
+ * most `wakeConcurrency` waker calls of this instance (wakes and checks) are outstanding at once: the others
+ * wait their turn, their deadline starts when they start, and a call abandoned at its deadline keeps its
+ * place until it actually settles. When every place is held by such calls, one `wake-failed` says so, and
+ * no wake of this instance starts until one of them settles (a waker whose calls never settle — a client
+ * without a command timeout on a connection that froze — stops the wakes; the parked jobs then come back
+ * by their safety delay). A wake still waiting for its place is not queued a second time: a newer stamp of
+ * the same entry replaces the one it carries. Every stamp a STARTED wake did not see gets its own wake: a
+ * newer stamp (a park that re-checked capacity while an older wake was still running) is never skipped,
+ * the older wake's answer is stale and its follow-up changes nothing. Nothing here throws: a failed wake is reported and
  * the entry is woken again after `promoteRetryMs` by whoever touches the group next, or by the sweeper. A
  * failed look-ahead check changes nothing (the entry is woken when its turn comes). `settled()` waits for
  * everything in flight (shutdown, tests).
@@ -41,14 +47,18 @@ export class LineHandOff {
   private static readonly _timedOut: unique symbol = Symbol('timed out');
   private readonly _tasks = new Set<Promise<unknown>>();
   private readonly _limit: ConcurrencyLimit;
+  /** Wakes waiting for their place, by group and holder: a newer stamp replaces the one a waiting wake carries. */
+  private readonly _waiting = new Map<string, { entry: WokenEntry; result?: Promise<WakeResult> }>();
+  /** Calls abandoned at their deadline that have not settled yet: each still holds its place. */
+  private _abandoned = 0;
 
   public constructor(
     private readonly _options: LineOptions,
     private readonly _retryMs: number,
     private readonly _followUps: LineFollowUps,
-    wakeConcurrency: number,
+    private readonly _wakeConcurrency: number,
   ) {
-    this._limit = new ConcurrencyLimit(wakeConcurrency);
+    this._limit = new ConcurrencyLimit(_wakeConcurrency);
   }
 
   /** Start the wakes of a script's `woke` list in the background; the answer is how many were started. */
@@ -138,8 +148,8 @@ export class LineHandOff {
         break;
       }
       const [woken, checked] = await Promise.all([
-        Promise.all(wakes.map((entry) => this._limit.run(() => this._wake(group, entry)))),
-        Promise.all(probes.map((entry) => this._limit.run(() => this._probe(entry)))),
+        Promise.all(wakes.map((entry) => this._wakeOnce(group, entry))),
+        Promise.all(probes.map((entry) => this._placed((hold) => this._probe(group, entry, hold)))),
       ]);
       const gone: GoneEntry[] = [];
       for (const result of woken) {
@@ -198,16 +208,57 @@ export class LineHandOff {
     };
   }
 
+  /**
+   * Wake an entry, unless a wake of it is still waiting for its place: that one takes this newer stamp, and
+   * this call shares its result (`gone` is handled by the round that owns the wake).
+   */
+  private async _wakeOnce(group: string, entry: WokenEntry): Promise<WakeResult> {
+    const key = `${group}\n${entry.holder}`;
+    const waiting = this._waiting.get(key);
+    if (waiting?.result !== undefined) {
+      waiting.entry = entry;
+      return { moved: (await waiting.result).moved, gone: null };
+    }
+    const record: { entry: WokenEntry; result?: Promise<WakeResult> } = { entry };
+    this._waiting.set(key, record);
+    record.result = this._placed((hold) => {
+      this._waiting.delete(key);
+      return this._wake(group, record.entry, hold);
+    });
+    return await record.result;
+  }
+
+  /**
+   * Run `work` in one of the `wakeConcurrency` places. A waker call it passes to `hold` keeps the place until
+   * the call settles, even after `work` gave up on it at its deadline.
+   */
+  private async _placed<T>(work: (hold: (call: Promise<unknown>) => void) => Promise<T>): Promise<T> {
+    const release = await this._limit.acquire();
+    let outstanding: Promise<unknown> | undefined;
+    try {
+      return await work((call) => {
+        outstanding = call;
+      });
+    } finally {
+      if (outstanding === undefined) {
+        release();
+      } else {
+        void outstanding.then(release, release);
+      }
+    }
+  }
+
   private async _wake(
     group: string,
     { holder, ticket, seq, stamp }: WokenEntry,
-  ): Promise<{ moved: boolean; gone: GoneEntry | null }> {
+    hold: (call: Promise<unknown>) => void,
+  ): Promise<WakeResult> {
     // The stamp's mode (`notBefore:gen:mode:interval`): 0 — no wake of this entry was confirmed yet.
     const confirmed = stamp.split(':')[2] !== '0';
     let outcome: WakeOutcome;
     try {
       // An entry without a ticket cannot be woken by anyone: it is treated as gone, not kept forever.
-      const answer = ticket === '' ? WAKE_OUTCOME.gone : await this._answer(ticket, confirmed);
+      const answer = ticket === '' ? WAKE_OUTCOME.gone : await this._answer(group, ticket, confirmed, hold);
       if (!LineHandOff._outcomes.has(answer)) {
         throw new Error(`the waker returned ${String(answer)}, not a value of WAKE_OUTCOME`);
       }
@@ -239,26 +290,58 @@ export class LineHandOff {
   }
 
   /** A look-ahead check of an entry that is not entitled yet: only `gone` leads anywhere. */
-  private async _probe({ holder, ticket, seq }: ProbedEntry): Promise<GoneEntry | null> {
+  private async _probe(
+    group: string,
+    { holder, ticket, seq }: ProbedEntry,
+    hold: (call: Promise<unknown>) => void,
+  ): Promise<GoneEntry | null> {
     if (ticket === '') {
       return { holder, seq };
     }
     try {
-      return (await this._answer(ticket, true)) === WAKE_OUTCOME.gone ? { holder, seq } : null;
+      return (await this._answer(group, ticket, true, hold)) === WAKE_OUTCOME.gone ? { holder, seq } : null;
     } catch {
       // A failed check changes nothing: the entry is woken when its turn comes.
       return null;
     }
   }
 
-  /** The waker's answer within `promoteRetryMs`; a synchronous throw counts as a rejection. */
-  private async _answer(ticket: string, confirmed: boolean): Promise<WakeOutcome> {
+  /** Count an abandoned call until it settles; say once when such calls hold every place. */
+  private _abandon(group: string, call: Promise<unknown>): void {
+    this._abandoned += 1;
+    const settled = () => {
+      this._abandoned -= 1;
+    };
+    void call.then(settled, settled);
+    if (this._abandoned === this._wakeConcurrency) {
+      this.emit(group, {
+        kind: 'wake-failed',
+        error: new Error(
+          `all ${this._wakeConcurrency} wake places (wakeConcurrency) are held by waker calls that did not answer ` +
+            `within promoteRetryMs (${this._retryMs} ms): no wake of this instance starts until one of them ` +
+            "settles. Give the waker's connections a command timeout",
+        ),
+      });
+    }
+  }
+
+  /**
+   * The waker's answer within `promoteRetryMs`; a synchronous throw counts as a rejection. The call is handed
+   * to `hold`: abandoned at the deadline, it keeps its place until it settles.
+   */
+  private async _answer(
+    group: string,
+    ticket: string,
+    confirmed: boolean,
+    hold: (call: Promise<unknown>) => void,
+  ): Promise<WakeOutcome> {
     let call: Promise<WakeOutcome>;
     try {
       call = Promise.resolve(this._options.wake(ticket, { confirmed }));
     } catch (error) {
       call = Promise.reject(error);
     }
+    hold(call);
     let timer: NodeJS.Timeout | undefined;
     const deadline = new Promise<typeof LineHandOff._timedOut>((resolve) => {
       timer = setTimeout(() => resolve(LineHandOff._timedOut), this._retryMs);
@@ -269,6 +352,7 @@ export class LineHandOff {
     try {
       const answer = await Promise.race([call, deadline]);
       if (answer === LineHandOff._timedOut) {
+        this._abandon(group, call);
         throw new WakeTimeoutError(this._retryMs);
       }
       return answer;

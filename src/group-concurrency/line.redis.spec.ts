@@ -234,8 +234,8 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     const slots = make({ promoteRetryMs: 50, claimWindowMs: 50 });
     await slots.claim('g', 'X', slot);
     await park(slots, 'A', 1, 1);
-    const keys = [`${prefix}~l:g`, `${prefix}~ld:g`, `${prefix}~lm:g`, `${prefix}~lidx`];
-    expect(await redis.exists(...keys)).toBe(4);
+    const keys = [`${prefix}~l:g`, `${prefix}~ld:g`, `${prefix}~lm:g`, `${prefix}~lidx`, `${prefix}~lh`];
+    expect(await redis.exists(...keys)).toBe(5);
     expect(await redis.zscore(`${prefix}~lidx`, 'g')).not.toBeNull();
     await sleep(250);
     expect(await redis.exists(...keys)).toBe(0);
@@ -249,6 +249,7 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
     expect((await slots.claim('g', 'A', slot)).outcome).toBe('acquired');
     expect(await redis.exists(`${prefix}~l:g`, `${prefix}~ld:g`)).toBe(0);
     expect(await redis.zscore(`${prefix}~lidx`, 'g')).toBeNull();
+    expect(await redis.zscore(`${prefix}~lh`, 'g')).toBeNull();
     // Only the sequence floor is left, for about a second (LINE_DEFAULTS.SEQ_FLOOR_MS), then nothing.
     expect(await redis.hkeys(`${prefix}~lm:g`)).toEqual(['__seq']);
     const ttl = await redis.pttl(`${prefix}~lm:g`);
@@ -265,6 +266,7 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
       `${prefix}~lidx`,
       `${prefix}~lt`,
       `${prefix}~ltd`,
+      `${prefix}~lh`,
       `${prefix}:g`,
       `${prefix}~l:g`,
       `${prefix}~ld:g`,

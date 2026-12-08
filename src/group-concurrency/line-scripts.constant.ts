@@ -2,7 +2,7 @@ import { LINE_PRELUDE } from './line-prelude.constant';
 
 /**
  * Parking scripts: a per-group FIFO line of jobs that hit the limit, next to the group's holders.
- * Layout of KEYS and the shared functions: `LINE_PRELUDE` (three prefix keys, then four per group). A
+ * Layout of KEYS and the shared functions: `LINE_PRELUDE` (four prefix keys, then four per group). A
  * woken entry is returned as four flat items `holder, ticket, sequence, stamp`; the client
  * wakes it (for BullMQ: promotes the delayed job, or only checks it once a wake has been confirmed) and
  * answers with `transit` (on its way), `unpark` (gone) or `unstamp` (this process cannot wake it), each
@@ -30,7 +30,7 @@ export const LINE_SCRIPTS = {
    * an admission it marks it `away`.
    */
   claim: `${LINE_PRELUDE}
-local g = lineOf(4, ARGV[6])
+local g = lineOf(5, ARGV[6])
 local holder = ARGV[1]
 local limit = tonumber(ARGV[3])
 local ticket = ARGV[7]
@@ -140,7 +140,7 @@ return {code, after, position, seq, other, expiredEntries, woke}
    * Reply `{position (-1 — not confirmed), expired, woke}`.
    */
   park: `${LINE_PRELUDE}
-local g = lineOf(4, ARGV[7])
+local g = lineOf(5, ARGV[7])
 local holder = ARGV[1]
 local limit = tonumber(ARGV[3])
 local position = -1
@@ -170,7 +170,7 @@ return {position, expiredEntries, woke}
    * hands off at once. Reply `{removed, expired, woke}`.
    */
   unpark: `${LINE_PRELUDE}
-local g = lineOf(4, ARGV[5])
+local g = lineOf(5, ARGV[5])
 local holder = ARGV[1]
 local removed = 0
 local woke = {}
@@ -199,7 +199,7 @@ return {removed, expiredEntries, woke}
    * `{removed, expired, woke, probe}`, `probe` as three flat items per entry: holder, ticket, sequence.
    */
   unparkMany: `${LINE_PRELUDE}
-local g = lineOf(4, ARGV[3])
+local g = lineOf(5, ARGV[3])
 local removed = 0
 local woke = {}
 local probe = {}
@@ -242,7 +242,7 @@ return {removed, expiredEntries, woke, probe}
    * name. Hands off like `unpark`. Reply `{removed, expired, woke}`.
    */
   leave: `${LINE_PRELUDE}
-local g = lineOf(4, ARGV[4])
+local g = lineOf(5, ARGV[4])
 local removed = 0
 local woke = {}
 if redis.call('EXISTS', g.l) == 1 then
@@ -269,7 +269,7 @@ return {removed, expiredEntries, woke}
    * elsewhere. Reply `{marked, expired}`.
    */
   away: `${LINE_PRELUDE}
-local g = lineOf(4, ARGV[3])
+local g = lineOf(5, ARGV[3])
 local marked = 0
 if redis.call('EXISTS', g.l) == 1 then
   pruneLine(g)
@@ -297,7 +297,7 @@ return {marked, expiredEntries}
    * entry whose job took a slot elsewhere (mode 2) is not renewed. Reply: 1 — renewed.
    */
   transit: `${LINE_PRELUDE}
-local g = lineOf(4, ARGV[6])
+local g = lineOf(5, ARGV[6])
 local holder = ARGV[1]
 local done = 0
 if redis.call('EXISTS', g.l) == 1 then
@@ -338,14 +338,14 @@ return 0
    * woke}`.
    */
   releaseHandOff: `${LINE_PRELUDE}
-local g = lineOf(4, ARGV[5])
+local g = lineOf(5, ARGV[5])
 local removed = redis.call('ZREM', g.h, ARGV[1])
 if removed == 1 then
-  for _, member in ipairs(redis.call('ZRANGEBYSCORE', KEYS[9], '-inf', now)) do
-    redis.call('ZREM', KEYS[8], member)
+  for _, member in ipairs(redis.call('ZRANGEBYSCORE', KEYS[10], '-inf', now)) do
+    redis.call('ZREM', KEYS[9], member)
   end
-  redis.call('ZREMRANGEBYSCORE', KEYS[9], '-inf', now)
-  local head = redis.call('ZRANGE', KEYS[8], 0, 0)
+  redis.call('ZREMRANGEBYSCORE', KEYS[10], '-inf', now)
+  local head = redis.call('ZRANGE', KEYS[9], 0, 0)
   if head[1] then
     redis.call('PUBLISH', ARGV[2], head[1])
   end
@@ -381,6 +381,9 @@ return 1
    * once.
    */
   indexPage: `${LINE_PRELUDE}
+for _, name in ipairs(redis.call('ZRANGEBYSCORE', IDX, '-inf', now)) do
+  redis.call('ZREM', LHEAD, name)
+end
 redis.call('ZREMRANGEBYSCORE', IDX, '-inf', now)
 prunePrefix()
 local page = redis.call('ZSCAN', IDX, ARGV[1], 'COUNT', ARGV[2])
@@ -389,6 +392,35 @@ for i = 1, #page[2], 2 do
   names[#names + 1] = page[2][i]
 end
 return {page[1], names, redis.call('ZCARD', IDX)}
+`,
+  /**
+   * KEYS: the prefix keys. ARGV: count. The `count` oldest heads of the prefix by the heads index, each
+   * `name, age ms` by its stored head (a head whose entry expired unpruned is younger in truth, never
+   * older), skipping and removing members whose line has expired (their index deadline passed or they
+   * left the index), and the size of the heads index after that: `{pairs, size}`.
+   */
+  heads: `${LINE_PRELUDE}
+local out = {}
+local count = tonumber(ARGV[1])
+for _ = 1, 4 do
+  local batch = redis.call('ZRANGE', LHEAD, 0, count - 1, 'WITHSCORES')
+  local stale = 0
+  out = {}
+  for i = 1, #batch, 2 do
+    local deadline = redis.call('ZSCORE', IDX, batch[i])
+    if deadline and tonumber(deadline) > now then
+      out[#out + 1] = batch[i]
+      out[#out + 1] = math.max(0, now - math.floor(tonumber(batch[i + 1]) / 1000))
+    else
+      redis.call('ZREM', LHEAD, batch[i])
+      stale = stale + 1
+    end
+  end
+  if stale == 0 then
+    break
+  end
+end
+return {out, redis.call('ZCARD', LHEAD)}
 `,
   /**
    * One sweep over several groups. KEYS: the prefix keys, then four keys per group in the order of ARGV.
@@ -400,7 +432,7 @@ return {page[1], names, redis.call('ZCARD', IDX)}
   sweep: `${LINE_PRELUDE}
 local out = {}
 for i = 3, #ARGV do
-  local g = lineOf(4 + (i - 3) * 4, ARGV[i])
+  local g = lineOf(5 + (i - 3) * 4, ARGV[i])
   local lined = redis.call('EXISTS', g.l) == 1
   prune(g.h)
   expiredEntries = 0
@@ -414,6 +446,7 @@ for i = 3, #ARGV do
     settle(g)
   else
     redis.call('ZREM', IDX, g.name)
+    redis.call('ZREM', LHEAD, g.name)
   end
   out[#out + 1] = {expiredEntries, list}
 end
@@ -429,7 +462,7 @@ return out
   snapshot: `${LINE_PRELUDE}
 local out = {}
 for i = 1, #ARGV do
-  local g = lineOf(4 + (i - 1) * 4, ARGV[i])
+  local g = lineOf(5 + (i - 1) * 4, ARGV[i])
   local lined = redis.call('EXISTS', g.l) == 1
   prune(g.h)
   expiredEntries = 0

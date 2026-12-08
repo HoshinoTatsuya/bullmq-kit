@@ -16,9 +16,13 @@ export interface ShutdownReport {
   readonly handedBack: readonly string[];
   /**
    * Jobs taken after the shutdown began that could NOT be handed back (`moveToDelayed` rejected,
-   * or no token / no `moveToDelayed`): they ran like the others, under the deadline. If the
-   * rejected hand-back did reach Redis (a lost reply), the job is delayed there and runs again later.
+   * or no token / no `moveToDelayed`). `ran: true` — it came while the drain was still waiting and ran
+   * like the others, under the deadline. `ran: false` — it came after the drain was over (resolved, or
+   * the deadline passed): it was not run, BullMQ left it active without spending an attempt, and the
+   * stalled checker returns it to the queue after `lockDuration` (it counts as a stall, like an
+   * interrupted job). If the rejected hand-back did reach Redis (a lost reply), the job is delayed there
+   * and runs again later.
    */
-  readonly handBackFailed: readonly { readonly id: string; readonly reason: string }[];
+  readonly handBackFailed: readonly { readonly id: string; readonly reason: string; readonly ran: boolean }[];
   readonly durationMs: number;
 }

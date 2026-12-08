@@ -18,9 +18,12 @@ import type { FailedJobEmitter } from './failed-job-emitter.type';
  * failure time): a repeated delivery of the event does not multiply copies.
  *
  * The copy is made on a process event: a process that crashed between the failure and the copy
- * does not make the copy. This is an investigation helper, not a delivery guarantee. A job failed
- * by the stalled checker (`maxStalledCount` exceeded) gets no Worker `failed` event at all (the
- * Worker emits only `stalled` with the id; BullMQ 5.72 to 6.7), so it is not copied either.
+ * does not make the copy. This is an investigation helper, not a delivery guarantee. A job that
+ * exceeded `maxStalledCount` is copied too: the stalled checker does not fail it itself, it moves it
+ * back to wait with a deferred failure, and the Worker that fetches it next fails it without running it
+ * (`UnrecoverableError: job stalled more than allowable limit`, a normal `failed` event; measured on
+ * BullMQ 5.72, 5.81, 6.0 and 6.7). The copy is made only if THAT Worker has the dead-letter queue
+ * attached: attach it to every Worker of the queue.
  *
  * Returns an unsubscribe function. A write failure goes to `onError` (otherwise it is silent: a Worker
  * event is no place for an exception, it would crash the process).

@@ -5,6 +5,7 @@ import Redis from 'ioredis';
 import { awaitQueueMeta } from '../testing/await-queue-meta';
 import { BULLMQ_KEYS } from './constants/bullmq-keys.constant';
 import { BULLMQ_SUPPORTED_VERSIONS } from './constants/bullmq-supported-versions.constant';
+import { CLEANUP_DEFAULTS } from './constants/cleanup-defaults.constant';
 import { CLEANUP_SCRIPTS } from './constants/cleanup-scripts.constant';
 import { OrphanedJobsCleanup } from './orphaned-jobs-cleanup';
 import type { CleanupScanner } from './types/cleanup-redis.type';
@@ -258,6 +259,73 @@ describeRedis('OrphanedJobsCleanup: shared state, clock, shape [needs REDIS_TEST
       expect(second.orphanKeys).toEqual([`${prefix()}:late`]);
       await redis.del(`{${prefix()}-lock}:state`);
     });
+  });
+
+  describe('runLockKey shared by cleanups of different queues', () => {
+    it("a full walk of one queue does not forget another queue's sighting of a hash without timestamp", async () => {
+      const other = new Queue(`${name}-other`, { connection: connection() });
+      await other.waitUntilReady();
+      const otherPrefix = `bull:${name}-other`;
+      await awaitQueueMeta(redis, otherPrefix);
+      try {
+        await redis.hset(`${prefix()}:late`, { progress: '50' });
+        const lock = `${prefix()}-shared-lock`;
+        const common = { deleteUntimestamped: true, graceMs: 200, runLockKey: lock };
+        const mine = { ...common, queuePrefixes: [prefix()] };
+        const theirs = { ...common, queuePrefixes: [otherPrefix] };
+        const first = await new OrphanedJobsCleanup(redis, mine).run();
+        expect(first.kept.untimestamped).toBe(1);
+        // The other queue's cleanup takes the same lock in between and finishes a whole walk of ITS queue.
+        const between = await new OrphanedJobsCleanup(redis, theirs).run();
+        expect(between.truncatedBy).toBeNull();
+        await sleep(300);
+        const second = await new OrphanedJobsCleanup(redis, mine).run();
+        expect(second.orphanKeys).toEqual([`${prefix()}:late`]);
+        await redis.del(`{${lock}}:state`);
+      } finally {
+        await other.obliterate({ force: true });
+        await other.close();
+      }
+    });
+  });
+
+  it("carried-over candidates of another queue in the shared state do not take this cleanup's whole cap", async () => {
+    const lock = `${prefix()}-pending-lock`;
+    const stateKey = `{${lock}}:state`;
+    // The cap is filled by candidates of a queue no cleanup walks any more.
+    const foreign = Array.from({ length: CLEANUP_DEFAULTS.MAX_SHARED_PENDING }, (_, index) => `f${index}`);
+    await redis.hset(stateKey, JSON.stringify(['p', 'bull:gone-queue']), JSON.stringify(foreign));
+    const pipe = redis.pipeline();
+    for (let index = 0; index < 50; index += 1) {
+      pipe.hset(`${prefix()}:o${index}`, { ...JOB_SHAPE, timestamp: old() });
+    }
+    await pipe.exec();
+    // The run time is up after the first check batch: the rest of the candidates is carried over.
+    const clock = { now: 0 };
+    const timed = new Proxy(redis, {
+      get(target, property, receiver) {
+        if (property === 'pipeline') {
+          return () => {
+            clock.now = 10_000_000;
+            return target.pipeline();
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const report = await new OrphanedJobsCleanup(timed, {
+      queuePrefixes: [prefix()],
+      runLockKey: lock,
+      batchSize: 10,
+      maxRunMs: 60_000,
+      now: () => clock.now,
+    }).run();
+    // Fixture control: the run stopped on time with candidates left.
+    expect(report.truncatedBy).toBe('time');
+    const own = await redis.hget(stateKey, JSON.stringify(['p', prefix()]));
+    expect((JSON.parse(own ?? '[]') as string[]).length).toBeGreaterThan(0);
+    await redis.del(stateKey, lock);
   });
 
   describe('the clock: monotonic, not the wall clock', () => {

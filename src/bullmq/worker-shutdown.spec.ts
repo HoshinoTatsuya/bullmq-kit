@@ -6,7 +6,8 @@ import { WorkerShutdown } from './worker-shutdown';
 
 /**
  * WorkerShutdown without Redis: a failed first step is not cached, and a job the Worker took after
- * the shutdown began that cannot be handed back runs under tracking instead of failing.
+ * the shutdown began that cannot be handed back runs under tracking while the drain waits, and is not
+ * run (nor failed) once the drain is over.
  */
 const fakeWorker = (failPauses = 0) => {
   const calls: string[] = [];
@@ -85,26 +86,72 @@ describe('WorkerShutdown: a job that cannot be handed back', () => {
     '%s: it runs under tracking, the drain waits for it, the report names it',
     async (_label, job, token, reason) => {
       const shutdown = new WorkerShutdown().attach(fakeWorker().worker);
-      let finish: (value: string) => void = () => undefined;
+      const finish: Array<(value: string) => void> = [];
       const processor = shutdown.track(
         (_job, _token, _signal) =>
           new Promise<string>((resolve) => {
-            finish = resolve;
+            finish.push(resolve);
           }),
       );
       // A job in flight keeps the drain open while the late one arrives.
+      const first = processor({ id: 'first' }, 'token');
       const closing = shutdown.close({ deadlineMs: 2_000 });
       const late = processor(job, token);
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(shutdown.inFlight()).toEqual([job.id]);
-      finish('ran');
+      for (let i = 0; i < 10 && shutdown.inFlight().length < 2; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(shutdown.inFlight()).toEqual(['first', job.id]);
+      for (const resolve of finish) {
+        resolve('ran');
+      }
+      await expect(first).resolves.toBe('ran');
       await expect(late).resolves.toBe('ran');
       const report = await closing;
       expect(report.drained).toBe(true);
       expect(report.handedBack).toEqual([]);
-      expect(report.handBackFailed).toEqual([{ id: job.id, reason: expect.stringContaining(reason) }]);
+      expect(report.handBackFailed).toEqual([
+        { id: job.id, reason: expect.stringContaining(reason), ran: true },
+      ]);
     },
   );
+
+  it('a job whose hand-back fails after the drain resolved is not run: close() is not held past the deadline', async () => {
+    const shutdown = new WorkerShutdown();
+    let ran = 0;
+    const processor = shutdown.track(async () => {
+      ran += 1;
+      // Ignores its signal on purpose: only not running it keeps close() within the deadline.
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      return 'ran';
+    });
+    let late: Promise<unknown> = Promise.resolve();
+    shutdown.attach({
+      pause: async () => undefined,
+      // BullMQ close(false) waits for the jobs it has; a job taken from the blocking wait during the
+      // close is one of them.
+      close: async () => {
+        late = processor(
+          {
+            id: 'late',
+            moveToDelayed: async () => {
+              throw new Error('Connection is closed.');
+            },
+          },
+          'token',
+        );
+        await late.catch(() => undefined);
+      },
+    });
+    const report = await shutdown.close({ deadlineMs: 100, abortGraceMs: 100 });
+    await expect(late).rejects.toBeInstanceOf(DelayedError);
+    expect({ ran, drained: report.drained, handBackFailed: report.handBackFailed }).toEqual({
+      ran: 0,
+      drained: true,
+      handBackFailed: [{ id: 'late', reason: expect.stringContaining('Connection is closed.'), ran: false }],
+    });
+    // The report's own duration covers worker.close() too.
+    expect(report.durationMs).toBeLessThan(1_000);
+  });
 
   it('a hand-back that works still throws DelayedError and is listed in handedBack', async () => {
     const shutdown = new WorkerShutdown().attach(fakeWorker().worker);
@@ -118,7 +165,7 @@ describe('WorkerShutdown: a job that cannot be handed back', () => {
     expect((await closing).handedBack).toEqual(['e']);
   });
 
-  it('a job that starts after the deadline passed gets an aborted signal at once', async () => {
+  it('a job that comes after the deadline passed and cannot be handed back is not run', async () => {
     const shutdown = new WorkerShutdown().attach(fakeWorker().worker);
     let release: () => void = () => undefined;
     const processor = shutdown.track(
@@ -136,8 +183,12 @@ describe('WorkerShutdown: a job that cannot be handed back', () => {
     const closing = shutdown.close({ deadlineMs: 10, abortGraceMs: 10 });
     await expect(stuck).resolves.toBeInstanceOf(ShutdownDeadlineError);
     await closing;
-    const late = processor({ id: 'late' }, undefined);
-    await expect(late).resolves.toBeInstanceOf(ShutdownDeadlineError);
+    let lateRan = false;
+    const lateProcessor = shutdown.track(async () => {
+      lateRan = true;
+    });
+    await expect(lateProcessor({ id: 'late' }, undefined)).rejects.toBeInstanceOf(DelayedError);
+    expect(lateRan).toBe(false);
     release();
   });
 });

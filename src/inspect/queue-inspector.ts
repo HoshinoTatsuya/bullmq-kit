@@ -1,3 +1,4 @@
+import { errorText } from '../error-text';
 import { clientKeyPrefix } from '../group-concurrency/client-key-prefix';
 import { redisHashTag } from '../group-concurrency/redis-hash-tag';
 import { LuaScript } from '../lua-script';
@@ -9,6 +10,7 @@ import { INSPECT_SCRIPTS } from './inspect-scripts.constant';
 import { INSPECT_STATUS_TYPES } from './inspect-status-types.constant';
 import { INSPECT_STATUSES } from './inspect-statuses.constant';
 import type { QueueHealth } from './queue-health.type';
+import type { QueueInspection } from './queue-inspection.type';
 import type { QueueInspectorOptions } from './queue-inspector-options.type';
 
 /**
@@ -85,7 +87,10 @@ export class QueueInspector {
     }
   }
 
-  /** Health of every queue, in `queuePrefixes` order. The first failing queue rejects the call. */
+  /**
+   * Health of every queue, in `queuePrefixes` order. The first failing queue rejects the call (a snapshot
+   * or an orphan count): use `inspectSettled` to keep the other queues' health.
+   */
   public async inspect(): Promise<QueueHealth[]> {
     const prefixes = this._options.queuePrefixes;
     const snapshots = await inBatches(prefixes, this._concurrency, (prefix) => this._inspectQueue(prefix));
@@ -96,6 +101,41 @@ export class QueueInspector {
       ...snapshot,
       ...(orphans[index] as Pick<QueueHealth, 'orphans' | 'orphansNote'>),
     }));
+  }
+
+  /**
+   * Every queue's result on its own, in `queuePrefixes` order: a queue whose snapshot fails (its Redis does
+   * not answer, a script error) gives `{ status: 'rejected', error }`, and the others still give their
+   * health. A failed orphan count keeps the queue's health, with `orphans: null` and the reason in
+   * `orphansNote`; the orphans of a queue whose snapshot failed are not counted. Never rejects for a queue.
+   */
+  public async inspectSettled(): Promise<QueueInspection[]> {
+    const prefixes = this._options.queuePrefixes;
+    const indexes = prefixes.map((_, index) => index);
+    const snapshots = await inBatches(indexes, this._concurrency, (index) =>
+      this._inspectQueue(prefixes[index] as string).then(
+        (snapshot) => ({ snapshot, error: undefined }),
+        (error: unknown) => ({ snapshot: undefined, error }),
+      ),
+    );
+    const orphans = await inBatches(indexes, this._orphansConcurrency, async (index) =>
+      snapshots[index]?.snapshot === undefined
+        ? null
+        : await this._countOrphans(prefixes[index] as string).catch((error: unknown) => ({
+            orphans: null,
+            orphansNote: `not counted: ${errorText(error)}`,
+          })),
+    );
+    return prefixes.map((prefix, index): QueueInspection => {
+      const { snapshot, error } = snapshots[index] as (typeof snapshots)[number];
+      return snapshot === undefined
+        ? { prefix, status: 'rejected', error }
+        : {
+            prefix,
+            status: 'fulfilled',
+            health: { ...snapshot, ...(orphans[index] as Pick<QueueHealth, 'orphans' | 'orphansNote'>) },
+          };
+    });
   }
 
   /** The dry-run cleanup's count, `null` with the reason when it could not be taken. */

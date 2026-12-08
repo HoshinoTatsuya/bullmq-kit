@@ -85,6 +85,30 @@ describe('LineSweeper', () => {
     expect(plain.state.leases[0]).toBeUndefined();
   });
 
+  it('everyMs at the Node timer limit with the default jitter: no delay above the limit, so no pass every millisecond', async () => {
+    const { slots, state } = stub(0);
+    const delays: number[] = [];
+    const realSetTimeout = global.setTimeout;
+    jest.spyOn(global, 'setTimeout').mockImplementation(((handler: () => void, ms?: number) => {
+      delays.push(ms ?? 0);
+      return realSetTimeout(handler, ms);
+    }) as typeof setTimeout);
+    const random = jest.spyOn(Math, 'random');
+    // The first pass at once; every later delay at the top of the spread: everyMs × (1 + 0.196).
+    random.mockReturnValueOnce(0);
+    random.mockReturnValue(0.99);
+    const sweeper = new LineSweeper(slots, { everyMs: 2_147_483_647 });
+    sweeper.start();
+    await sleep(300);
+    await sweeper.stop();
+    // Fixture control: the follow-up delay after the first pass was computed.
+    expect(delays.filter((ms) => ms > 1_000_000).length).toBeGreaterThan(0);
+    expect({ calls: state.calls, longest: Math.max(...delays) }).toEqual({
+      calls: 1,
+      longest: 2_147_483_647,
+    });
+  });
+
   it('a jitter outside [0, 1) is refused', () => {
     const { slots } = stub(1);
     expect(() => new LineSweeper(slots, opts({ jitter: -0.1 }))).toThrow('jitter');

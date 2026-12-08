@@ -28,7 +28,7 @@ TARBALL="$(ls "${WORK}"/hoshinotatsuya-bullmq-kit-*.tgz)"
 CONSUMER_REDIS_TS="import { Cluster, Redis } from 'ioredis';
 import { FairShare, GroupConcurrency, GroupRateLimit, LineSweeper, WAKE_OUTCOME, type GroupConcurrencyRedis, type SlotSubscriber } from '@hoshinotatsuya/bullmq-kit';
 import { BULLMQ_SUPPORTED_VERSIONS, OrphanedJobsCleanup, unsupportedBullmqVersion, type CleanupRedis } from '@hoshinotatsuya/bullmq-kit/orphan-cleanup';
-import { lineToPrometheus, QueueInspector, toPrometheus, type QueueHealth } from '@hoshinotatsuya/bullmq-kit/inspect';
+import { lineToPrometheus, QueueInspector, toPrometheus, type QueueHealth, type QueueInspection } from '@hoshinotatsuya/bullmq-kit/inspect';
 
 // skipLibCheck hides errors in the package declarations, and an unresolvable import in them
 // silently becomes any. The assertion below does not compile if any export became any.
@@ -36,8 +36,8 @@ type IsAny<T> = 0 extends 1 & T ? true : false;
 type NotAny<T> = IsAny<T> extends true ? never : true;
 export const typed: [
   NotAny<typeof OrphanedJobsCleanup>, NotAny<typeof QueueInspector>, NotAny<typeof GroupConcurrency>,
-  NotAny<QueueHealth>, NotAny<typeof BULLMQ_SUPPORTED_VERSIONS>,
-] = [true, true, true, true, true];
+  NotAny<QueueHealth>, NotAny<typeof BULLMQ_SUPPORTED_VERSIONS>, NotAny<QueueInspection>,
+] = [true, true, true, true, true, true];
 
 declare const redis: Redis;
 declare const cluster: Cluster;
@@ -50,6 +50,8 @@ export const fair = new FairShare(cluster, { prefix: '{fair}' });
 export const rate = new GroupRateLimit(redis, { prefix: 'rate' });
 export const paused = (health: QueueHealth): boolean => health.paused;
 export const text: string = toPrometheus([]);
+export const settledText = async (): Promise<string> =>
+  toPrometheus((await inspector.inspectSettled()).flatMap((each: QueueInspection) => (each.status === 'fulfilled' ? [each.health] : [])));
 export const latestSupported: string | null = unsupportedBullmqVersion('bullmq:6.7.7');
 export const lined = new GroupConcurrency(cluster, { prefix: '{lined}', line: { wake: async () => WAKE_OUTCOME.woken } });
 export const sweeper = new LineSweeper(lined);

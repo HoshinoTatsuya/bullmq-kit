@@ -11,7 +11,10 @@ export interface LineSummary {
   readonly parked: number;
   /** Woken entries not yet back. */
   readonly inTransit: number;
-  /** Age of the oldest head, ms; `null` if every line read was empty. */
+  /**
+   * Age of the oldest head of ALL lines of the prefix, ms (exact in every call, not only over the sample);
+   * `null` if no line has an entry.
+   */
   readonly oldestAgeMs: number | null;
   /** The longest line read. */
   readonly longest: number;

@@ -325,10 +325,14 @@ export class OrphanedJobsCleanup {
       }
       if (state.truncatedBy === null) {
         this._resumeQueue = 0;
-        // A full walk: a hash without timestamp that was not seen as an orphan has disappeared or come alive —
-        // its observation is forgotten, and memory does not grow.
+        // A full walk: a hash without timestamp of THESE queues that was not seen as an orphan has disappeared
+        // or come alive — its observation is forgotten, and memory does not grow. The shared state of a
+        // `runLockKey` may also hold observations of other queues (a cleanup configured with other prefixes
+        // under the same lock): this walk did not look at those, and forgetting them would reset their first
+        // sighting on every run of this cleanup, so that the other never deleted them.
+        const own = prefixes.map((prefix) => `${prefix}:`);
         for (const key of this._untimestampedSince.keys()) {
-          if (!state.untimestampedSeen.has(key)) {
+          if (!state.untimestampedSeen.has(key) && own.some((start) => key.startsWith(start))) {
             this._untimestampedSince.delete(key);
           }
         }
@@ -464,7 +468,13 @@ export class OrphanedJobsCleanup {
       }
     }
     let pendingLeft: number = CLEANUP_DEFAULTS.MAX_SHARED_PENDING;
-    for (const [prefix, ids] of this._pending) {
+    // This cleanup's own queues first: carried-over candidates of other queues (another configuration under
+    // the same lock, or a queue no longer configured anywhere) must not take the whole cap.
+    const configured = new Set(this._options.queuePrefixes);
+    const pending = [...this._pending].sort(
+      ([a], [b]) => Number(configured.has(b)) - Number(configured.has(a)),
+    );
+    for (const [prefix, ids] of pending) {
       const kept = ids.slice(0, pendingLeft);
       pendingLeft -= kept.length;
       if (kept.length > 0) {

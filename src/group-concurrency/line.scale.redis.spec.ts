@@ -107,15 +107,18 @@ describeRedis('GroupConcurrency parking at scale [needs REDIS_TEST_URL]', () => 
     expect(peak).toBeGreaterThan(1);
   }, 120_000);
 
-  it('25 lines of 1 000 entitled entries: a sweep wakes them all, never more than wakeConcurrency at once', async () => {
+  it('25 lines of 1 000 entitled entries, promoteRetryMs 50: never more than wakeConcurrency calls outstanding, one wake per entry per sweep', async () => {
     const GROUPS = 25;
     const PER_GROUP = 1_000;
+    const RETRY_MS = 50;
     let inFlight = 0;
     let peak = 0;
     let wakes = 0;
+    let timeouts = 0;
     const slots = new GroupConcurrency(redis, {
       prefix: `gs-${randomUUID()}`,
       line: {
+        // Counted from the call to its own settlement: an abandoned call is still outstanding.
         wake: async (ticket) => {
           inFlight += 1;
           wakes += 1;
@@ -127,10 +130,13 @@ describeRedis('GroupConcurrency parking at scale [needs REDIS_TEST_URL]', () => 
             inFlight -= 1;
           }
         },
-        // Long enough that no wake is abandoned under load: an abandoned call frees its place while it
-        // still runs (the documented residual), and with 50 ms a busy run saw 67 at once.
-        promoteRetryMs: 1_000,
+        // Short on purpose: under this load many calls outlive it and are abandoned (until 0.12.0 an
+        // abandoned call freed its place while it still ran, and this run saw 160 to 190 at once).
+        promoteRetryMs: RETRY_MS,
         claimWindowMs: MINUTE,
+        onLineEvent: (_group, event) => {
+          timeouts += event.kind === 'wake-failed' ? 1 : 0;
+        },
       },
     });
     const slot = { limit: 1, ttlMs: MINUTE };
@@ -149,21 +155,26 @@ describeRedis('GroupConcurrency parking at scale [needs REDIS_TEST_URL]', () => 
     for (let group = 0; group < GROUPS; group += 1) {
       await slots.claim(`g${group}`, 'raiser', { limit: Number.POSITIVE_INFINITY, ttlMs: MINUTE });
     }
-    await slots.wakesSettled();
     const claimPeak = peak;
-    // Nobody took a slot: every stamp is older than promoteRetryMs, and a sweep wakes all of them again.
-    await sleep(1_100);
+    // The sweep comes while the claims' wakes still wait for their places: every stamp is already due.
+    await sleep(2 * RETRY_MS);
     peak = 0;
     wakes = 0;
     const result = await slots.sweepLines({ maxGroups: GROUPS });
     await slots.wakesSettled();
     expect(result.groups).toBe(GROUPS);
-    expect(wakes).toBe(GROUPS * PER_GROUP);
+    // Fixture control: calls were abandoned, so the old place-freeing had something to free.
+    expect(timeouts).toBeGreaterThan(0);
     expect(claimPeak).toBeLessThanOrEqual(64);
     expect(peak).toBeLessThanOrEqual(64);
-  }, 120_000);
+    // Fixture control: the sweep found most entries due (one confirmed just before it is not due yet).
+    expect(wakes).toBeGreaterThan(GROUPS * PER_GROUP * 0.9);
+    // A wake still waiting for its place is replaced by the newer one, not queued a second time: at most one
+    // wake per entry after the sweep began, plus the claims' wakes already running then (at most 64).
+    expect(wakes).toBeLessThanOrEqual(GROUPS * PER_GROUP + 64);
+  }, 300_000);
 
-  it('lineSummary rotates through an index larger than maxGroups: a stuck head outside the first sample shows up', async () => {
+  it('lineSummary: the oldest head is exact in every call, also outside the sample and past an expired head', async () => {
     const GROUPS = 1_500;
     const prefix = `gs-${randomUUID()}`;
     const slots = new GroupConcurrency(redis, {
@@ -181,7 +192,7 @@ describeRedis('GroupConcurrency parking at scale [needs REDIS_TEST_URL]', () => 
       );
     }
     const maxGroups = 100;
-    // A group the first sample (whole ZSCAN pages from the start, up to maxGroups names) does not reach.
+    // Groups the first sample (whole ZSCAN pages from the start, up to maxGroups names) does not reach.
     const first = new Set<string>();
     let cursor = '0';
     do {
@@ -191,22 +202,104 @@ describeRedis('GroupConcurrency parking at scale [needs REDIS_TEST_URL]', () => 
       }
       cursor = next;
     } while (cursor !== '0' && first.size < maxGroups);
-    const outside = Array.from({ length: GROUPS }, (_, index) => `t${index}`).find(
+    const [stuck, expired] = Array.from({ length: GROUPS }, (_, index) => `t${index}`).filter(
       (group) => !first.has(group),
     );
-    // Fixture control: such a group exists, so the test can tell a rotating sample from a fixed one.
-    expect(outside).toBeDefined();
+    // Fixture control: such groups exist, so the test can tell an exact source from a sample.
+    expect(stuck).toBeDefined();
+    expect(expired).toBeDefined();
     const [seconds, micros] = await redis.time();
     const now = Number(seconds) * 1_000 + Math.floor(Number(micros) / 1_000);
-    // Its head has waited an hour (a stuck tenant).
-    await redis.zadd(`${prefix}~l:${outside}`, (now - HOUR) * 1_000, 'parked');
-    const ages: number[] = [];
-    // A whole picture takes groups / maxGroups calls (15 here); two more for the page sizes ZSCAN picks.
-    for (let call = 0; call < GROUPS / maxGroups + 2; call += 1) {
-      ages.push((await slots.lineSummary({ maxGroups })).oldestAgeMs ?? 0);
+    // A head that has waited an hour (a stuck tenant). The entry's sequence is written directly in place of a
+    // claim an hour ago; a snapshot of that line runs the scripts' bookkeeping, as any line script does.
+    await redis.zadd(`${prefix}~l:${stuck}`, (now - HOUR) * 1_000, 'parked');
+    await slots.line(stuck as string);
+    // A head two hours old whose entry then expired without being pruned: no longer waiting at all.
+    await redis.zadd(`${prefix}~l:${expired}`, (now - 2 * HOUR) * 1_000, 'parked');
+    await slots.line(expired as string);
+    await redis.zadd(`${prefix}~ld:${expired}`, now - 1, 'parked');
+    // Fixture control: the stored heads say two hours and one hour.
+    const stored = await redis.zrange(`${prefix}~lh`, 0, 1);
+    expect(stored).toEqual([expired, stuck]);
+    for (let call = 0; call < 3; call += 1) {
+      const summary = await slots.lineSummary({ maxGroups });
+      expect(summary.sampled).toBeLessThanOrEqual(2 * maxGroups);
+      expect(summary.oldestAgeMs).toBeGreaterThanOrEqual(HOUR);
+      expect(summary.oldestAgeMs).toBeLessThan(HOUR + MINUTE);
     }
-    expect(Math.max(...ages)).toBeGreaterThanOrEqual(HOUR);
   }, 120_000);
+
+  it('exclusive sweepers whose pass outlives the lease (slow wakes): both may sweep, an entry is still woken once per promoteRetryMs', async () => {
+    const prefix = `gs-${randomUUID()}`;
+    const RETRY_MS = 1_000;
+    const wakes = new Map<string, number[]>();
+    let sweeping = 0;
+    let overlap = 0;
+    const make = () => {
+      const slots = new GroupConcurrency(redis, {
+        prefix,
+        line: {
+          // Each wake takes 300 ms: one sweep call waits for them, so a pass is three times the lease.
+          wake: async (ticket) => {
+            const [seconds, micros] = await probe.time();
+            wakes.set(ticket, [
+              ...(wakes.get(ticket) ?? []),
+              Number(seconds) * 1_000 + Number(micros) / 1_000,
+            ]);
+            await sleep(300);
+            return WAKE_OUTCOME.inTransit;
+          },
+          promoteRetryMs: RETRY_MS,
+          claimWindowMs: 5 * MINUTE,
+        },
+      });
+      const sweepLines = slots.sweepLines.bind(slots);
+      slots.sweepLines = async (options) => {
+        sweeping += 1;
+        overlap = Math.max(overlap, sweeping);
+        try {
+          return await sweepLines(options);
+        } finally {
+          sweeping -= 1;
+        }
+      };
+      return slots;
+    };
+    const a = make();
+    const b = make();
+    for (let group = 0; group < 5; group += 1) {
+      await a.claim(`g${group}`, 'running', { limit: 1, ttlMs: MINUTE });
+      await a.claim(
+        `g${group}`,
+        'parked',
+        { limit: 1, ttlMs: MINUTE },
+        { ticket: `t${group}`, safetyDelayMs: MINUTE },
+      );
+      // The slot frees by expiry: only sweeps hand it off.
+      await redis.zadd(`${prefix}:g${group}`, 1, 'running');
+    }
+    const options = { everyMs: 50, exclusive: true, jitter: 0 } as ConstructorParameters<
+      typeof LineSweeper
+    >[1];
+    const sweepers = [new LineSweeper(a, options), new LineSweeper(b, options)];
+    for (const sweeper of sweepers) {
+      sweeper.start();
+    }
+    try {
+      await sleep(3_000);
+    } finally {
+      await Promise.all(sweepers.map((sweeper) => sweeper.stop()));
+      await Promise.all([a.wakesSettled(), b.wakesSettled()]);
+    }
+    // Fixture control: every entry was woken, and the lease did lapse during a pass (two sweeps at once).
+    expect(wakes.size).toBe(5);
+    expect(overlap).toBe(2);
+    for (const times of wakes.values()) {
+      for (let index = 1; index < times.length; index += 1) {
+        expect((times[index] as number) - (times[index - 1] as number)).toBeGreaterThanOrEqual(RETRY_MS - 5);
+      }
+    }
+  }, 30_000);
 
   it('exclusive sweepers share one lease per prefix: one sweeps, the other skips, and takes over when it stops', async () => {
     const prefix = `gs-${randomUUID()}`;

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { Queue, Worker } from 'bullmq';
+import { Job, Queue, Worker } from 'bullmq';
 
 import { ShutdownDeadlineError } from './shutdown-deadline.error';
 import { WorkerShutdown } from './worker-shutdown';
@@ -149,6 +149,58 @@ describeRedis('WorkerShutdown [needs REDIS_TEST_URL]', () => {
     expect(reason).toBeInstanceOf(ShutdownDeadlineError);
     // A repeated call — the same report, not a second shutdown.
     await expect(shutdown.close({ deadlineMs: 0 })).resolves.toBe(report);
+  });
+
+  it('a job delivered after the drain resolved whose hand-back fails is not run: close() returns at once, the job stays for the stalled checker', async () => {
+    const shutdown = new WorkerShutdown();
+    const original = Job.prototype.moveToDelayed;
+    (Job.prototype as unknown as { moveToDelayed: unknown }).moveToDelayed = async () => {
+      throw new Error('Connection is closed.');
+    };
+    let ran = 0;
+    const worker = new Worker(
+      name,
+      shutdown.track(async (_job, _token, signal) => {
+        ran += 1;
+        for (let i = 0; i < 40 && !signal.aborted; i += 1) {
+          await sleep(50);
+        }
+      }),
+      { connection: connection(), drainDelay: 5 },
+    );
+    shutdown.attach({
+      pause: (doNotWaitActive) => worker.pause(doNotWaitActive),
+      // Nothing was in flight, so the drain has resolved: the job arrives from the blocking wait the
+      // pause did not cancel, and worker.close() waits for it.
+      close: async (force) => {
+        await queue.add('late', {}, { jobId: 'late' });
+        for (let i = 0; i < 200 && (await queue.getJobState('late')) === 'waiting'; i += 1) {
+          await sleep(5);
+        }
+        await worker.close(force);
+      },
+    });
+    try {
+      await worker.waitUntilReady();
+      // The Worker is in its blocking wait for a job when the shutdown begins.
+      await sleep(300);
+      const report = await shutdown.close({ deadlineMs: 100, abortGraceMs: 100 });
+      // Fixture control: the Worker did take the job (it was not left in wait).
+      expect(report.handBackFailed).toEqual([
+        { id: 'late', reason: expect.stringContaining('Connection is closed.'), ran: false },
+      ]);
+      expect({ ran, drained: report.drained, state: await queue.getJobState('late') }).toEqual({
+        ran: 0,
+        drained: true,
+        state: 'active',
+      });
+      expect((await queue.getJob('late'))?.attemptsMade).toBe(0);
+      // The report's own duration covers worker.close() too.
+      expect(report.durationMs).toBeLessThan(1_000);
+    } finally {
+      (Job.prototype as unknown as { moveToDelayed: unknown }).moveToDelayed = original;
+      await worker.close(true);
+    }
   });
 
   it('without attach — a refusal with a reason', async () => {

@@ -429,6 +429,62 @@ describeRedis('QueueInspector [needs REDIS_TEST_URL]', () => {
     await redis.del(...names.map((each) => `${each}:meta`));
   });
 
+  it('inspectSettled: a failing queue gives its own error, the others their health; inspect() still rejects', async () => {
+    const names = [`${prefix()}-a`, `${prefix()}-broken`, `${prefix()}-c`];
+    for (const each of names) {
+      await redis.hset(
+        `${each}:meta`,
+        'version',
+        (await redis.hget(`${prefix()}:meta`, 'version')) as string,
+      );
+    }
+    const run = LuaScript.run.bind(LuaScript);
+    jest.spyOn(LuaScript, 'run').mockImplementation(async (client, script, ...args) => {
+      if (script === INSPECT_SCRIPTS.queueHealth && String(args[1]).startsWith(`${prefix()}-broken:`)) {
+        throw new Error('Command timed out');
+      }
+      return await run(client, script, ...args);
+    });
+    // The orphan count fails for queue c only: its health stays, with the reason in orphansNote.
+    const cleanupRun = OrphanedJobsCleanup.prototype.run;
+    jest.spyOn(OrphanedJobsCleanup.prototype, 'run').mockImplementation(async function (
+      this: OrphanedJobsCleanup,
+    ) {
+      const own = (this as unknown as { _options: { queuePrefixes: readonly string[] } })._options;
+      if (own.queuePrefixes[0] === `${prefix()}-c`) {
+        throw new Error('SCAN refused');
+      }
+      return await cleanupRun.call(this);
+    });
+    const inspector = new QueueInspector(redis, { queuePrefixes: names, orphans: true });
+    // Typed loosely on purpose: the same spec runs against a version without the method, and fails there.
+    const settled = await (
+      inspector as unknown as {
+        inspectSettled: () => Promise<
+          Array<{
+            prefix: string;
+            status: string;
+            health?: { orphans: unknown; orphansNote: unknown };
+            error?: unknown;
+          }>
+        >;
+      }
+    ).inspectSettled();
+    expect(settled.map(({ prefix: each, status }) => [each, status])).toEqual([
+      [names[0], 'fulfilled'],
+      [names[1], 'rejected'],
+      [names[2], 'fulfilled'],
+    ]);
+    expect(String(settled[1]?.error)).toContain('Command timed out');
+    expect(settled[0]?.health).toMatchObject({ orphans: 0, orphansNote: null });
+    expect(settled[2]?.health).toMatchObject({
+      orphans: null,
+      orphansNote: expect.stringContaining('SCAN refused'),
+    });
+    await expect(inspector.inspect()).rejects.toThrow('Command timed out');
+    await redis.del(...names.map((each) => `${each}:meta`));
+  });
+
   it('an empty queue list and an invalid cap are refused', () => {
     expect(() => new QueueInspector(redis, { queuePrefixes: [] })).toThrow('empty');
     expect(() => new QueueInspector(redis, { queuePrefixes: ['x'], maxActiveScan: 0 })).toThrow(
