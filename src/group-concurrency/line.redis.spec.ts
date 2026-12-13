@@ -267,12 +267,14 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
       `${prefix}~lt`,
       `${prefix}~ltd`,
       `${prefix}~lh`,
+      `${prefix}~pu`,
       `${prefix}:g`,
       `${prefix}~l:g`,
       `${prefix}~ld:g`,
       `${prefix}~lm:g`,
+      `${prefix}~lp:g`,
     ];
-    const claimArgs = ['H', MINUTE, 1, MINUTE, 5 * MINUTE, 'g', 't-H', 6 * MINUTE];
+    const claimArgs = ['H', MINUTE, 1, MINUTE, 5 * MINUTE, 'g', 't-H', 6 * MINUTE, 0, -1];
     const unparkAny = ['H', '', MINUTE, 5 * MINUTE, 'g'];
     // Enter, leave (the line empties), enter again: three scripts in one pipeline run within microseconds,
     // so the two entries are made in the same server millisecond (a MULTI would make it certain too).
@@ -441,6 +443,7 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
       inTransit: 0,
       free: null,
       oldestAgeMs: null,
+      paused: false,
     });
     await slots.claim('g', 'X', { limit: 2, ttlMs: MINUTE });
     await slots.claim('g', 'Y', { limit: 2, ttlMs: MINUTE });
@@ -454,6 +457,7 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
       inTransit: 1,
       free: 1,
       oldestAgeMs: expect.any(Number),
+      paused: false,
     });
     await slots.claim('g2', 'X', slot);
     // Another job (another ticket): one ticket waits in one line at a time.
@@ -465,6 +469,8 @@ describeRedis('GroupConcurrency parking: the line scripts [needs REDIS_TEST_URL]
       inTransit: 1,
       oldestAgeMs: expect.any(Number),
       longest: 3,
+      pausedGroups: 0,
+      oldestPauseAgeMs: null,
     });
     // Whole ZSCAN pages are sampled (a small index is one page), so a sample never skips part of a page.
     expect(await slots.lineSummary({ maxGroups: 1 })).toMatchObject({ groups: 2, sampled: 2 });

@@ -1,14 +1,15 @@
 import { DelayedError, UnrecoverableError } from 'bullmq';
 
 import { ACQUIRE_OUTCOME } from '../group-concurrency/acquire-outcome.constant';
-import type { AcquireOutcome } from '../group-concurrency/acquire-outcome.type';
 import type { AcquireResult } from '../group-concurrency/acquire-result.type';
+import type { AdmittedOutcome } from '../group-concurrency/admitted-outcome.type';
+import { isAdmitted } from '../group-concurrency/is-admitted';
 import { DELAY_ON_LIMIT_DEFAULTS } from './delay-on-limit.constant';
 import type { DelayableJob, DelayOnLimitOptions } from './delay-on-limit-options.type';
 
 /**
- * Slot acquisition in a BullMQ Worker processor: on `limit` the job goes to delayed
- * — not to failed and without spending an attempt (`moveToDelayed` + `DelayedError`: the Worker
+ * Slot acquisition in a BullMQ Worker processor: on a refusal (`limit`, or `paused`: the group is paused)
+ * the job goes to delayed — not to failed and without spending an attempt (`moveToDelayed` + `DelayedError`: the Worker
  * treats this error as expected and does not count attempts).
  *
  * The delay is exponential from `minDelayMs` by the number of postponements this job
@@ -42,7 +43,7 @@ export async function acquireOrDelay(
   token: string | undefined,
   acquire: () => Promise<AcquireResult>,
   options: DelayOnLimitOptions = {},
-): Promise<AcquireOutcome> {
+): Promise<AdmittedOutcome> {
   if (typeof token !== 'string' || token === '') {
     // Without a token BullMQ substitutes '0' and moveToDelayed passes without a lock check:
     // a job already taken by another worker would be postponed again by this one.
@@ -56,7 +57,7 @@ export async function acquireOrDelay(
     throw new Error(`maxTotalWaitMs must be an integer greater than zero, got ${maxWait}`);
   }
   const result = await acquire();
-  if (result.outcome !== ACQUIRE_OUTCOME.limit) {
+  if (isAdmitted(result.outcome)) {
     return result.outcome;
   }
   const now = (options.now ?? Date.now)();
@@ -69,7 +70,7 @@ export async function acquireOrDelay(
     }
     if (now - job.timestamp >= maxWait) {
       throw new UnrecoverableError(
-        `the slot did not free up within ${maxWait} ms of the job's creation — the wait cap (maxTotalWaitMs)`,
+        `${result.outcome === ACQUIRE_OUTCOME.paused ? 'the group is paused' : 'the slot did not free up'} within ${maxWait} ms of the job's creation — the wait cap (maxTotalWaitMs)`,
       );
     }
   }

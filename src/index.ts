@@ -10,10 +10,16 @@ export type {
   GroupHolder,
   GroupLimit,
 } from './group-concurrency/acquire-result.type';
+export type { AdmittedOutcome } from './group-concurrency/admitted-outcome.type';
+export type { ClaimOutcome } from './group-concurrency/claim-outcome.type';
 export type { ClaimResult } from './group-concurrency/claim-result.type';
+export type { ClaimSlot } from './group-concurrency/claim-slot.type';
 export { GroupConcurrency } from './group-concurrency/group-concurrency';
 export type { GroupConcurrencyOptions } from './group-concurrency/group-concurrency-options.type';
 export type { GroupConcurrencyRedis } from './group-concurrency/group-concurrency-redis.type';
+export type { GroupEvent } from './group-concurrency/group-event.type';
+export type { GroupPause } from './group-concurrency/group-pause.type';
+export { isAdmitted } from './group-concurrency/is-admitted';
 export { LINE_DEFAULTS } from './group-concurrency/line-defaults.constant';
 export type { LineEntry } from './group-concurrency/line-entry.type';
 export type { LineEvent } from './group-concurrency/line-event.type';
@@ -24,6 +30,7 @@ export type { LineSweepResult } from './group-concurrency/line-sweep-result.type
 export { LineSweeper } from './group-concurrency/line-sweeper';
 export type { ParkOptions } from './group-concurrency/park-options.type';
 export type { ParkResult } from './group-concurrency/park-result.type';
+export type { PauseOptions } from './group-concurrency/pause-options.type';
 export { SlotLostError } from './group-concurrency/slot-lost.error';
 export { SlotLostDuringWorkError } from './group-concurrency/slot-lost-during-work.error';
 export type { SlotSubscriber } from './group-concurrency/slot-subscriber.type';

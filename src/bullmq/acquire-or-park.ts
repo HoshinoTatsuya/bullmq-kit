@@ -1,7 +1,9 @@
 import { DelayedError, UnrecoverableError } from 'bullmq';
 
 import { ACQUIRE_OUTCOME } from '../group-concurrency/acquire-outcome.constant';
-import type { AcquireOutcome } from '../group-concurrency/acquire-outcome.type';
+import type { AdmittedOutcome } from '../group-concurrency/admitted-outcome.type';
+import type { ClaimOutcome } from '../group-concurrency/claim-outcome.type';
+import { isAdmitted } from '../group-concurrency/is-admitted';
 import { LINE_DEFAULTS } from '../group-concurrency/line-defaults.constant';
 import { delayResolver } from './acquire-or-delay';
 import { assertTimerMs } from './assert-timer-ms';
@@ -13,8 +15,13 @@ import type { ParkableJob } from './parkable-job.type';
 import { TAKEN_IN_RUN } from './taken-in-run.constant';
 
 /**
- * Slot acquisition in a BullMQ Worker processor with PARKING: on `limit` the job leaves the worker and
- * waits in its group's FIFO line, and a release hands the slot to the oldest parked job by promoting it.
+ * Slot acquisition in a BullMQ Worker processor with PARKING: on `limit` (or in a paused group) the job
+ * leaves the worker and waits in its group's line — by priority, FIFO within one — and a release (or
+ * `resume`) hands the slot to the first parked job by promoting it. The entry's priority is the job's own
+ * BullMQ priority (`job.opts.priority`, 0 when it has none) unless `options.priority` overrides it. A line
+ * that already holds `slot.maxLineLength` entries takes no new one: the job is delayed with
+ * `acquireOrDelay`'s backoff instead (no attempt spent), or fails with `UnrecoverableError` when
+ * `options.failWhenFull` is set.
  * The alternative to `acquireOrDelay`'s "take, then delay" loop: a job at the limit is fetched once (plus
  * once per safety wake) instead of once per backoff round, and jobs of one group take slots in the order
  * they were refused.
@@ -53,7 +60,7 @@ export async function acquireOrPark(
   token: string | undefined,
   request: ParkRequest,
   options: ParkOnLimitOptions = {},
-): Promise<Exclude<AcquireOutcome, typeof ACQUIRE_OUTCOME.limit>> {
+): Promise<AdmittedOutcome> {
   if (typeof token !== 'string' || token === '') {
     // Without a token BullMQ substitutes '0' and moveToDelayed passes without a lock check:
     // a job already taken by another worker would be delayed and parked again by this one.
@@ -84,16 +91,22 @@ export async function acquireOrPark(
   }
   // Validated before the claim: an invalid option found afterwards would leave the job active with an exception.
   const backoff = delayResolver(options.backoff);
+  const priority = options.priority ?? job.opts?.priority ?? 0;
+  if (!Number.isInteger(priority) || priority < 0 || priority > LINE_DEFAULTS.MAX_PRIORITY) {
+    throw new Error(`priority must be an integer from 0 to ${LINE_DEFAULTS.MAX_PRIORITY}, got ${priority}`);
+  }
   const ticket = encodeParkTicket(job.queueQualifiedName, job.id ?? '');
   const now = (options.now ?? Date.now)();
   // Come back no later than the wait cap, to fail with a reason instead of waiting out the safety delay.
   const left = maxWait === undefined ? safetyDelayMs : (job.timestamp as number) + maxWait - now;
-  const admitted = (outcome: AcquireOutcome): Exclude<AcquireOutcome, typeof ACQUIRE_OUTCOME.limit> => {
+  const admitted = (outcome: AdmittedOutcome): AdmittedOutcome => {
     if (outcome === ACQUIRE_OUTCOME.acquired) {
       TAKEN_IN_RUN.set(job, [...(TAKEN_IN_RUN.get(job) ?? []), { slots, group, holder }]);
     }
-    return outcome as Exclude<AcquireOutcome, typeof ACQUIRE_OUTCOME.limit>;
+    return outcome;
   };
+  const refusedBy = (outcome: ClaimOutcome): string =>
+    outcome === ACQUIRE_OUTCOME.paused ? 'the group is paused' : 'the slot did not free up';
   // This run will not work in the slots it took in other groups: give them back before it waits or fails.
   const releaseEarlier = async (): Promise<number> => {
     const earlier = TAKEN_IN_RUN.get(job) ?? [];
@@ -108,7 +121,7 @@ export async function acquireOrPark(
     // The wait cap is spent: one last FIFO-respecting attempt WITHOUT entering the line. A job that will
     // not come back must not take a place, a deadline and a ticket, report `parked`, or be woken meanwhile.
     const last = await slots.claim(group, holder, slot);
-    if (last.outcome !== ACQUIRE_OUTCOME.limit) {
+    if (isAdmitted(last.outcome)) {
       return admitted(last.outcome);
     }
     await releaseEarlier();
@@ -116,7 +129,7 @@ export async function acquireOrPark(
     // until its deadline. This run holds the job's lock, so no newer entry of this holder can exist.
     await slots.unpark(group, holder).catch(() => undefined);
     throw new UnrecoverableError(
-      `the slot did not free up within ${maxWait} ms of the job's creation — the wait cap (maxTotalWaitMs)`,
+      `${refusedBy(last.outcome)} within ${maxWait} ms of the job's creation — the wait cap (maxTotalWaitMs)`,
     );
   }
   const delaysSoFar = Math.max(0, (job.attemptsStarted ?? 1) - (job.attemptsMade ?? 0) - 1);
@@ -126,7 +139,7 @@ export async function acquireOrPark(
     // take the groups in opposite order displace each other at every hand-off, forever (both are woken at
     // once and both retake their first group). The jittered backoff of acquireOrDelay breaks that symmetry.
     const second = await slots.claim(group, holder, slot);
-    if (second.outcome !== ACQUIRE_OUTCOME.limit) {
+    if (isAdmitted(second.outcome)) {
       return admitted(second.outcome);
     }
     await releaseEarlier();
@@ -136,9 +149,20 @@ export async function acquireOrPark(
     throw new DelayedError();
   }
   const wakeInMs = Math.max(1, Math.min(safetyDelayMs, left));
-  const result = await slots.claim(group, holder, slot, { ticket, safetyDelayMs: wakeInMs });
-  if (result.outcome !== ACQUIRE_OUTCOME.limit) {
+  const result = await slots.claim(group, holder, slot, { ticket, safetyDelayMs: wakeInMs, priority });
+  if (isAdmitted(result.outcome)) {
     return admitted(result.outcome);
+  }
+  if (result.outcome === ACQUIRE_OUTCOME.full) {
+    // The claim did not enter the capped line (a `full` line event says so): wait as acquireOrDelay does,
+    // or fail when the caller would rather not keep the job.
+    if (options.failWhenFull === true) {
+      throw new UnrecoverableError(
+        `the line of group ${group} is full (maxLineLength ${String(slot.maxLineLength)}) and failWhenFull is set`,
+      );
+    }
+    await job.moveToDelayed(now + backoff(result.retryAfterMs, delaysSoFar), token);
+    throw new DelayedError();
   }
   const seq = result.seq;
   if (seq === null) {

@@ -190,6 +190,9 @@ importers:
       bullmq-6-oldest:
         specifier: npm:bullmq@6.0.0
         version: bullmq@6.0.0(ioredis@6.1.1(supports-color@8.1.1))(pg@8.23.1)
+      bullmq-kit-0-12:
+        specifier: npm:@hoshinotatsuya/bullmq-kit@0.12.0
+        version: '@hoshinotatsuya/bullmq-kit@0.12.0(bullmq@6.7.7(ioredis@6.1.1(supports-color@8.1.1))(pg@8.23.1))(ioredis@6.1.1(supports-color@8.1.1))'
       bullmq-oldest:
         specifier: npm:bullmq@5.72.0
         version: bullmq@5.72.0(supports-color@8.1.1)
@@ -447,6 +450,16 @@ packages:
       typescript: '>=5.9 <8'
     peerDependenciesMeta:
       '@jest/globals':
+        optional: true
+
+  '@hoshinotatsuya/bullmq-kit@0.12.0':
+    resolution: {integrity: sha512-oFHu3UMq92GH7m6rVh8kSKUgFKQNNrKkGOOjT++DlY5J2qczoBhg+Sx8UNnSQPPzGbw2hYn3E1FOtK05fsDZaA==}
+    engines: {node: '>=24.0.0'}
+    peerDependencies:
+      bullmq: ^5 || ^6
+      ioredis: ^5 || ^6
+    peerDependenciesMeta:
+      bullmq:
         optional: true
 
   '@hoshinotatsuya/jest-groups@0.7.3':
@@ -2351,6 +2364,12 @@ snapshots:
       typescript: 5.9.3
     optionalDependencies:
       '@jest/globals': 30.2.0(supports-color@8.1.1)
+
+  '@hoshinotatsuya/bullmq-kit@0.12.0(bullmq@6.7.7(ioredis@6.1.1(supports-color@8.1.1))(pg@8.23.1))(ioredis@6.1.1(supports-color@8.1.1))':
+    dependencies:
+      ioredis: 6.1.1(supports-color@8.1.1)
+    optionalDependencies:
+      bullmq: 6.7.7(ioredis@6.1.1(supports-color@8.1.1))(pg@8.23.1)
 
   '@hoshinotatsuya/jest-groups@0.7.3(@typescript/typescript6@6.0.2)(typescript@5.9.3)':
     optionalDependencies:

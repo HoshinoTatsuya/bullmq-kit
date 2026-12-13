@@ -3,15 +3,26 @@ import { PRELUDE } from './scripts.constant';
 
 /**
  * The shared Lua of the parking scripts, after the group prelude (`now`, `prune`, `expireByLatest`,
- * `retryAfter`). KEYS[1..4] are the prefix-wide keys: the line index (score — the latest deadline of a
- * group's line), the ticket map (hash, ticket → the group whose line holds it), the ticket deadlines
- * (score — the deadline of that entry) and the heads (score — the sequence of the group's first entry, so
- * the lowest score is the oldest head of the prefix; `settle` keeps it, see `lineSummary`). Every group
- * then takes four keys in a row: its holders, its line
- * (score = sequence), the entry deadlines (score = Redis time), the line metadata (`t:<holder>` ticket,
- * `k:<ticket>` holder, `w:<holder>` wake stamp, `__seq`, `__limit`, `__gen`). Every key comes from
- * `KEYS`: the scripts build no key names, so they work on Redis Cluster (one slot through the prefix
- * hash tag) and on servers that refuse undeclared keys.
+ * `retryAfter`, `pauseOf`). KEYS[1..5] are the prefix-wide keys: the line index (score — the latest
+ * deadline of a group's line), the ticket map (hash, ticket → the group whose line holds it), the ticket
+ * deadlines (score — the deadline of that entry), the heads (score — the sequence of the group's first
+ * entry, so the lowest score is the oldest head of the prefix; `settle` keeps it, see `lineSummary`) and
+ * the pauses (score — when a group's pause ends, 0 — never by itself). Every group then takes five keys in
+ * a row: its holders, its line (score = sequence), the entry deadlines (score = Redis time), the line
+ * metadata (`t:<holder>` ticket, `k:<ticket>` holder, `w:<holder>` wake stamp, `__seq`, `__limit`,
+ * `__gen`) and the line's ORDER (below). Every key comes from `KEYS`: the scripts build no key names, so
+ * they work on Redis Cluster (one slot through the prefix hash tag) and on servers that refuse undeclared
+ * keys.
+ *
+ * - The order (`~lp:`, since 0.13) is the hand-off order with priorities: a ZSET whose member is the
+ *   entry's sequence as 17 digits followed by its holder, and whose score is the entry's priority, so
+ *   `ZRANGE` gives priority first (0, then 1, 2, …) and FIFO within one priority (the zero-padded sequence
+ *   sorts as a number). The line itself (`~l:`) keeps the 0.12 layout — score = sequence — so its head is
+ *   still the OLDEST entry (the age, the heads index) and a 0.12 instance on the same Redis reads and
+ *   changes it as before. The order mirrors every change this version makes to the line; a change made by
+ *   a 0.12 instance (an entry entered, removed or moved to another holder) is found by `syncOrder` (the
+ *   sentinel member `~seen` holds the line's `__seq` at the last mirror, plus a count) or by a stale member
+ *   met on a walk, and the order is rebuilt from the line, keeping the priority of every sequence it knew.
  *
  * - The sequence is `max(last + 1, now · 1000)`: strictly increasing within a group, also across an
  *   emptied line (the floor outlives the line, see `settle`) and after the floor expired (the clock has
@@ -35,13 +46,85 @@ import { PRELUDE } from './scripts.constant';
  *   and ticket records whose deadline passed (`prunePrefix`): that cleanup does not depend on a sweeper.
  */
 export const LINE_PRELUDE = `${PRELUDE}
-local IDX, LT, LTD, LHEAD = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+local IDX, LT, LTD, LHEAD, PAUSE = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+local SEEN = '~seen'
 local expiredEntries = 0
 local function lineOf(offset, name)
-  return { h = KEYS[offset], l = KEYS[offset + 1], ld = KEYS[offset + 2], lm = KEYS[offset + 3], name = name }
+  return {
+    h = KEYS[offset],
+    l = KEYS[offset + 1],
+    ld = KEYS[offset + 2],
+    lm = KEYS[offset + 3],
+    lp = KEYS[offset + 4],
+    name = name,
+  }
 end
 local function asScore(value)
   return string.format('%.0f', value)
+end
+local function orderMember(seq, holder)
+  return string.format('%017.0f', tonumber(seq)) .. holder
+end
+local function orderSeen(g)
+  redis.call('ZADD', g.lp, redis.call('HGET', g.lm, '__seq'), SEEN)
+end
+-- The order rebuilt from the line: every entry at the priority its sequence had in the old order (0 if it
+-- had none: entered by a 0.12 instance), the sentinel at the line's sequence floor.
+local function rebuildOrder(g)
+  local priorities = {}
+  local items = redis.call('ZRANGE', g.lp, 0, -1, 'WITHSCORES')
+  for i = 1, #items, 2 do
+    if items[i] ~= SEEN then
+      priorities[string.sub(items[i], 1, 17)] = items[i + 1]
+    end
+  end
+  redis.call('DEL', g.lp)
+  local entries = redis.call('ZRANGE', g.l, 0, -1, 'WITHSCORES')
+  if #entries == 0 then
+    return
+  end
+  for i = 1, #entries, 2 do
+    local key = string.format('%017.0f', tonumber(entries[i + 1]))
+    redis.call('ZADD', g.lp, priorities[key] or 0, key .. entries[i])
+  end
+  if not redis.call('HGET', g.lm, '__seq') then
+    redis.call('HSET', g.lm, '__seq', asScore(tonumber(entries[#entries])))
+  end
+  orderSeen(g)
+  local ttl = redis.call('PTTL', g.l)
+  if ttl > 0 then
+    redis.call('PEXPIRE', g.lp, ttl)
+  end
+end
+-- The order is in step with the line unless someone else changed the line: an entry entered moved
+-- \`__seq\` past the sentinel, an entry removed made the counts differ (a move to another holder is found
+-- as a stale member by \`rankOf\` and \`handOff\`).
+local function syncOrder(g)
+  local length = redis.call('ZCARD', g.l)
+  if length == 0 then
+    redis.call('DEL', g.lp)
+    return
+  end
+  local seen = redis.call('ZSCORE', g.lp, SEEN)
+  local last = redis.call('HGET', g.lm, '__seq')
+  if seen and last and tonumber(seen) == tonumber(last) and redis.call('ZCARD', g.lp) == length + 1 then
+    return
+  end
+  rebuildOrder(g)
+end
+-- An entry's place in the hand-off order (0-based), nil if the holder has no entry.
+local function rankOf(g, holder)
+  local seq = redis.call('ZSCORE', g.l, holder)
+  if not seq then
+    return nil
+  end
+  local member = orderMember(seq, holder)
+  local rank = redis.call('ZRANK', g.lp, member)
+  if not rank then
+    rebuildOrder(g)
+    rank = redis.call('ZRANK', g.lp, member)
+  end
+  return rank
 end
 local function setDeadline(g, member, deadline)
   redis.call('ZADD', g.ld, asScore(deadline), member)
@@ -51,6 +134,10 @@ local function setDeadline(g, member, deadline)
   end
 end
 local function dropEntry(g, member)
+  local seq = redis.call('ZSCORE', g.l, member)
+  if seq then
+    redis.call('ZREM', g.lp, orderMember(seq, member))
+  end
   local ticket = redis.call('HGET', g.lm, 't:' .. member)
   redis.call('ZREM', g.l, member)
   redis.call('ZREM', g.ld, member)
@@ -104,6 +191,10 @@ local function writeStamp(g, member, interval, mode)
 end
 local function handOff(g, limit, retryMs, windowMs)
   local woke = {}
+  if pauseOf(PAUSE, g.name) then
+    -- A paused group hands out no slot: its entries keep their places until \`resume\` (or the end of the pause).
+    return woke
+  end
   local length = redis.call('ZCARD', g.l)
   if length == 0 then
     return woke
@@ -118,18 +209,27 @@ local function handOff(g, limit, retryMs, windowMs)
   end
   local cap = now + windowMs
   local ceiling = math.max(retryMs, math.floor(windowMs / 2))
-  local start, live, rounds = 0, 0, 0
-  while live < free and rounds < 4 do
+  local start, live, rounds, stale, ended = 0, 0, 0, false, false
+  while live < free and rounds < 4 and not ended do
     rounds = rounds + 1
-    local entries = redis.call('ZRANGE', g.l, start, start + free - live - 1, 'WITHSCORES')
-    if #entries == 0 then
+    local items = redis.call('ZRANGE', g.lp, start, start + free - live - 1)
+    if #items == 0 then
       break
     end
     local dropped = 0
-    for i = 1, #entries, 2 do
-      local member = entries[i]
+    for _, item in ipairs(items) do
+      if item == SEEN then
+        -- The sentinel sorts after every priority: the order ends here.
+        ended = true
+        break
+      end
+      local member = string.sub(item, 18)
+      local seq = redis.call('ZSCORE', g.l, member)
       local deadline = redis.call('ZSCORE', g.ld, member)
-      if deadline and tonumber(deadline) <= now then
+      if not seq or tonumber(seq) ~= tonumber(string.sub(item, 1, 17)) then
+        -- Left or moved by a 0.12 instance: skipped here, the order is rebuilt below.
+        stale = true
+      elseif deadline and tonumber(deadline) <= now then
         -- Expired (more than one prune batch at once): never woken, removed here.
         dropEntry(g, member)
         expiredEntries = expiredEntries + 1
@@ -151,12 +251,15 @@ local function handOff(g, limit, retryMs, windowMs)
           local stamp = writeStamp(g, member, after, mode)
           woke[#woke + 1] = member
           woke[#woke + 1] = redis.call('HGET', g.lm, 't:' .. member) or ''
-          woke[#woke + 1] = entries[i + 1]
+          woke[#woke + 1] = seq
           woke[#woke + 1] = stamp
         end
       end
     end
-    start = start + #entries / 2 - dropped
+    start = start + #items - dropped
+  end
+  if stale then
+    rebuildOrder(g)
   end
   return woke
 end
@@ -170,7 +273,7 @@ local function settle(g, deadline)
   prunePrefix()
   local head = redis.call('ZRANGE', g.l, 0, 0, 'WITHSCORES')
   if not head[2] then
-    redis.call('DEL', g.l, g.ld)
+    redis.call('DEL', g.l, g.ld, g.lp)
     redis.call('ZREM', IDX, g.name)
     redis.call('ZREM', LHEAD, g.name)
     -- The metadata keeps only the sequence floor, until the server clock has passed it: a new entry of the
@@ -187,12 +290,18 @@ local function settle(g, deadline)
     return
   end
   redis.call('ZADD', LHEAD, head[2], g.name)
+  -- A 0.12 instance extends the line's keys without the order: the order follows the line here.
+  local lineTtl = redis.call('PTTL', g.l)
+  if lineTtl > 0 and redis.call('PTTL', g.lp) < lineTtl then
+    redis.call('PEXPIRE', g.lp, lineTtl)
+  end
   if deadline then
     local ttl = math.max(1, deadline - now)
     if redis.call('PTTL', g.l) < ttl then
       redis.call('PEXPIRE', g.l, ttl)
       redis.call('PEXPIRE', g.ld, ttl)
       redis.call('PEXPIRE', g.lm, ttl)
+      redis.call('PEXPIRE', g.lp, ttl)
       redis.call('ZADD', IDX, asScore(deadline), g.name)
     end
     for _, key in ipairs({ IDX, LT, LTD, LHEAD }) do

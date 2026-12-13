@@ -3,6 +3,7 @@ import type { AcquireOutcome } from '../group-concurrency/acquire-outcome.type';
 import { clientKeyPrefix } from '../group-concurrency/client-key-prefix';
 import type { GroupConcurrencyRedis } from '../group-concurrency/group-concurrency-redis.type';
 import { invokeHook } from '../group-concurrency/invoke-hook';
+import { isAdmitted } from '../group-concurrency/is-admitted';
 import { redisHashTag } from '../group-concurrency/redis-hash-tag';
 import { runLeased } from '../group-concurrency/run-leased';
 import { SlotLease } from '../group-concurrency/slot-lease';
@@ -147,8 +148,8 @@ export class FairShare {
   ): Promise<WithSlotResult<T>> {
     const sentAt = SlotLease.now();
     const taken = await this.acquire(pool, group, holder, slot);
-    if (taken.outcome === ACQUIRE_OUTCOME.limit) {
-      return { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs: taken.retryAfterMs };
+    if (!isAdmitted(taken.outcome)) {
+      return { outcome: taken.outcome, retryAfterMs: taken.retryAfterMs };
     }
     const value = await runLeased(
       {

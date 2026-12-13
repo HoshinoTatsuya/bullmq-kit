@@ -11,7 +11,9 @@ import type { WakeOutcome } from './wake-outcome.type';
  * - `park-failed`: the park script failed after the job had already been delayed (`acquireOrPark` then
  *   sets a backoff delay instead);
  * - `expired`: entries whose deadline passed were removed (a woken job that did not take its slot within
- *   `claimWindowMs`, or a parked job that never came back).
+ *   `claimWindowMs`, or a parked job that never came back);
+ * - `full`: a refused `claim` did not enter the line, which already holds `maxLineLength` entries
+ *   (`length` — the line's length then).
  */
 export type LineEvent =
   | { readonly kind: 'parked'; readonly position: number }
@@ -19,4 +21,5 @@ export type LineEvent =
   | { readonly kind: 'wake-failed'; readonly error: unknown }
   | { readonly kind: 'moved'; readonly from: string }
   | { readonly kind: 'park-failed'; readonly error: unknown }
-  | { readonly kind: 'expired'; readonly count: number };
+  | { readonly kind: 'expired'; readonly count: number }
+  | { readonly kind: 'full'; readonly length: number; readonly maxLineLength: number };

@@ -2,11 +2,16 @@ import { LuaScript } from '../lua-script';
 import { ACQUIRE_OUTCOME } from './acquire-outcome.constant';
 import type { AcquireOutcome } from './acquire-outcome.type';
 import type { AcquireManyResult, AcquireResult, GroupHolder, GroupLimit } from './acquire-result.type';
+import type { ClaimOutcome } from './claim-outcome.type';
 import type { ClaimResult } from './claim-result.type';
+import type { ClaimSlot } from './claim-slot.type';
 import { clientKeyPrefix } from './client-key-prefix';
 import type { GroupConcurrencyOptions } from './group-concurrency-options.type';
 import type { GroupConcurrencyRedis } from './group-concurrency-redis.type';
+import type { GroupEvent } from './group-event.type';
+import type { GroupPause } from './group-pause.type';
 import { invokeHook } from './invoke-hook';
+import { isAdmitted } from './is-admitted';
 import { LINE_DEFAULTS } from './line-defaults.constant';
 import type { LineEntry } from './line-entry.type';
 import { LineHandOff } from './line-hand-off';
@@ -17,6 +22,7 @@ import type { LineSummary } from './line-summary.type';
 import type { LineSweepResult } from './line-sweep-result.type';
 import type { ParkOptions } from './park-options.type';
 import type { ParkResult } from './park-result.type';
+import type { PauseOptions } from './pause-options.type';
 import { redisHashTag } from './redis-hash-tag';
 import { runLeased } from './run-leased';
 import { GROUP_CONCURRENCY_SCRIPTS, SCRIPT_REPLY } from './scripts.constant';
@@ -28,10 +34,12 @@ import type { WaitForSlotOptions } from './wait-for-slot-options.type';
 import { WITH_SLOT } from './with-slot.constant';
 import type { WithSlotResult } from './with-slot-result.type';
 
-const OUTCOME_BY_REPLY: Readonly<Record<number, AcquireOutcome>> = {
+const OUTCOME_BY_REPLY: Readonly<Record<number, ClaimOutcome>> = {
   [SCRIPT_REPLY.limit]: ACQUIRE_OUTCOME.limit,
   [SCRIPT_REPLY.acquired]: ACQUIRE_OUTCOME.acquired,
   [SCRIPT_REPLY.held]: ACQUIRE_OUTCOME.held,
+  [SCRIPT_REPLY.paused]: ACQUIRE_OUTCOME.paused,
+  [SCRIPT_REPLY.full]: ACQUIRE_OUTCOME.full,
 };
 
 type Slot = { readonly limit: number; readonly ttlMs: number };
@@ -102,7 +110,7 @@ export class GroupConcurrency {
    * slot", OR an extension was not confirmed within `ttlMs − ttlMs/10` of sending the last
    * confirmed one (including when Redis does not answer at all: a frozen network,
    * a client with `maxRetriesPerRequest: null`). If the cap is reached, the work does not
-   * start; the answer is `limit` with a hint.
+   * start; the answer is `limit` with a hint. In a paused group it does not start either: `paused`.
    *
    * The `held` outcome means this holder already held the slot (an earlier acquire, a still-live
    * retry of the same job): `withSlot` extends it but does NOT release it — the one
@@ -125,8 +133,8 @@ export class GroupConcurrency {
         ? { sentAt: SlotLease.now(), result: await this.acquireDetailed(group, holder, slot) }
         : await this._acquireWaiting(group, holder, slot, wait);
     const { sentAt, result: taken } = attempt;
-    if (taken.outcome === ACQUIRE_OUTCOME.limit) {
-      return { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs: taken.retryAfterMs };
+    if (!isAdmitted(taken.outcome)) {
+      return { outcome: taken.outcome, retryAfterMs: taken.retryAfterMs };
     }
     const value = await this._runLeased(
       group,
@@ -156,11 +164,11 @@ export class GroupConcurrency {
   public async withAcquiredSlot<T>(
     group: string,
     holder: string,
-    taken: AcquireOutcome,
+    taken: ClaimOutcome,
     ttlMs: number,
     work: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
-    if (taken !== ACQUIRE_OUTCOME.acquired && taken !== ACQUIRE_OUTCOME.held) {
+    if (!isAdmitted(taken)) {
       throw new Error(
         `withAcquiredSlot: the take answered ${String(taken)} — there is no slot to work in (pass the outcome of claim/acquireOrPark)`,
       );
@@ -217,7 +225,7 @@ export class GroupConcurrency {
 
   /**
    * Acquire the holder's slots in SEVERAL groups with one script: all or nothing
-   * (project AND tenant AND IP). A refusal of any one group changes nothing — neither
+   * (project AND tenant AND IP). A refusal of any one group (its cap, or a pause) changes nothing — neither
    * new slots nor the TTLs of slots already held. Slots the holder already holds
    * are extended, as with `acquire`. Release with `release` for each group.
    * In Redis Cluster the prefix must carry a hash tag (see `prefix`).
@@ -236,37 +244,42 @@ export class GroupConcurrency {
     }
     const limits = groups.map(({ limit }) => GroupConcurrency._limitArg(limit));
     // With `line` the groups' line deadlines follow: their parked entries go first.
-    const lineKeys = this._line === undefined ? [] : groups.map(({ group }) => this._lineKeys(group)[6]);
+    const lineKeys = this._line === undefined ? [] : groups.map(({ group }) => this._deadlinesKey(group));
     const reply = await LuaScript.run(
       this._redis,
       GROUP_CONCURRENCY_SCRIPTS.acquireMany,
-      keys.length + lineKeys.length,
+      keys.length + 1 + lineKeys.length,
       ...keys,
+      this._pauseKeys()[0],
       ...lineKeys,
       GroupConcurrency._holder(holder),
       GroupConcurrency._ttl(ttlMs),
       ...limits,
+      ...groups.map(({ group }) => group),
     );
     if (!Array.isArray(reply) || reply.length !== 3 || !Array.isArray(reply[2])) {
       throw new Error(`unexpected reply from the group acquire script: ${String(reply)}`);
     }
-    const codes = (reply[2] as unknown[]).map((code) => GroupConcurrency._outcome(code));
+    const codes = (reply[2] as unknown[]).map((code) => GroupConcurrency._acquireOutcome(code));
     if (codes.length !== groups.length) {
       throw new Error(
         `unexpected reply from the group acquire script: ${codes.length} codes for ${groups.length} groups`,
       );
     }
     if (Number(reply[0]) === SCRIPT_REPLY.manyBlocked) {
-      const blockedBy = groups
-        .filter((_, index) => codes[index] === ACQUIRE_OUTCOME.limit)
-        .map(({ group }) => group);
-      for (const group of blockedBy) {
-        this._notify(group, ACQUIRE_OUTCOME.limit);
+      const blocked = groups.flatMap(({ group }, index) => {
+        const code = codes[index] as AcquireOutcome;
+        return isAdmitted(code) ? [] : [{ group, code }];
+      });
+      for (const { group, code } of blocked) {
+        this._notify(group, code);
       }
       return {
-        outcome: ACQUIRE_OUTCOME.limit,
+        outcome: blocked.some(({ code }) => code === ACQUIRE_OUTCOME.paused)
+          ? ACQUIRE_OUTCOME.paused
+          : ACQUIRE_OUTCOME.limit,
         retryAfterMs: GroupConcurrency._retryAfter(reply[1]),
-        blockedBy,
+        blockedBy: blocked.map(({ group }) => group),
       };
     }
     for (const [index, { group }] of groups.entries()) {
@@ -299,7 +312,7 @@ export class GroupConcurrency {
       const reply = await LuaScript.run(
         this._redis,
         LINE_SCRIPTS.releaseHandOff,
-        10,
+        12,
         ...this._lineKeys(group),
         this._queueKey(group),
         this._queueDeadlineKey(group),
@@ -316,14 +329,121 @@ export class GroupConcurrency {
     const reply = await LuaScript.run(
       this._redis,
       GROUP_CONCURRENCY_SCRIPTS.releaseNotify,
-      3,
+      4,
       this._key(group),
       this._queueKey(group),
       this._queueDeadlineKey(group),
+      this._pauseKeys()[0],
       GroupConcurrency._holder(holder),
       this._channel(group),
+      group,
     );
     return Number(reply) === 1;
+  }
+
+  /**
+   * Pause a group: from now on no new slot is handed out in it by any path — `acquire`, `reserve`, their
+   * `Detailed` versions, `withSlot`, `acquireMany` (all or nothing: one paused group refuses the whole
+   * set), `acquireWaiting`, `claim`, and no release, park or sweep wakes its line. Each answers `paused`.
+   * Holders already running keep their slots and renew them (`heartbeat`, `withSlot`'s lease, a repeated
+   * take answers `held`); a pause never cancels work. Parked jobs keep their places, new ones keep
+   * parking in order, waiters keep waiting; `resume` wakes them.
+   *
+   * `forMs` — the pause ends by itself after that long (Redis server time); without it only `resume` ends
+   * it. Pausing a paused group keeps its start and sets the new end. Works without `line`. Every instance
+   * on the prefix must be 0.13 or later: an older one does not see pauses.
+   */
+  public async pause(group: string, options: PauseOptions = {}): Promise<GroupPause> {
+    this._key(group);
+    const forMs = options.forMs;
+    if (forMs !== undefined && (!Number.isSafeInteger(forMs) || forMs <= 0)) {
+      throw new Error(`pause: forMs must be a positive integer of ms, got ${forMs}`);
+    }
+    const reply = await LuaScript.run(
+      this._redis,
+      GROUP_CONCURRENCY_SCRIPTS.pause,
+      2,
+      ...this._pauseKeys(),
+      group,
+      forMs ?? 0,
+    );
+    if (!Array.isArray(reply) || reply.length !== 2) {
+      throw new Error(`unexpected reply from the pause script: ${String(reply)}`);
+    }
+    const pause = GroupConcurrency._pause(group, reply[0], reply[1]);
+    this._groupEvent(group, { kind: 'paused', until: pause.until });
+    return pause;
+  }
+
+  /**
+   * End a group's pause. With `line` the entitled heads of its line are woken at once (by the line's last
+   * limit), and the first waiter of `acquireWaiting` is woken (the one that takes a slot wakes the next
+   * ones). An instance without `line` wakes the waiters only; the line is then handed off by the next
+   * release, claim or sweep in the group. `true` means the group was paused.
+   */
+  public async resume(group: string): Promise<boolean> {
+    this._key(group);
+    const line = this._line;
+    let was: boolean;
+    if (line !== undefined) {
+      const reply = await LuaScript.run(
+        this._redis,
+        LINE_SCRIPTS.resume,
+        13,
+        ...this._lineKeys(group),
+        this._queueKey(group),
+        this._queueDeadlineKey(group),
+        this._pauseKeys()[1],
+        group,
+        this._channel(group),
+        line.retryMs,
+        line.windowMs,
+      );
+      const [paused, woke] = this._lineReply(group, reply, 3);
+      line.handOff.dispatch(group, woke);
+      was = Number(paused) === 1;
+    } else {
+      const reply = await LuaScript.run(
+        this._redis,
+        GROUP_CONCURRENCY_SCRIPTS.resume,
+        4,
+        ...this._pauseKeys(),
+        this._queueKey(group),
+        this._queueDeadlineKey(group),
+        group,
+        this._channel(group),
+      );
+      was = Number(reply) === 1;
+    }
+    if (was) {
+      this._groupEvent(group, { kind: 'resumed', expired: false });
+    }
+    return was;
+  }
+
+  /** The group's pause, or `null` if it is not paused (never was, was resumed, or its pause is over). */
+  public async paused(group: string): Promise<GroupPause | null> {
+    this._key(group);
+    const reply = await LuaScript.run(
+      this._redis,
+      GROUP_CONCURRENCY_SCRIPTS.pauseState,
+      2,
+      ...this._pauseKeys(),
+      group,
+    );
+    if (!Array.isArray(reply) || (reply.length !== 0 && reply.length !== 2)) {
+      throw new Error(`unexpected reply from the pause state script: ${String(reply)}`);
+    }
+    return reply.length === 0 ? null : GroupConcurrency._pause(group, reply[0], reply[1]);
+  }
+
+  /**
+   * Every paused group of the prefix, for operators (what is stopped, since when, until when). Pauses whose
+   * end has passed are removed here and reported once (`onGroupEvent`, `resumed` with `expired: true`).
+   * One call reads the whole list: pauses are set by operators, not by traffic.
+   */
+  public async pausedGroups(): Promise<GroupPause[]> {
+    return (await this._pauses(true)).list;
   }
 
   /**
@@ -381,24 +501,36 @@ export class GroupConcurrency {
   }
 
   /**
-   * Parking, step 1: the FIFO-aware take. A holder takes a slot iff it already holds one (`held`) or its
-   * place in the group's line is below the number of free slots; a caller that is not in the line stands
-   * at its end, so it never overtakes a parked job. Admitted, it leaves the line, and the next entitled
-   * entries are woken (several slots may be free). With an empty line it is `acquireDetailed`.
+   * Parking, step 1: the line-aware take. A holder takes a slot iff it already holds one (`held`) or the
+   * group is not paused and its place in the group's hand-off order is below the number of free slots. The
+   * order is by priority, FIFO within one (`entry.priority`, BullMQ's convention: 0 first, then 1, 2, …): a
+   * caller with an entry that is not in the line stands behind every entry of its priority or a higher one,
+   * a caller without an entry at the end, so neither overtakes a parked job of its own priority. Admitted, it
+   * leaves the line, and the next entitled entries are woken (several slots may be free). With an empty line
+   * it is `acquireDetailed`.
    *
-   * With `entry`, a refused caller enters the line in the same script (or keeps its place if it is already
-   * there) and gets its `seq`; make it wakeable by the ticket, then confirm with `park`, or leave with
-   * `unpark`. Requires `line` in the options.
+   * With `entry`, a refused caller (`limit`, or `paused`: a paused group's jobs park in order) enters the
+   * line in the same script (or keeps its place, moved to `entry.priority`, if it is already there) and
+   * gets its `seq`; make it wakeable by the ticket, then confirm with `park`, or leave with `unpark`. A line
+   * that already holds `slot.maxLineLength` entries takes no new one: the answer is `full` (no `seq`), and
+   * a `full` line event is reported. Requires `line` in the options.
    */
-  public async claim(group: string, holder: string, slot: Slot, entry?: LineEntry): Promise<ClaimResult> {
+  public async claim(
+    group: string,
+    holder: string,
+    slot: ClaimSlot,
+    entry?: LineEntry,
+  ): Promise<ClaimResult> {
     const line = this._requireLine('claim');
     if (entry !== undefined && entry.ticket === '') {
       throw new Error('claim: the ticket is empty — nothing could wake the entry');
     }
+    const priority = GroupConcurrency._priority(entry?.priority ?? 0);
+    const cap = GroupConcurrency._lineCap(slot.maxLineLength ?? Number.POSITIVE_INFINITY);
     const reply = await LuaScript.run(
       this._redis,
       LINE_SCRIPTS.claim,
-      8,
+      10,
       ...this._lineKeys(group),
       GroupConcurrency._holder(holder),
       GroupConcurrency._ttl(slot.ttlMs),
@@ -408,25 +540,30 @@ export class GroupConcurrency {
       group,
       entry?.ticket ?? '',
       entry === undefined ? 0 : GroupConcurrency._ttl(entry.safetyDelayMs) + line.windowMs,
+      priority,
+      cap,
     );
-    const [code, after, position, seq, other, woke] = this._lineReply(group, reply, 7);
+    const [code, after, position, seq, other, length, woke] = this._lineReply(group, reply, 8);
     const outcome = GroupConcurrency._outcome(code);
     this._notify(group, outcome);
     if (seq !== '') {
       line.handOff.emit(group, { kind: 'parked', position: Number(position) });
     }
+    if (outcome === ACQUIRE_OUTCOME.full) {
+      line.handOff.emit(group, { kind: 'full', length: Number(length), maxLineLength: cap });
+    }
     line.handOff.dispatch(group, woke);
     if (entry !== undefined && typeof other === 'string' && other !== '') {
-      await this._elsewhere(group, other, entry.ticket, outcome === ACQUIRE_OUTCOME.limit);
+      await this._elsewhere(group, other, entry.ticket, !isAdmitted(outcome));
     }
-    return outcome === ACQUIRE_OUTCOME.limit
-      ? {
+    return isAdmitted(outcome)
+      ? { outcome, retryAfterMs: null, position: null, seq: null }
+      : {
           outcome,
           retryAfterMs: GroupConcurrency._retryAfter(after),
           position: Number(position),
           seq: seq === '' ? null : Number(seq),
-        }
-      : { outcome, retryAfterMs: null, position: null, seq: null };
+        };
   }
 
   /**
@@ -453,7 +590,7 @@ export class GroupConcurrency {
     const keys = this._lineKeys(group);
     let reply: unknown;
     try {
-      reply = await LuaScript.run(this._redis, LINE_SCRIPTS.park, 8, ...keys, ...args);
+      reply = await LuaScript.run(this._redis, LINE_SCRIPTS.park, 10, ...keys, ...args);
     } catch (error) {
       line.handOff.emit(group, { kind: 'park-failed', error });
       throw error;
@@ -477,7 +614,10 @@ export class GroupConcurrency {
     return Number(removed) === 1;
   }
 
-  /** The group's line: length, entitled and woken entries, free slots by the last limit seen, head age. */
+  /**
+   * The group's line: length, entitled and woken entries, free slots by the last limit seen, the age of
+   * its oldest entry, whether the group is paused.
+   */
   public async line(group: string): Promise<LineSnapshot> {
     const [snapshot] = await this._snapshots([group]);
     if (snapshot === undefined) {
@@ -530,6 +670,7 @@ export class GroupConcurrency {
     const heads = snapshots.flatMap(({ oldestAgeMs }) => (oldestAgeMs === null ? [] : [oldestAgeMs]));
     const oldest = await this._oldestHeadAgeMs();
     const sampledOldest = heads.length === 0 ? null : Math.max(...heads);
+    const pauses = await this._pauses(false);
     return {
       groups: size,
       sampled: snapshots.length,
@@ -538,7 +679,38 @@ export class GroupConcurrency {
       oldestAgeMs:
         oldest === null ? sampledOldest : sampledOldest === null ? oldest : Math.max(oldest, sampledOldest),
       longest: snapshots.reduce((max, { length }) => Math.max(max, length), 0),
+      pausedGroups: pauses.count,
+      oldestPauseAgeMs: pauses.oldestAgeMs,
     };
+  }
+
+  /**
+   * The pauses of the prefix: removes (and reports once) the ones whose end has passed, counts the live
+   * ones and the age of the oldest; with `list`, every live pause.
+   */
+  private async _pauses(
+    list: boolean,
+  ): Promise<{ count: number; oldestAgeMs: number | null; list: GroupPause[] }> {
+    const reply = await LuaScript.run(
+      this._redis,
+      GROUP_CONCURRENCY_SCRIPTS.pauses,
+      2,
+      ...this._pauseKeys(),
+      list ? '1' : '0',
+    );
+    if (!Array.isArray(reply) || reply.length !== 4 || !Array.isArray(reply[0]) || !Array.isArray(reply[3])) {
+      throw new Error(`unexpected reply from the pauses script: ${String(reply)}`);
+    }
+    for (const group of reply[0] as unknown[]) {
+      this._groupEvent(String(group), { kind: 'resumed', expired: true });
+    }
+    const items = reply[3] as unknown[];
+    const pauses: GroupPause[] = [];
+    for (let index = 0; index + 2 < items.length; index += 3) {
+      pauses.push(GroupConcurrency._pause(String(items[index]), items[index + 1], items[index + 2]));
+    }
+    const age = Number(reply[2]);
+    return { count: Number(reply[1]), oldestAgeMs: age < 0 ? null : age, list: pauses };
   }
 
   /**
@@ -550,7 +722,7 @@ export class GroupConcurrency {
     const count = LINE_DEFAULTS.SWEEP_GROUPS_PER_SCRIPT;
     let best: number | null = null;
     for (let round = 0; round < LINE_DEFAULTS.HEAD_ROUNDS; round += 1) {
-      const reply = await LuaScript.run(this._redis, LINE_SCRIPTS.heads, 4, ...this._prefixKeys(), count);
+      const reply = await LuaScript.run(this._redis, LINE_SCRIPTS.heads, 5, ...this._prefixKeys(), count);
       if (
         !Array.isArray(reply) ||
         reply.length !== 2 ||
@@ -588,7 +760,8 @@ export class GroupConcurrency {
    * woke: a slot freed by expiry or `clear`, a raised limit, a process that died between its script and
    * its wake. `LineSweeper` makes as many calls per pass as a whole cycle needs.
    *
-   * With `lease`, the call first takes or renews the prefix's sweep lease (`<prefix>~lsweep`, held by
+   * At the start of a cycle, pauses whose end has passed are removed and reported (`onGroupEvent`), and their lines handed off like
+   * any other. With `lease`, the call first takes or renews the prefix's sweep lease (`<prefix>~lsweep`, held by
    * `token` for `ttlMs`); if another token holds it, nothing is swept and `skipped` is `true`. That is
    * how `LineSweeper({ exclusive: true })` keeps one sweeper per prefix.
    */
@@ -617,6 +790,10 @@ export class GroupConcurrency {
         return { groups: 0, woke: 0, expired: 0, cycleDone: false, skipped: true };
       }
     }
+    // Pauses over by time are reported once per cycle (not per call of a pass): the sweep hands their lines off.
+    if (this._sweepCursor === '0') {
+      await this._pauses(false);
+    }
     const page = await this._indexPage(this._sweepCursor, maxGroups);
     this._sweepCursor = page.next;
     const { woke, expired } = await this._sweep([...new Set(page.names)], line);
@@ -635,9 +812,9 @@ export class GroupConcurrency {
       const reply = await LuaScript.run(
         this._redis,
         LINE_SCRIPTS.sweep,
-        4 + batch.length * 4,
+        5 + batch.length * 5,
         ...this._prefixKeys(),
-        ...batch.flatMap((group) => this._lineKeys(group).slice(4)),
+        ...batch.flatMap((group) => this._lineKeys(group).slice(5)),
         line.retryMs,
         line.windowMs,
         ...batch,
@@ -673,7 +850,7 @@ export class GroupConcurrency {
         const reply = await LuaScript.run(
           this._redis,
           LINE_SCRIPTS.leave,
-          8,
+          10,
           ...this._lineKeys(other),
           ticket,
           line.retryMs,
@@ -689,7 +866,7 @@ export class GroupConcurrency {
         const reply = await LuaScript.run(
           this._redis,
           LINE_SCRIPTS.away,
-          8,
+          10,
           ...this._lineKeys(other),
           ticket,
           line.retryMs,
@@ -753,7 +930,7 @@ export class GroupConcurrency {
           const reply = await LuaScript.run(
             this._redis,
             LINE_SCRIPTS.unparkMany,
-            8,
+            10,
             ...this._lineKeys(group),
             retryMs,
             windowMs,
@@ -781,7 +958,7 @@ export class GroupConcurrency {
           LuaScript.run(
             this._redis,
             LINE_SCRIPTS.transit,
-            8,
+            10,
             ...this._lineKeys(group),
             holder,
             seq,
@@ -812,7 +989,7 @@ export class GroupConcurrency {
     return await LuaScript.run(
       this._redis,
       LINE_SCRIPTS.unpark,
-      8,
+      10,
       ...this._lineKeys(group),
       GroupConcurrency._holder(holder),
       seq,
@@ -870,7 +1047,7 @@ export class GroupConcurrency {
     const reply = await LuaScript.run(
       this._redis,
       LINE_SCRIPTS.indexPage,
-      4,
+      5,
       ...this._prefixKeys(),
       cursor,
       count,
@@ -888,19 +1065,20 @@ export class GroupConcurrency {
       const reply = await LuaScript.run(
         this._redis,
         LINE_SCRIPTS.snapshot,
-        4 + batch.length * 4,
+        5 + batch.length * 5,
         ...this._prefixKeys(),
-        ...batch.flatMap((group) => this._lineKeys(group).slice(4)),
+        ...batch.flatMap((group) => this._lineKeys(group).slice(5)),
         ...batch,
       );
       if (!Array.isArray(reply) || reply.length !== batch.length) {
         throw new Error(`unexpected reply from the line snapshot script: ${String(reply)}`);
       }
       for (const [index, item] of reply.entries()) {
-        if (!Array.isArray(item) || item.length !== 6) {
+        if (!Array.isArray(item) || item.length !== 7) {
           throw new Error(`unexpected reply from the line snapshot script: ${String(item)}`);
         }
-        const [length, limit, holders, stamps, age, expired] = item.map(Number) as [
+        const [length, limit, holders, stamps, age, expired, paused] = item.map(Number) as [
+          number,
           number,
           number,
           number,
@@ -918,6 +1096,7 @@ export class GroupConcurrency {
           inTransit: stamps,
           free,
           oldestAgeMs: age < 0 ? null : age,
+          paused: paused === 1,
         });
       }
     }
@@ -948,60 +1127,88 @@ export class GroupConcurrency {
 
   /**
    * The keys of a group's line script: the prefix keys (`_prefixKeys`), the holders, the line, the entry
-   * deadlines, the line metadata. `~l`, `~ld`, `~lm`, `~lidx`, `~lt`, `~ltd`, `~lh` after the prefix: no group
-   * collides with them, and the prefix hash tag puts them in the group's slot.
+   * deadlines, the line metadata, the line's priority order. `~l`, `~ld`, `~lm`, `~lp`, `~lidx`, `~lt`,
+   * `~ltd`, `~lh`, `~pu` after the prefix: no group collides with them, and the prefix hash tag puts them in
+   * the group's slot.
    */
-  private _lineKeys(group: string): [string, string, string, string, string, string, string, string] {
+  private _lineKeys(group: string): string[] {
     const name = this._key(group).slice(this._options.prefix.length + 1);
     return [
       ...this._prefixKeys(),
       this._key(group),
       `${this._options.prefix}~l:${name}`,
-      `${this._options.prefix}~ld:${name}`,
+      this._deadlinesKey(group),
       this._lineMetaKey(group),
+      `${this._options.prefix}~lp:${name}`,
     ];
+  }
+
+  /** The entry deadlines of a group's line: the takes of an instance with `line` count its live entries. */
+  private _deadlinesKey(group: string): string {
+    return `${this._options.prefix}~ld:${this._key(group).slice(this._options.prefix.length + 1)}`;
+  }
+
+  /**
+   * The pauses of the prefix (score — when a group's pause ends, 0 — never by itself) and their starts.
+   * Prefix-wide, in the prefix's slot: a pause is read by one ZSCORE in the take scripts.
+   */
+  private _pauseKeys(): [string, string] {
+    return [`${this._options.prefix}~pu`, `${this._options.prefix}~ps`];
   }
 
   private _lineMetaKey(group: string): string {
     return `${this._options.prefix}~lm:${this._key(group).slice(this._options.prefix.length + 1)}`;
   }
 
-  /** The line index, the ticket map (ticket → group of its entry), the ticket deadlines, the line heads. */
-  private _prefixKeys(): [string, string, string, string] {
+  /**
+   * The line index, the ticket map (ticket → group of its entry), the ticket deadlines, the line heads,
+   * the pauses.
+   */
+  private _prefixKeys(): [string, string, string, string, string] {
     const prefix = this._options.prefix;
-    return [`${prefix}~lidx`, `${prefix}~lt`, `${prefix}~ltd`, `${prefix}~lh`];
+    return [`${prefix}~lidx`, `${prefix}~lt`, `${prefix}~ltd`, `${prefix}~lh`, this._pauseKeys()[0]];
   }
 
   private async _take(script: string, group: string, holder: string, slot: Slot): Promise<AcquireResult> {
     const limitArg = GroupConcurrency._limitArg(slot.limit);
     // With `line` the group's line deadlines are passed: a caller outside the line stands behind it.
-    const lineKeys = this._line === undefined ? [] : [this._lineKeys(group)[6]];
+    const lineKeys = this._line === undefined ? [] : [this._deadlinesKey(group)];
     const reply = await LuaScript.run(
       this._redis,
       script,
-      1 + lineKeys.length,
+      2 + lineKeys.length,
       this._key(group),
+      this._pauseKeys()[0],
       ...lineKeys,
       GroupConcurrency._holder(holder),
       GroupConcurrency._ttl(slot.ttlMs),
       limitArg,
+      group,
     );
     if (!Array.isArray(reply) || reply.length !== 2) {
       throw new Error(`unexpected reply from the acquire script: ${String(reply)}`);
     }
-    const outcome = GroupConcurrency._outcome(reply[0]);
+    const outcome = GroupConcurrency._acquireOutcome(reply[0]);
     this._notify(group, outcome);
     return {
       outcome,
-      retryAfterMs: outcome === ACQUIRE_OUTCOME.limit ? GroupConcurrency._retryAfter(reply[1]) : null,
+      retryAfterMs: isAdmitted(outcome) ? null : GroupConcurrency._retryAfter(reply[1]),
     };
   }
 
   /** Metrics hook: its failure must not turn an acquired slot into an exception for the caller. */
-  private _notify(group: string, outcome: AcquireOutcome): void {
+  private _notify(group: string, outcome: ClaimOutcome): void {
     const hook = this._options.onOutcome;
     if (hook !== undefined) {
       invokeHook(() => hook(group, outcome));
+    }
+  }
+
+  /** Pause events: the hook's failure changes nothing (the pause or resume is already in Redis). */
+  private _groupEvent(group: string, event: GroupEvent): void {
+    const hook = this._options.onGroupEvent;
+    if (hook !== undefined) {
+      invokeHook(() => hook(group, event));
     }
   }
 
@@ -1056,8 +1263,13 @@ export class GroupConcurrency {
       this._notify(group, ACQUIRE_OUTCOME.limit);
       return { sentAt: SlotLease.now(), result: { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs: null } };
     }
-    const keys = [this._key(group), this._queueKey(group), this._queueDeadlineKey(group)] as const;
-    const lineKeys = this._line === undefined ? [] : [this._lineKeys(group)[6]];
+    const keys = [
+      this._key(group),
+      this._queueKey(group),
+      this._queueDeadlineKey(group),
+      this._pauseKeys()[0],
+    ] as const;
+    const lineKeys = this._line === undefined ? [] : [this._deadlinesKey(group)];
     const name = GroupConcurrency._holder(holder);
     const args = [
       name,
@@ -1065,6 +1277,7 @@ export class GroupConcurrency {
       GroupConcurrency._limitArg(slot.limit),
       pollMs * WITH_SLOT.WAITER_TTL_POLLS,
       this._channel(group),
+      group,
     ] as const;
     const started = SlotLease.now();
     let wake: () => void = () => undefined;
@@ -1083,7 +1296,7 @@ export class GroupConcurrency {
         const reply = await LuaScript.run(
           this._redis,
           GROUP_CONCURRENCY_SCRIPTS.acquireQueued,
-          3 + lineKeys.length,
+          4 + lineKeys.length,
           ...keys,
           ...lineKeys,
           ...args,
@@ -1091,9 +1304,9 @@ export class GroupConcurrency {
         if (!Array.isArray(reply) || reply.length !== 3) {
           throw new Error(`unexpected reply from the queued acquire script: ${String(reply)}`);
         }
-        const outcome = GroupConcurrency._outcome(reply[0]);
-        const retryAfterMs =
-          outcome === ACQUIRE_OUTCOME.limit ? GroupConcurrency._retryAfter(reply[1]) : null;
+        const outcome = GroupConcurrency._acquireOutcome(reply[0]);
+        // A paused group refuses like a full one: the waiter stays in its place and waits on.
+        const retryAfterMs = isAdmitted(outcome) ? null : GroupConcurrency._retryAfter(reply[1]);
         const left = timeoutMs - (SlotLease.now() - started);
         // Read again: the cancellation may arrive during the attempt.
         const aborted = (signal?.aborted as boolean | undefined) === true;
@@ -1105,8 +1318,8 @@ export class GroupConcurrency {
           this._notify(group, ACQUIRE_OUTCOME.limit);
           return { sentAt, result: { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs: null } };
         }
-        if (outcome !== ACQUIRE_OUTCOME.limit || left <= 0 || aborted) {
-          if (outcome === ACQUIRE_OUTCOME.limit) {
+        if (isAdmitted(outcome) || left <= 0 || aborted) {
+          if (!isAdmitted(outcome)) {
             await this._leaveQueue(keys, lineKeys, name, slot.limit, group);
           }
           this._notify(group, outcome);
@@ -1117,8 +1330,8 @@ export class GroupConcurrency {
         if ((signal?.aborted as boolean | undefined) === true) {
           // Cancelled during the wait — no further attempt: a slot acquired after the cancellation is not needed by the caller.
           await this._leaveQueue(keys, lineKeys, name, slot.limit, group);
-          this._notify(group, ACQUIRE_OUTCOME.limit);
-          return { sentAt, result: { outcome: ACQUIRE_OUTCOME.limit, retryAfterMs } };
+          this._notify(group, outcome);
+          return { sentAt, result: { outcome, retryAfterMs } };
         }
       }
     } finally {
@@ -1132,7 +1345,7 @@ export class GroupConcurrency {
    * next one does not learn of the slot only at its next poll.
    */
   private async _leaveQueue(
-    keys: readonly [string, string, string],
+    keys: readonly [string, string, string, string],
     lineKeys: readonly string[],
     name: string,
     limit: number,
@@ -1141,12 +1354,13 @@ export class GroupConcurrency {
     await LuaScript.run(
       this._redis,
       GROUP_CONCURRENCY_SCRIPTS.leaveQueue,
-      3 + lineKeys.length,
+      4 + lineKeys.length,
       ...keys,
       ...lineKeys,
       name,
       GroupConcurrency._limitArg(limit),
       this._channel(group),
+      group,
     );
   }
 
@@ -1178,12 +1392,47 @@ export class GroupConcurrency {
     }
   }
 
-  private static _outcome(code: unknown): AcquireOutcome {
+  private static _outcome(code: unknown): ClaimOutcome {
     const outcome = OUTCOME_BY_REPLY[Number(code)];
     if (outcome === undefined) {
       throw new Error(`unexpected reply from the acquire script: ${String(code)}`);
     }
     return outcome;
+  }
+
+  /** An outcome of a script that never answers `full` (every take but `claim`). */
+  private static _acquireOutcome(code: unknown): AcquireOutcome {
+    const outcome = GroupConcurrency._outcome(code);
+    if (outcome === ACQUIRE_OUTCOME.full) {
+      throw new Error(`unexpected reply from the acquire script: ${String(code)}`);
+    }
+    return outcome;
+  }
+
+  private static _pause(group: string, since: unknown, until: unknown): GroupPause {
+    const ends = Number(until);
+    return { group, since: Number(since), until: ends === 0 ? null : ends };
+  }
+
+  /** A priority of BullMQ's convention: an integer from 0 to `LINE_DEFAULTS.MAX_PRIORITY`. */
+  private static _priority(priority: number): number {
+    if (!Number.isInteger(priority) || priority < 0 || priority > LINE_DEFAULTS.MAX_PRIORITY) {
+      throw new Error(
+        `priority must be an integer from 0 to ${LINE_DEFAULTS.MAX_PRIORITY} (BullMQ's range), got ${priority}`,
+      );
+    }
+    return priority;
+  }
+
+  /** The size cap of a line: an integer ≥ 0 or `Infinity` (-1 in the script: no cap). */
+  private static _lineCap(cap: number): number {
+    if (cap === Number.POSITIVE_INFINITY) {
+      return -1;
+    }
+    if (!Number.isInteger(cap) || cap < 0) {
+      throw new Error(`maxLineLength must be an integer ≥ 0 or Infinity, got ${cap}`);
+    }
+    return cap;
   }
 
   private static _retryAfter(value: unknown): number | null {

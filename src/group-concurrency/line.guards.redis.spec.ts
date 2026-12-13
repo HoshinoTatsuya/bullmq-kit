@@ -46,10 +46,12 @@ describeRedis('GroupConcurrency parking: stale follow-ups change nothing [needs 
     `${prefix}~lt`,
     `${prefix}~ltd`,
     `${prefix}~lh`,
+    `${prefix}~pu`,
     `${prefix}:g`,
     `${prefix}~l:g`,
     `${prefix}~ld:g`,
     `${prefix}~lm:g`,
+    `${prefix}~lp:g`,
   ];
   const run = async (script: string, ...args: (string | number)[]) =>
     await redis.eval(script, keys().length, ...keys(), ...args);

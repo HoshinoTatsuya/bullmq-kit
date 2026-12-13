@@ -1,5 +1,5 @@
 // Quick start: at most 3 concurrent jobs per tenant, shared by every replica.
-import { ACQUIRE_OUTCOME, GroupConcurrency } from '@hoshinotatsuya/bullmq-kit';
+import { GroupConcurrency, isAdmitted } from '@hoshinotatsuya/bullmq-kit';
 import { Redis } from 'ioredis';
 
 const redis = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379');
@@ -18,7 +18,7 @@ export async function handle(tenantId: string, jobId: string): Promise<string> {
       return `report for ${tenantId}`;
     },
   );
-  if (result.outcome === ACQUIRE_OUTCOME.limit) {
+  if (!isAdmitted(result)) {
     // The tenant already runs 3 jobs. retryAfterMs is the worst case (all holders crash), not a schedule.
     throw new Error(`busy, worst-case retry in ${result.retryAfterMs ?? 'never'} ms`);
   }
@@ -28,7 +28,7 @@ export async function handle(tenantId: string, jobId: string): Promise<string> {
 export async function manual(tenantId: string, jobId: string): Promise<void> {
   // The same with explicit acquire/release.
   const outcome = await slots.acquire(tenantId, jobId, { limit: 3, ttlMs: 10 * 60_000 });
-  if (outcome === ACQUIRE_OUTCOME.limit) {
+  if (!isAdmitted(outcome)) {
     return;
   }
   try {

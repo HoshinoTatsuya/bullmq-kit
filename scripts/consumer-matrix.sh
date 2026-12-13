@@ -26,7 +26,7 @@ TARBALL="$(ls "${WORK}"/hoshinotatsuya-bullmq-kit-*.tgz)"
 
 # Consumer code: real ioredis Redis/Cluster and BullMQ Worker/Queue/Job passed into the package API.
 CONSUMER_REDIS_TS="import { Cluster, Redis } from 'ioredis';
-import { FairShare, GroupConcurrency, GroupRateLimit, LineSweeper, WAKE_OUTCOME, type GroupConcurrencyRedis, type SlotSubscriber } from '@hoshinotatsuya/bullmq-kit';
+import { FairShare, GroupConcurrency, GroupRateLimit, isAdmitted, LineSweeper, WAKE_OUTCOME, type AdmittedOutcome, type ClaimOutcome, type GroupConcurrencyRedis, type GroupEvent, type GroupPause, type SlotSubscriber } from '@hoshinotatsuya/bullmq-kit';
 import { BULLMQ_SUPPORTED_VERSIONS, OrphanedJobsCleanup, unsupportedBullmqVersion, type CleanupRedis } from '@hoshinotatsuya/bullmq-kit/orphan-cleanup';
 import { lineToPrometheus, QueueInspector, toPrometheus, type QueueHealth, type QueueInspection } from '@hoshinotatsuya/bullmq-kit/inspect';
 
@@ -56,6 +56,21 @@ export const latestSupported: string | null = unsupportedBullmqVersion('bullmq:6
 export const lined = new GroupConcurrency(cluster, { prefix: '{lined}', line: { wake: async () => WAKE_OUTCOME.woken } });
 export const sweeper = new LineSweeper(lined);
 export const lineText = async (): Promise<string> => lineToPrometheus(await lined.lineSummary());
+// 0.13: pausing a group, a capped line with priorities, two refusals tested with isAdmitted.
+export const events = new GroupConcurrency(redis, { prefix: 'events', onGroupEvent: (_group: string, event: GroupEvent) => event.kind });
+export const pausedGroup = async (): Promise<GroupPause> => lined.pause('t', { forMs: 1_000 });
+export const resumed = async (): Promise<boolean> => lined.resume('t');
+export const pauses = async (): Promise<readonly GroupPause[]> => [...(await lined.pausedGroups()), ...((await lined.paused('t')) === null ? [] : [])];
+export const claimed = async (): Promise<ClaimOutcome> =>
+  (await lined.claim('t', 'h', { limit: 1, ttlMs: 1_000, maxLineLength: 10 }, { ticket: 'k', safetyDelayMs: 1_000, priority: 3 })).outcome;
+export const ran = async (): Promise<string | null> => {
+  const result = await slots.withSlot('t', 'h', { limit: 1, ttlMs: 1_000 }, async () => 'v');
+  return isAdmitted(result) ? result.value : null;
+};
+export const admitted = async (): Promise<AdmittedOutcome | null> => {
+  const outcome = await slots.acquire('t', 'h', { limit: 1, ttlMs: 1_000 });
+  return isAdmitted(outcome) ? outcome : null;
+};
 "
 
 CONSUMER_BULLMQ_TS="import { Job, Queue, Worker } from 'bullmq';
@@ -77,6 +92,13 @@ declare const redis: Redis;
 export const lined = new GroupConcurrency(redis, { prefix: 'lined', line: { wake: bullmqWaker([queue]) } });
 export const parked = (token: string) =>
   acquireOrPark(job, token, { slots: lined, group: 'g', holder: String(job.id), slot: { limit: 1, ttlMs: 1_000 } });
+export const capped = (token: string) =>
+  acquireOrPark(
+    job,
+    token,
+    { slots: lined, group: 'g', holder: String(job.id), slot: { limit: 1, ttlMs: 1_000, maxLineLength: 100 } },
+    { priority: job.opts.priority ?? 0, failWhenFull: true },
+  );
 "
 
 # Runtime: every entry point loads, the cleanup is built over a lazy client (without Redis),

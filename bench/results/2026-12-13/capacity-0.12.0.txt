@@ -1,0 +1,26 @@
+# redis 8.12.0, node v24.22.1, ioredis 6.1.1, bullmq-kit 0.12.0 from node_modules/bullmq-kit-0-12/dist; 5 runs per row, 8000 operations per run (rounded up to a multiple of the callers), at most 8 connections; values are median (min–max) across the runs
+## 0. baselines over the same connections
+PING; callers 1: 5967 (2662–6401)/s, p50 0.15 (0.15–0.27) ms, p99 0.41 (0.33–1.98) ms, limit refusals 0 of 8000
+PING; callers 8: 22975 (21407–24830)/s, p50 0.31 (0.30–0.34) ms, p99 0.78 (0.63–0.97) ms, limit refusals 0 of 8000
+PING; callers 32: 80952 (69960–92762)/s, p50 0.35 (0.32–0.41) ms, p99 0.94 (0.62–0.96) ms, limit refusals 0 of 8000
+PING; callers 128: 209057 (187873–227930)/s, p50 0.52 (0.47–0.56) ms, p99 2.35 (2.31–3.64) ms, limit refusals 0 of 8064
+INCR + DECR pair; callers 1: 3259 (3049–3298)/s, p50 0.29 (0.29–0.30) ms, p99 0.54 (0.48–0.69) ms, limit refusals 0 of 8000
+INCR + DECR pair; callers 8: 12281 (11778–13028)/s, p50 0.60 (0.59–0.62) ms, p99 1.38 (0.99–1.80) ms, limit refusals 0 of 8000
+INCR + DECR pair; callers 32: 40955 (39560–43531)/s, p50 0.73 (0.69–0.77) ms, p99 1.60 (1.35–1.71) ms, limit refusals 0 of 8000
+INCR + DECR pair; callers 128: 95917 (70914–115285)/s, p50 1.15 (1.03–1.58) ms, p99 3.94 (3.03–4.71) ms, limit refusals 0 of 8064
+## 1. acquire → release, pairs per second (ttl 30 s, limit 10)
+a new group per pair; callers 1: 2908 (2871–2998)/s, p50 0.32 (0.32–0.32) ms, p99 0.77 (0.65–0.89) ms, limit refusals 0 of 8000
+a new group per pair; callers 8: 10947 (10362–11478)/s, p50 0.68 (0.67–0.72) ms, p99 1.66 (1.19–1.86) ms, limit refusals 0 of 8000
+a new group per pair; callers 32: 31581 (29421–33123)/s, p50 0.97 (0.91–1.00) ms, p99 2.22 (2.08–3.02) ms, limit refusals 0 of 8000
+a new group per pair; callers 128: 58597 (52747–62260)/s, p50 2.00 (1.89–2.11) ms, p99 5.06 (4.51–6.09) ms, limit refusals 0 of 8064
+one group; callers 1: 3037 (2991–3090)/s, p50 0.32 (0.31–0.32) ms, p99 0.60 (0.53–0.69) ms, limit refusals 0 of 8000
+one group; callers 8: 10524 (9195–10770)/s, p50 0.69 (0.69–0.74) ms, p99 1.86 (1.49–2.61) ms, limit refusals 0 of 8000
+one group; callers 32: 43175 (36590–47692)/s, p50 0.62 (0.56–0.73) ms, p99 1.84 (1.45–2.34) ms, limit refusals 4804 (4777–4822) of 8000
+one group; callers 128: 79086 (77188–106327)/s, p50 1.12 (0.89–1.30) ms, p99 3.90 (3.39–4.42) ms, limit refusals 7199 (7172–7226) of 8064
+scripts sent in sections 0-1: EVAL 2, EVALSHA 581288
+## 2. one call against a group of N holders
+holders 0: admitted p50 0.16 (0.16–0.16) ms, p99 0.40 (0.32–0.53) ms; refused p50 0.16 (0.16–0.16) ms, p99 0.38 (0.27–0.43) ms; slowlog entries 0
+holders 1000: admitted p50 0.16 (0.16–0.16) ms, p99 0.27 (0.26–0.37) ms; refused p50 0.16 (0.16–0.16) ms, p99 0.34 (0.29–0.48) ms; slowlog entries 0
+holders 100000: admitted p50 0.16 (0.16–0.16) ms, p99 0.29 (0.28–0.31) ms; refused p50 0.16 (0.16–0.16) ms, p99 0.29 (0.26–0.52) ms; slowlog entries 0
+## 3. memory per group (1 holder)
+100 k groups: 11 MB, 111 bytes per group

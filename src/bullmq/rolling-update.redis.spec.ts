@@ -1,0 +1,266 @@
+import { randomUUID } from 'node:crypto';
+
+import { Queue, Worker } from 'bullmq';
+import { GroupConcurrency as GroupConcurrency012 } from 'bullmq-kit-0-12';
+import { acquireOrPark as acquireOrPark012, bullmqWaker as bullmqWaker012 } from 'bullmq-kit-0-12/bullmq';
+import Redis from 'ioredis';
+
+import { GroupConcurrency } from '../group-concurrency/group-concurrency';
+import { WAKE_OUTCOME } from '../group-concurrency/wake-outcome.constant';
+import { acquireOrPark } from './acquire-or-park';
+import { bullmqWaker } from './bullmq-waker';
+
+/**
+ * A rolling update: the PUBLISHED 0.12.0 (`bullmq-kit-0-12`, an npm alias in devDependencies) and this
+ * version on the same Redis and the same prefix at the same time. The new structures (the priority order
+ * of a line `~lp:`, the pauses `~pu`/`~ps`) have new key names, so no command of either version meets a
+ * key of another type (no WRONGTYPE right after a deploy), and a line that one version changed is read by
+ * the other: 0.13 rebuilds its priority order from the line when 0.12 entered or removed an entry. 0.12
+ * knows nothing of pauses, caps and priorities: it hands off in FIFO order and ignores a pause.
+ */
+const url = process.env.REDIS_TEST_URL;
+const describeRedis = url ? describe : describe.skip;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const MINUTE = 60_000;
+
+describeRedis('a rolling update: 0.12.0 and 0.13 on one Redis [needs REDIS_TEST_URL]', () => {
+  let redis: Redis;
+
+  beforeAll(() => {
+    redis = new Redis(url as string, { maxRetriesPerRequest: null });
+  });
+  afterAll(async () => {
+    await redis.quit();
+  });
+
+  const connection = () => {
+    const { hostname, port } = new URL(url as string);
+    return { host: hostname, port: Number(port), maxRetriesPerRequest: null };
+  };
+  const until = async (check: () => Promise<boolean> | boolean, polls = 600, everyMs = 25) => {
+    for (let poll = 0; poll < polls; poll += 1) {
+      if (await check()) {
+        return;
+      }
+      await sleep(everyMs);
+    }
+    throw new Error('the condition did not hold in time');
+  };
+
+  it('scripts of both versions on one line: entries of either are woken by either, the limit holds, no WRONGTYPE', async () => {
+    const prefix = `gru-${randomUUID()}`;
+    const woken: Array<[string, string]> = [];
+    const line = (version: string) => ({
+      wake: async (ticket: string) => {
+        woken.push([version, ticket]);
+        return WAKE_OUTCOME.woken;
+      },
+      promoteRetryMs: MINUTE,
+      claimWindowMs: 5 * MINUTE,
+    });
+    const old = new GroupConcurrency012(redis, { prefix, line: line('0.12') });
+    const now = new GroupConcurrency(redis, { prefix, line: line('0.13') });
+    const slot = { limit: 2, ttlMs: MINUTE };
+    const entry = (holder: string) => ({ ticket: `t-${holder}`, safetyDelayMs: MINUTE });
+    try {
+      expect((await now.claim('g', 'X', slot)).outcome).toBe('acquired');
+      expect((await old.claim('g', 'Y', slot)).outcome).toBe('acquired');
+      const parkOld = async (holder: string) => {
+        const { seq } = await old.claim('g', holder, slot, entry(holder));
+        await old.park('g', holder, { seq: seq as number, limit: 2, safetyDelayMs: MINUTE });
+      };
+      const parkNew = async (holder: string, priority: number) => {
+        const { seq } = await now.claim('g', holder, slot, { ...entry(holder), priority });
+        await now.park('g', holder, { seq: seq as number, limit: 2, safetyDelayMs: MINUTE });
+      };
+      await parkOld('A');
+      await parkNew('B', 0);
+      await parkNew('C', 3);
+      await parkOld('D');
+      expect(await redis.zrange(`${prefix}~l:g`, 0, -1)).toEqual(['A', 'B', 'C', 'D']);
+      expect(await redis.type(`${prefix}~lp:g`)).toBe('zset');
+      // Both read the same line; 0.12 counts no woken entry that is not there (no field of its metadata added).
+      expect(await old.line('g')).toMatchObject({ length: 4, inTransit: 0, entitled: 0 });
+      expect(await now.line('g')).toMatchObject({ length: 4, inTransit: 0, entitled: 0, paused: false });
+
+      // 0.12 hands off in FIFO order, 0.13 by priority after it adopted D (entered by 0.12).
+      await old.release('g', 'Y');
+      await old.wakesSettled();
+      expect(woken).toEqual([['0.12', 't-A']]);
+      await now.release('g', 'X');
+      await now.wakesSettled();
+      expect(woken).toEqual([
+        ['0.12', 't-A'],
+        ['0.13', 't-B'],
+      ]);
+      // The woken jobs arrive at the other version: both are admitted, and the limit holds.
+      expect((await now.claim('g', 'A', slot, entry('A'))).outcome).toBe('acquired');
+      expect((await old.claim('g', 'B', slot, entry('B'))).outcome).toBe('acquired');
+      expect(await old.count('g')).toBe(2);
+      expect((await now.claim('g', 'N', slot, entry('N'))).outcome).toBe('limit');
+      expect((await old.claim('g', 'M', slot, entry('M'))).outcome).toBe('limit');
+      // 0.12 removed B's entry and entered M: 0.13 rebuilds its order and still knows C's priority.
+      woken.length = 0;
+      await old.release('g', 'B');
+      await old.wakesSettled();
+      expect(woken).toEqual([['0.12', 't-C']]);
+      await now.release('g', 'A');
+      await now.wakesSettled();
+      // 0.13's order is D, N, M (priority 0, FIFO), then C (priority 3): it wakes D and N for the two free
+      // slots, while 0.12 had woken C for one of them by FIFO. That is the mixed window: two orders.
+      expect(woken).toEqual([
+        ['0.12', 't-C'],
+        ['0.13', 't-D'],
+        ['0.13', 't-N'],
+      ]);
+      // Whoever arrives first is admitted, the third is refused: the limit holds across the versions.
+      expect((await old.claim('g', 'C', slot, entry('C'))).outcome).toBe('acquired');
+      expect((await now.claim('g', 'D', slot, entry('D'))).outcome).toBe('acquired');
+      expect((await now.claim('g', 'N', slot, entry('N'))).outcome).toBe('limit');
+      expect(await now.count('g')).toBe(2);
+      await old.release('g', 'C');
+      await now.release('g', 'D');
+      await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+      expect((await old.claim('g', 'N', slot, entry('N'))).outcome).toBe('acquired');
+      expect((await now.claim('g', 'M', slot, entry('M'))).outcome).toBe('acquired');
+      expect(await now.count('g')).toBe(2);
+      // The last entry left through 0.13, which deletes its order with the line.
+      expect(await redis.exists(`${prefix}~l:g`, `${prefix}~ld:g`, `${prefix}~lp:g`)).toBe(0);
+      await old.release('g', 'N');
+      await now.release('g', 'M');
+      expect(await old.lineSummary()).toMatchObject({ groups: 0, parked: 0 });
+      expect(await now.lineSummary()).toMatchObject({ groups: 0, parked: 0, pausedGroups: 0 });
+    } finally {
+      await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+    }
+  }, 60_000);
+
+  it('0.12 does not see a pause, a cap or a priority; its takes still count the line 0.13 parks into', async () => {
+    const prefix = `gru-${randomUUID()}`;
+    const line = { wake: async () => WAKE_OUTCOME.woken, promoteRetryMs: MINUTE, claimWindowMs: 5 * MINUTE };
+    const old = new GroupConcurrency012(redis, { prefix, line });
+    const now = new GroupConcurrency(redis, { prefix, line });
+    try {
+      await now.pause('g');
+      expect(await now.acquire('g', 'A', { limit: 1, ttlMs: MINUTE })).toBe('paused');
+      // The documented limit of a rolling update: an instance still on 0.12 takes the slot.
+      expect(await old.acquire('g', 'A', { limit: 1, ttlMs: MINUTE })).toBe('acquired');
+      expect(await now.resume('g')).toBe(true);
+      const parked = await now.claim(
+        'g',
+        'B',
+        { limit: 1, ttlMs: MINUTE, maxLineLength: 1 },
+        { ticket: 't-B', safetyDelayMs: MINUTE, priority: 4 },
+      );
+      expect(parked.outcome).toBe('limit');
+      await old.release('g', 'A');
+      // 0.12's acquire stands behind the entry 0.13 entered (it counts the shared entry deadlines).
+      expect(await old.acquire('g', 'Z', { limit: 1, ttlMs: MINUTE })).toBe('limit');
+    } finally {
+      await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+    }
+  }, 60_000);
+
+  it('BullMQ workers of both versions park into one line of one group: every job completes, the limit holds', async () => {
+    const prefix = `gru-${randomUUID()}`;
+    const oldQueue = new Queue(`q-${randomUUID()}`, { connection: connection() });
+    const newQueue = new Queue(`q-${randomUUID()}`, { connection: connection() });
+    const wakes: Array<[string, string]> = [];
+    const recorded =
+      (version: string, inner: (ticket: string, context: { confirmed: boolean }) => Promise<string>) =>
+      async (ticket: string, context: { confirmed: boolean }) => {
+        if (!context.confirmed) {
+          wakes.push([version, ticket.startsWith(oldQueue.qualifiedName) ? 'old-job' : 'new-job']);
+        }
+        return await inner(ticket, context);
+      };
+    const old = new GroupConcurrency012(redis, {
+      prefix,
+      line: {
+        wake: recorded('0.12', bullmqWaker012([oldQueue, newQueue])) as never,
+        promoteRetryMs: MINUTE,
+        claimWindowMs: 5 * MINUTE,
+      },
+    });
+    const now = new GroupConcurrency(redis, {
+      prefix,
+      line: {
+        wake: recorded('0.13', bullmqWaker([oldQueue, newQueue])) as never,
+        promoteRetryMs: MINUTE,
+        claimWindowMs: 5 * MINUTE,
+      },
+    });
+    const slot = { limit: 3, ttlMs: MINUTE };
+    let active = 0;
+    let peak = 0;
+    const work = async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await sleep(15);
+      active -= 1;
+    };
+    const workers = [
+      new Worker(
+        oldQueue.name,
+        async (job, token) => {
+          const holder = `${job.queueQualifiedName}:${job.id}`;
+          const taken = await acquireOrPark012(job, token, { slots: old, group: 'g', holder, slot });
+          await old.withAcquiredSlot('g', holder, taken, MINUTE, work);
+        },
+        { connection: connection(), concurrency: 4 },
+      ),
+      new Worker(
+        newQueue.name,
+        async (job, token) => {
+          const holder = `${job.queueQualifiedName}:${job.id}`;
+          const taken = await acquireOrPark(job, token, { slots: now, group: 'g', holder, slot });
+          await now.withAcquiredSlot('g', holder, taken, MINUTE, work);
+        },
+        { connection: connection(), concurrency: 4 },
+      ),
+    ];
+    const failures: string[] = [];
+    for (const worker of workers) {
+      worker.on('failed', (_job, error) => {
+        failures.push(error.message);
+      });
+    }
+    try {
+      // The slots are held outside BullMQ while the line fills, in blocks larger than the limit, so the
+      // hand-offs cross from one version to the other in both directions whatever the timing.
+      for (const holder of ['X1', 'X2', 'X3']) {
+        expect((await now.claim('g', holder, slot)).outcome).toBe('acquired');
+      }
+      let parked = 0;
+      for (const queue of [oldQueue, newQueue, oldQueue, newQueue]) {
+        await queue.addBulk(Array.from({ length: 5 }, () => ({ name: 'w', data: {} })));
+        parked += 5;
+        await until(async () => (await redis.zcard(`${prefix}~l:g`)) === parked);
+      }
+      await old.release('g', 'X1');
+      await now.release('g', 'X2');
+      await old.release('g', 'X3');
+      await until(
+        async () =>
+          (await oldQueue.getCompletedCount()) === 10 && (await newQueue.getCompletedCount()) === 10,
+      );
+      expect(failures).toEqual([]);
+      expect(peak).toBeLessThanOrEqual(3);
+      expect(wakes).toContainEqual(['0.12', 'new-job']);
+      expect(wakes).toContainEqual(['0.13', 'old-job']);
+      for (const queue of [oldQueue, newQueue]) {
+        const jobs = await queue.getJobs(['completed'], 0, -1);
+        expect(jobs.map((job) => job.attemptsMade)).toEqual(jobs.map(() => 1));
+      }
+      expect(await redis.zcard(`${prefix}~l:g`)).toBe(0);
+    } finally {
+      await Promise.all(workers.map((worker) => worker.close()));
+      await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+      for (const queue of [oldQueue, newQueue]) {
+        await queue.obliterate({ force: true });
+        await queue.close();
+      }
+    }
+  }, 60_000);
+});

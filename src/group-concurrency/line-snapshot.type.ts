@@ -8,6 +8,11 @@ export interface LineSnapshot {
   readonly inTransit: number;
   /** `limit − live holders` by the last limit a claim or park saw; `null` if none was seen. */
   readonly free: number | null;
-  /** How long the head has been in the line, ms; `null` for an empty line. */
+  /**
+   * How long the OLDEST entry has been in the line, ms, whatever its priority (with priorities it is not
+   * always the next one handed a slot); `null` for an empty line.
+   */
   readonly oldestAgeMs: number | null;
+  /** Whether the group is paused (no slot is handed to the line until it is resumed). */
+  readonly paused: boolean;
 }

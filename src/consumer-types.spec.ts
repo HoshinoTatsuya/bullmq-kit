@@ -64,6 +64,15 @@ export const lined = new GroupConcurrency(cluster, { prefix: '{lined}', line: { 
 export const sweeper = new LineSweeper(lined);
 export const parked = (token: string) =>
   acquireOrPark(job, token, { slots: lined, group: 'g', holder: String(job.id), slot: { limit: 1, ttlMs: 1_000 } });
+// 0.13: a real Job's opts carry the priority the line takes by default; the cap travels with the limit.
+export const capped = (token: string) =>
+  acquireOrPark(
+    job,
+    token,
+    { slots: lined, group: 'g', holder: String(job.id), slot: { limit: 1, ttlMs: 1_000, maxLineLength: 10 } },
+    { priority: job.opts.priority ?? 0, failWhenFull: true },
+  );
+export const paused = () => lined.pause('g', { forMs: 1_000 });
 `;
 
 /** Compilation errors of the consumer code — as text, with the position. */

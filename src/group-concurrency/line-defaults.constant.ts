@@ -72,6 +72,15 @@ export const LINE_DEFAULTS = {
    * background. Each round removes what it found gone in one script per `PRUNE_BATCH` entries.
    */
   GONE_ROUNDS: 32,
+  /**
+   * The largest priority of a line entry. BullMQ's convention, also for the number: an integer, `0` — no
+   * priority, handed off before every prioritized entry; among prioritized entries a lower number goes
+   * first. BullMQ 5.72 accepts up to 2²¹, later versions up to 2²¹ − 1; the line accepts 2²¹, so a job's
+   * own `opts.priority` always fits.
+   */
+  MAX_PRIORITY: 2_097_152,
+  /** Pauses whose end has passed, removed (and reported as ended) per `pausedGroups`/`lineSummary`/`sweepLines` call. */
+  PAUSE_PRUNE_BATCH: 1_000,
 } as const;
 
 deepFreeze(LINE_DEFAULTS);

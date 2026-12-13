@@ -8,4 +8,6 @@ export interface ParkableJob extends DelayableJob {
   readonly queueQualifiedName: string;
   /** BullMQ `job.changeDelay`: the fallback when the park script fails after the job was delayed. */
   changeDelay(delay: number): Promise<void>;
+  /** BullMQ `job.opts`: its `priority` is the default priority of the job's line entry. */
+  readonly opts?: { readonly priority?: number | undefined };
 }

@@ -1,8 +1,9 @@
 import { LINE_PRELUDE } from './line-prelude.constant';
 
 /**
- * Parking scripts: a per-group FIFO line of jobs that hit the limit, next to the group's holders.
- * Layout of KEYS and the shared functions: `LINE_PRELUDE` (four prefix keys, then four per group). A
+ * Parking scripts: a per-group line of jobs that hit the limit (FIFO within a priority), next to the
+ * group's holders. Layout of KEYS and the shared functions: `LINE_PRELUDE` (five prefix keys, then five
+ * per group). A
  * woken entry is returned as four flat items `holder, ticket, sequence, stamp`; the client
  * wakes it (for BullMQ: promotes the delayed job, or only checks it once a wake has been confirmed) and
  * answers with `transit` (on its way), `unpark` (gone) or `unstamp` (this process cannot wake it), each
@@ -10,34 +11,42 @@ import { LINE_PRELUDE } from './line-prelude.constant';
  */
 export const LINE_SCRIPTS = {
   /**
-   * The FIFO-aware take. KEYS: the prefix keys, holders, line, deadlines, metadata. ARGV: holder, slot TTL
-   * ms, limit (-1 — none), retry ms, claim window ms, group name, ticket, entry TTL ms (ticket empty — do
-   * not enter the line on a refusal).
+   * The line-aware take. KEYS: the prefix keys, holders, line, deadlines, metadata, order. ARGV: holder,
+   * slot TTL ms, limit (-1 — none), retry ms, claim window ms, group name, ticket, entry TTL ms (ticket
+   * empty — do not enter the line on a refusal), priority, the line's size cap (-1 — none).
    *
-   * A holder takes a slot iff it already holds one (`held`, extended) or its place in the line is below
-   * the number of free slots; a caller that is not in the line counts as standing at its end, so it never
-   * overtakes a parked job. With a ticket, the job's entry is found by the ticket: a job that comes back
+   * A holder takes a slot iff it already holds one (`held`, extended) or the group is not paused and its
+   * place in the hand-off order is below the number of free slots; a caller with a ticket that is not in
+   * the line counts as standing behind every entry of its priority or a higher one, a caller without a
+   * ticket at the end, so it never overtakes a parked job of its priority. With a ticket, the entry takes
+   * the claim's priority (keeping its sequence), and the job's entry is found by the ticket: a job that comes back
    * under another holder keeps its place (the entry moves to the new holder). Admitted: the entry leaves
    * the line and the next entitled entries are woken (several slots may be free). Refused with a ticket:
    * the caller ENTERS the line here, at the moment of the refusal, keeping its sequence if it is already
    * there (a job woken by its safety delay and refused again keeps its place); its wake stamp is cleared,
    * it is parked again. Entering before the job is made wakeable (BullMQ: before `moveToDelayed`) is safe:
    * a wake that comes too early finds the job still running and leaves the entry in place, and `park`
-   * re-checks capacity afterwards. Reply `{code, retryAfterMs, position, sequence, other, expired, woke}`:
-   * codes as for `acquire`; `position` — the caller's place (0-based) on a refusal, otherwise -1;
+   * re-checks capacity afterwards. A refused caller with a ticket and no entry does not enter a line that
+   * already holds the cap (code 4, `full`): the check is here, in the script that adds the entry, so it
+   * holds under concurrent claims. Reply `{code, retryAfterMs, position, sequence, other, length, expired,
+   * woke}` (`length` — the line's length after the call):
+   * codes as for `acquire` (3 — paused, 4 — full); `position` — the caller's place (0-based) on a refusal, otherwise -1;
    * `sequence` — its entry's order key, '' if it has none; `other` — the group whose line held this ticket
    * before ('' — none): on a refusal the client removes that entry (a job waits in one line at a time), on
    * an admission it marks it `away`.
    */
   claim: `${LINE_PRELUDE}
-local g = lineOf(5, ARGV[6])
+local g = lineOf(6, ARGV[6])
 local holder = ARGV[1]
 local limit = tonumber(ARGV[3])
 local ticket = ARGV[7]
+local priority = tonumber(ARGV[9])
+local cap = tonumber(ARGV[10])
 local lined = redis.call('EXISTS', g.l) == 1
 prune(g.h)
 if lined then
   pruneLine(g)
+  syncOrder(g)
   redis.call('HSET', g.lm, '__limit', limit)
   if ticket ~= '' then
     local was = memberOf(g, ticket)
@@ -49,16 +58,26 @@ if lined then
         dropEntry(g, was)
         if older and tonumber(older) < tonumber(own) then
           redis.call('ZADD', g.l, older, holder)
+          redis.call('ZREM', g.lp, orderMember(own, holder))
+          redis.call('ZADD', g.lp, priority, orderMember(older, holder))
         end
       else
         -- The job came back under another holder: its entry moves over and keeps its place.
-        local score = redis.call('ZSCORE', g.l, was) or asScore(nextSeq(g))
+        local old = redis.call('ZSCORE', g.l, was)
+        local score = old or asScore(nextSeq(g))
         local deadline = redis.call('ZSCORE', g.ld, was)
         local stamp = redis.call('HGET', g.lm, 'w:' .. was)
         redis.call('ZREM', g.l, was)
         redis.call('ZREM', g.ld, was)
         redis.call('HDEL', g.lm, 't:' .. was, 'w:' .. was)
         redis.call('ZADD', g.l, score, holder)
+        if old then
+          redis.call('ZREM', g.lp, orderMember(old, was))
+        end
+        redis.call('ZADD', g.lp, priority, orderMember(score, holder))
+        if not old then
+          orderSeen(g)
+        end
         if deadline then
           redis.call('ZADD', g.ld, deadline, holder)
         end
@@ -68,7 +87,15 @@ if lined then
         end
       end
     end
+    -- The job's priority now (it may have changed while it waited): its entry moves to it, keeping its sequence.
+    local mine = redis.call('ZSCORE', g.l, holder)
+    if mine then
+      redis.call('ZADD', g.lp, priority, orderMember(mine, holder))
+    end
   end
+else
+  -- An order left by a line a 0.12 instance emptied (it does not know the order key).
+  redis.call('DEL', g.lp)
 end
 local other = ''
 if ticket ~= '' then
@@ -77,55 +104,72 @@ if ticket ~= '' then
     other = at
   end
 end
+local paused = pauseOf(PAUSE, g.name)
 local code, after, position, seq, entered = 1, -1, -1, '', nil
 if redis.call('ZSCORE', g.h, holder) then
   redis.call('ZADD', g.h, now + tonumber(ARGV[2]), holder)
   expireByLatest(g.h)
   code = 2
 else
-  local rank = redis.call('ZRANK', g.l, holder)
+  local rank = rankOf(g, holder)
   if not rank then
-    rank = redis.call('ZCARD', g.l)
+    if ticket ~= '' then
+      rank = redis.call('ZCOUNT', g.lp, '-inf', priority)
+    else
+      rank = redis.call('ZCARD', g.l)
+    end
   end
   local free = rank + 1
   if limit >= 0 then
     free = limit - redis.call('ZCARD', g.h)
   end
-  if rank < free then
+  if not paused and rank < free then
     redis.call('ZADD', g.h, now + tonumber(ARGV[2]), holder)
     expireByLatest(g.h)
   else
-    code, after, position = 0, retryAfter(g.h, limit), rank
+    if paused then
+      code, after = 3, pauseRetry(paused)
+    else
+      code, after = 0, retryAfter(g.h, limit)
+    end
+    position = rank
     if ticket ~= '' then
       local score = redis.call('ZSCORE', g.l, holder)
+      local enter = true
       if score then
         seq = asScore(tonumber(score))
         local previous = redis.call('HGET', g.lm, 't:' .. holder)
         if previous and previous ~= ticket and redis.call('HGET', g.lm, 'k:' .. previous) == holder then
           redis.call('HDEL', g.lm, 'k:' .. previous)
         end
+      elseif cap >= 0 and redis.call('ZCARD', g.l) >= cap then
+        code, enter = 4, false
       else
         seq = asScore(nextSeq(g))
         redis.call('ZADD', g.l, seq, holder)
+        redis.call('ZADD', g.lp, priority, orderMember(seq, holder))
+        orderSeen(g)
       end
-      redis.call('HDEL', g.lm, 'w:' .. holder)
-      redis.call('HSET', g.lm, 't:' .. holder, ticket, 'k:' .. ticket, holder, '__limit', limit)
-      redis.call('HSET', LT, ticket, g.name)
-      entered = now + tonumber(ARGV[8])
-      setDeadline(g, holder, entered)
-      lined = true
+      if enter then
+        redis.call('HDEL', g.lm, 'w:' .. holder)
+        redis.call('HSET', g.lm, 't:' .. holder, ticket, 'k:' .. ticket, holder, '__limit', limit)
+        redis.call('HSET', LT, ticket, g.name)
+        entered = now + tonumber(ARGV[8])
+        setDeadline(g, holder, entered)
+        lined = true
+      end
     end
   end
 end
 local woke = {}
 if lined then
-  if code ~= 0 then
+  if code == 1 or code == 2 then
     dropEntry(g, holder)
   end
   woke = handOff(g, limit, tonumber(ARGV[4]), tonumber(ARGV[5]))
   settle(g, entered)
 end
-return {code, after, position, seq, other, expiredEntries, woke}
+return {code, after, position, seq, other, redis.call('ZCARD', g.l), expiredEntries, woke}
 `,
   /**
    * Confirm a parked entry once its job can be woken (BullMQ: after `moveToDelayed`). KEYS as for
@@ -136,11 +180,12 @@ return {code, after, position, seq, other, expiredEntries, woke}
    * in the meantime (or the entry was removed): nothing is entered again, so no entry is left behind for
    * a job that is already running. Confirmed: the wake stamp is cleared (a wake that came while the job
    * was still running found it in transit), the deadline is set anew, and the script hands off — it may
-   * return the caller itself, so a slot that freed between the refusal and now is not lost.
-   * Reply `{position (-1 — not confirmed), expired, woke}`.
+   * return the caller itself, so a slot that freed between the refusal and now is not lost (unless the
+   * group is paused). `position` is the place in the hand-off order. Reply `{position (-1 — not
+   * confirmed), expired, woke}`.
    */
   park: `${LINE_PRELUDE}
-local g = lineOf(5, ARGV[7])
+local g = lineOf(6, ARGV[7])
 local holder = ARGV[1]
 local limit = tonumber(ARGV[3])
 local position = -1
@@ -148,6 +193,7 @@ local woke = {}
 if redis.call('EXISTS', g.l) == 1 then
   prune(g.h)
   pruneLine(g)
+  syncOrder(g)
   local score = redis.call('ZSCORE', g.l, holder)
   local entered = nil
   if score and tonumber(score) == tonumber(ARGV[2]) then
@@ -155,7 +201,7 @@ if redis.call('EXISTS', g.l) == 1 then
     setDeadline(g, holder, entered)
     redis.call('HSET', g.lm, '__limit', limit)
     redis.call('HDEL', g.lm, 'w:' .. holder)
-    position = redis.call('ZRANK', g.l, holder)
+    position = rankOf(g, holder)
     woke = handOff(g, limit, tonumber(ARGV[5]), tonumber(ARGV[6]))
   end
   settle(g, entered)
@@ -170,13 +216,14 @@ return {position, expiredEntries, woke}
    * hands off at once. Reply `{removed, expired, woke}`.
    */
   unpark: `${LINE_PRELUDE}
-local g = lineOf(5, ARGV[5])
+local g = lineOf(6, ARGV[5])
 local holder = ARGV[1]
 local removed = 0
 local woke = {}
 if redis.call('EXISTS', g.l) == 1 then
   prune(g.h)
   pruneLine(g)
+  syncOrder(g)
   local score = redis.call('ZSCORE', g.l, holder)
   if score and (ARGV[2] == '' or tonumber(score) == tonumber(ARGV[2])) then
     dropEntry(g, holder)
@@ -194,18 +241,20 @@ return {removed, expiredEntries, woke}
    * Remove several entries whose jobs a wake or a look-ahead check found gone. KEYS as for `claim`. ARGV:
    * retry ms, claim window ms, group name, look-ahead count, then holder/sequence pairs (one batch, at most
    * `PRUNE_BATCH`). Each entry is removed only if it is still that sequence. Hands off once, like `unpark`,
-   * and returns up to the look-ahead count of entries BEHIND the entitled ones (not stamped, not woken) for
+   * and returns up to the look-ahead count of entries BEHIND the entitled ones in the hand-off order (not
+   * stamped, not woken) for
    * a look-ahead check: garbage in a line usually comes in runs (a drain, a removal of old jobs). Reply
    * `{removed, expired, woke, probe}`, `probe` as three flat items per entry: holder, ticket, sequence.
    */
   unparkMany: `${LINE_PRELUDE}
-local g = lineOf(5, ARGV[3])
+local g = lineOf(6, ARGV[3])
 local removed = 0
 local woke = {}
 local probe = {}
 if redis.call('EXISTS', g.l) == 1 then
   prune(g.h)
   pruneLine(g)
+  syncOrder(g)
   for i = 5, #ARGV, 2 do
     local score = redis.call('ZSCORE', g.l, ARGV[i])
     if score and tonumber(score) == tonumber(ARGV[i + 1]) then
@@ -224,11 +273,15 @@ if redis.call('EXISTS', g.l) == 1 then
       skip = math.max(0, math.min(length, limit - redis.call('ZCARD', g.h)))
     end
     if want > 0 and skip < length then
-      local items = redis.call('ZRANGE', g.l, skip, skip + want - 1, 'WITHSCORES')
-      for j = 1, #items, 2 do
-        probe[#probe + 1] = items[j]
-        probe[#probe + 1] = redis.call('HGET', g.lm, 't:' .. items[j]) or ''
-        probe[#probe + 1] = items[j + 1]
+      -- Behind the entitled ones in the hand-off order (the sentinel and stale members are skipped).
+      for _, item in ipairs(redis.call('ZRANGE', g.lp, skip, skip + want - 1)) do
+        local member = string.sub(item, 18)
+        local seq = item ~= SEEN and redis.call('ZSCORE', g.l, member)
+        if seq and tonumber(seq) == tonumber(string.sub(item, 1, 17)) then
+          probe[#probe + 1] = member
+          probe[#probe + 1] = redis.call('HGET', g.lm, 't:' .. member) or ''
+          probe[#probe + 1] = seq
+        end
       end
     end
   end
@@ -242,12 +295,13 @@ return {removed, expiredEntries, woke, probe}
    * name. Hands off like `unpark`. Reply `{removed, expired, woke}`.
    */
   leave: `${LINE_PRELUDE}
-local g = lineOf(5, ARGV[4])
+local g = lineOf(6, ARGV[4])
 local removed = 0
 local woke = {}
 if redis.call('EXISTS', g.l) == 1 then
   prune(g.h)
   pruneLine(g)
+  syncOrder(g)
   local member = memberOf(g, ARGV[1])
   if member then
     dropEntry(g, member)
@@ -269,7 +323,7 @@ return {removed, expiredEntries, woke}
    * elsewhere. Reply `{marked, expired}`.
    */
   away: `${LINE_PRELUDE}
-local g = lineOf(5, ARGV[3])
+local g = lineOf(6, ARGV[3])
 local marked = 0
 if redis.call('EXISTS', g.l) == 1 then
   pruneLine(g)
@@ -297,7 +351,7 @@ return {marked, expiredEntries}
    * entry whose job took a slot elsewhere (mode 2) is not renewed. Reply: 1 — renewed.
    */
   transit: `${LINE_PRELUDE}
-local g = lineOf(5, ARGV[6])
+local g = lineOf(6, ARGV[6])
 local holder = ARGV[1]
 local done = 0
 if redis.call('EXISTS', g.l) == 1 then
@@ -330,22 +384,22 @@ end
 return 0
 `,
   /**
-   * Release with hand-off. KEYS: the prefix keys, holders, line, deadlines, metadata, waiter queue, waiter
-   * deadlines. ARGV: holder, waiter channel, retry ms, claim window ms, group name. Releases the slot,
-   * wakes the first live waiter of `acquireWaiting` as `releaseNotify` does, and wakes the entitled line
-   * entries by the last limit a claim or a park saw. The hand-off runs even if the holder held nothing:
-   * a slot freed by expiry is handed off by the next release in the group. Reply `{removed, expired,
-   * woke}`.
+   * Release with hand-off. KEYS: the prefix keys, holders, line, deadlines, metadata, order, waiter queue,
+   * waiter deadlines. ARGV: holder, waiter channel, retry ms, claim window ms, group name. Releases the
+   * slot, wakes the first live waiter of `acquireWaiting` as `releaseNotify` does, and wakes the entitled
+   * line entries by the last limit a claim or a park saw — neither while the group is paused. The
+   * hand-off runs even if the holder held nothing: a slot freed by expiry is handed off by the next release
+   * in the group. Reply `{removed, expired, woke}`.
    */
   releaseHandOff: `${LINE_PRELUDE}
-local g = lineOf(5, ARGV[5])
+local g = lineOf(6, ARGV[5])
 local removed = redis.call('ZREM', g.h, ARGV[1])
-if removed == 1 then
-  for _, member in ipairs(redis.call('ZRANGEBYSCORE', KEYS[10], '-inf', now)) do
-    redis.call('ZREM', KEYS[9], member)
+if removed == 1 and not pauseOf(PAUSE, g.name) then
+  for _, member in ipairs(redis.call('ZRANGEBYSCORE', KEYS[12], '-inf', now)) do
+    redis.call('ZREM', KEYS[11], member)
   end
-  redis.call('ZREMRANGEBYSCORE', KEYS[10], '-inf', now)
-  local head = redis.call('ZRANGE', KEYS[9], 0, 0)
+  redis.call('ZREMRANGEBYSCORE', KEYS[12], '-inf', now)
+  local head = redis.call('ZRANGE', KEYS[11], 0, 0)
   if head[1] then
     redis.call('PUBLISH', ARGV[2], head[1])
   end
@@ -354,6 +408,7 @@ local woke = {}
 if redis.call('EXISTS', g.l) == 1 then
   prune(g.h)
   pruneLine(g)
+  syncOrder(g)
   local limit = redis.call('HGET', g.lm, '__limit')
   if limit then
     woke = handOff(g, tonumber(limit), tonumber(ARGV[3]), tonumber(ARGV[4]))
@@ -361,6 +416,45 @@ if redis.call('EXISTS', g.l) == 1 then
   settle(g)
 end
 return {removed, expiredEntries, woke}
+`,
+  /**
+   * Resume a group with a line. KEYS: the prefix keys, holders, line, deadlines, metadata, order, waiter
+   * queue, waiter deadlines, the starts of the pauses. ARGV: group name, waiter channel, retry ms, claim
+   * window ms. Removes the pause and, if it was live, wakes the first live waiter of `acquireWaiting` and
+   * the entitled entries of the line by its last limit at once (not at the next sweep). Reply `{was
+   * paused (1/0), expired, woke}`.
+   */
+  resume: `${LINE_PRELUDE}
+local g = lineOf(6, ARGV[1])
+local live = pauseOf(PAUSE, g.name)
+redis.call('ZREM', PAUSE, g.name)
+redis.call('ZREM', KEYS[13], g.name)
+local woke = {}
+if live then
+  for _, member in ipairs(redis.call('ZRANGEBYSCORE', KEYS[12], '-inf', now)) do
+    redis.call('ZREM', KEYS[11], member)
+  end
+  redis.call('ZREMRANGEBYSCORE', KEYS[12], '-inf', now)
+  local head = redis.call('ZRANGE', KEYS[11], 0, 0)
+  if head[1] then
+    redis.call('PUBLISH', ARGV[2], head[1])
+  end
+  if redis.call('EXISTS', g.l) == 1 then
+    prune(g.h)
+    pruneLine(g)
+    syncOrder(g)
+    local limit = redis.call('HGET', g.lm, '__limit')
+    if limit then
+      woke = handOff(g, tonumber(limit), tonumber(ARGV[3]), tonumber(ARGV[4]))
+    end
+    settle(g)
+  end
+end
+local was = 0
+if live then
+  was = 1
+end
+return {was, expiredEntries, woke}
 `,
   /**
    * KEYS[1] — the prefix's sweep lease. ARGV: token, TTL ms. Takes the lease if it is free or renews it if
@@ -423,7 +517,7 @@ end
 return {out, redis.call('ZCARD', LHEAD)}
 `,
   /**
-   * One sweep over several groups. KEYS: the prefix keys, then four keys per group in the order of ARGV.
+   * One sweep over several groups. KEYS: the prefix keys, then five keys per group in the order of ARGV.
    * ARGV: retry ms, claim window ms, group names. For each group: prune, hand off by its last limit,
    * settle; a group without a line leaves the index. Heals what no release woke: a slot freed by
    * expiry or `clear`, a raised limit, a waker that died between its script and its wake, and the checks
@@ -432,13 +526,14 @@ return {out, redis.call('ZCARD', LHEAD)}
   sweep: `${LINE_PRELUDE}
 local out = {}
 for i = 3, #ARGV do
-  local g = lineOf(5 + (i - 3) * 4, ARGV[i])
+  local g = lineOf(6 + (i - 3) * 5, ARGV[i])
   local lined = redis.call('EXISTS', g.l) == 1
   prune(g.h)
   expiredEntries = 0
   local list = {}
   if lined then
     pruneLine(g)
+    syncOrder(g)
     local limit = redis.call('HGET', g.lm, '__limit')
     if limit then
       list = handOff(g, tonumber(limit), tonumber(ARGV[1]), tonumber(ARGV[2]))
@@ -447,22 +542,24 @@ for i = 3, #ARGV do
   else
     redis.call('ZREM', IDX, g.name)
     redis.call('ZREM', LHEAD, g.name)
+    redis.call('DEL', g.lp)
   end
   out[#out + 1] = {expiredEntries, list}
 end
 return out
 `,
   /**
-   * Snapshots of several lines. KEYS: the prefix keys, then four keys per group in the order of ARGV.
+   * Snapshots of several lines. KEYS: the prefix keys, then five keys per group in the order of ARGV.
    * ARGV: group names. Per group `{length, last limit ('-2' — none seen), live holders, woken entries, age
-   * of the head ms (-1 — empty), expired entries removed}`; woken entries are counted in O(1): the
+   * of the OLDEST entry ms (the head of the line by sequence, whatever its priority; -1 — empty), expired
+   * entries removed, paused (1/0)}`; woken entries are counted in O(1): the
    * metadata holds one `t:` and one `k:` per entry, one `w:` per woken entry and up to three counters.
    * Reply: the list of snapshots in the order of ARGV.
    */
   snapshot: `${LINE_PRELUDE}
 local out = {}
 for i = 1, #ARGV do
-  local g = lineOf(5 + (i - 1) * 4, ARGV[i])
+  local g = lineOf(6 + (i - 1) * 5, ARGV[i])
   local lined = redis.call('EXISTS', g.l) == 1
   prune(g.h)
   expiredEntries = 0
@@ -484,7 +581,11 @@ for i = 1, #ARGV do
   if lined then
     settle(g)
   end
-  out[#out + 1] = {length, limit, redis.call('ZCARD', g.h), stamps, age, expiredEntries}
+  local paused = 0
+  if pauseOf(PAUSE, g.name) then
+    paused = 1
+  end
+  out[#out + 1] = {length, limit, redis.call('ZCARD', g.h), stamps, age, expiredEntries, paused}
 end
 return out
 `,

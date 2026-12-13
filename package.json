@@ -1,7 +1,7 @@
 {
   "name": "@hoshinotatsuya/bullmq-kit",
-  "version": "0.12.0",
-  "description": "Redis-backed concurrency, rate and fair-share limits per group for BullMQ workers, plus orphaned job cleanup, queue inspection, graceful Worker shutdown and a dead-letter queue.",
+  "version": "0.13.0",
+  "description": "A production ops kit for open-source BullMQ: Redis-backed concurrency, rate and fair-share limits per group, parking with pause, size cap and priorities per group, graceful Worker shutdown, a dead-letter queue, orphaned job cleanup and queue inspection.",
   "keywords": [
     "bullmq",
     "redis",
@@ -14,7 +14,9 @@
     "dead-letter",
     "worker",
     "orphaned-jobs",
-    "prometheus"
+    "prometheus",
+    "pause",
+    "priority"
   ],
   "license": "MIT",
   "author": "Hoshino_Tatsuya",
@@ -117,6 +119,7 @@
     "bullmq": "6.7.7",
     "bullmq-5": "npm:bullmq@5.81.5",
     "bullmq-6-oldest": "npm:bullmq@6.0.0",
+    "bullmq-kit-0-12": "npm:@hoshinotatsuya/bullmq-kit@0.12.0",
     "bullmq-oldest": "npm:bullmq@5.72.0",
     "ioredis": "6.1.1",
     "ioredis-5": "npm:ioredis@5.11.1",

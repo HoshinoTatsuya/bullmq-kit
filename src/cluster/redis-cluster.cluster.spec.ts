@@ -217,6 +217,79 @@ describeCluster('Redis Cluster [needs REDIS_CLUSTER_TEST_NODES]', () => {
   }, 30_000);
 
   /**
+   * The keys of 0.13 — the pauses of a prefix (`~pu`, `~ps`) and the priority order of a line (`~lp:`) —
+   * are declared by every script that touches them and live in the prefix's slot: every path that reads a
+   * pause, adds to a capped line or walks the order runs here without CROSSSLOT.
+   */
+  it('pause, resume, a capped line with priorities, a sweep and the summary: no CROSSSLOT', async () => {
+    const subscriber = cluster.duplicate();
+    try {
+      const prefix = `{gz-${randomUUID()}}:slots`;
+      const woken: string[] = [];
+      const slots = new GroupConcurrency(cluster, {
+        prefix,
+        subscriber,
+        line: {
+          wake: async (ticket) => {
+            woken.push(ticket);
+            return WAKE_OUTCOME.woken;
+          },
+          promoteRetryMs: 60_000,
+          claimWindowMs: 300_000,
+        },
+      });
+      const keys = [`${prefix}~pu`, `${prefix}~ps`, `${prefix}~lp:g`, `${prefix}:g`, `${prefix}~l:g`];
+      const slotsOfKeys = await Promise.all(keys.map((key) => cluster.cluster('KEYSLOT', key)));
+      expect(new Set(slotsOfKeys).size).toBe(1);
+
+      const slot = { limit: 1, ttlMs: 60_000, maxLineLength: 2 };
+      expect((await slots.claim('g', 'X', slot)).outcome).toBe('acquired');
+      await slots.pause('g', { forMs: 60_000 });
+      expect(await slots.acquire('g', 'A', slot)).toBe('paused');
+      expect(
+        (
+          await slots.acquireMany(
+            'A',
+            [
+              { group: 'g', limit: 1 },
+              { group: 'h', limit: 1 },
+            ],
+            60_000,
+          )
+        ).outcome,
+      ).toBe('paused');
+      expect((await slots.acquireWaiting('g', 'W', slot, { timeoutMs: 50, pollMs: 20 })).outcome).toBe(
+        'paused',
+      );
+      for (const [holder, priority] of [
+        ['A', 5],
+        ['B', 1],
+      ] as const) {
+        const refused = await slots.claim('g', holder, slot, {
+          ticket: `t-${holder}`,
+          safetyDelayMs: 600_000,
+          priority,
+        });
+        expect(refused.outcome).toBe('paused');
+        await slots.park('g', holder, { seq: refused.seq as number, limit: 1, safetyDelayMs: 600_000 });
+      }
+      expect((await slots.claim('g', 'C', slot, { ticket: 't-C', safetyDelayMs: 600_000 })).outcome).toBe(
+        'full',
+      );
+      await slots.release('g', 'X');
+      expect((await slots.sweepLines()).woke).toBe(0);
+      expect(await slots.pausedGroups()).toHaveLength(1);
+      expect(await slots.lineSummary()).toMatchObject({ groups: 1, parked: 2, pausedGroups: 1 });
+      expect(await slots.resume('g')).toBe(true);
+      await slots.wakesSettled();
+      expect(woken).toEqual(['t-B']);
+      expect(await slots.paused('g')).toBeNull();
+    } finally {
+      await subscriber.quit();
+    }
+  }, 30_000);
+
+  /**
    * A BullMQ queue on the cluster (a prefix with a hash tag is BullMQ's own requirement):
    * the cleanup walks each master, and checking and deletion go in one script with
    * the keys `de:`/`dn:`/`<P>:meta` built inside — in the tag's slot.
