@@ -6,7 +6,7 @@ The first build of 0.13.0 (commit `f8cd5a6`, measured in [`../`](..) and [`../re
 
 The published 0.12.0 (`node_modules/bullmq-kit-0-12/dist`), a build of `f8cd5a6` and the 0.13.0 build, on the same machine, one run at a time, each on a fresh server from `scripts/with-redis.sh` (`redis:8-alpine`, Redis 8.12.0), the versions interleaved within each round (the order reversed every other round).
 
-- Machine: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 29.9.3; Node.js 24.22.1 on the host; BullMQ 6.7.7, ioredis 6.1.1.
+- Machine: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 4.99.0 (Docker Engine 29.9.3); Node.js 24.22.1 on the host; BullMQ 6.7.7, ioredis 6.1.1.
 - `park-load.jsonl`: [`bench/park-load.cjs`](../../../park-load.cjs) `park`, 5 rounds: 200 jobs and 2,000 + 50 jobs without priorities (all three versions); the same loads with a priority on every job of tenant A (`priority every` 1) and on every tenth (`priority every` 10), `f8cd5a6` and 0.13.0 only (0.12.0 has no priorities); the `memory` mode once per version (100,000 entries without priorities).
 - `line-cost.jsonl`: [`bench/line-cost.cjs`](../../../line-cost.cjs), the line scripts alone (20 groups at once, 100 parked jobs each, then drained through releases), 7 rounds: Redis main-thread CPU, the commands the server ran and the package's scripts.
 - `delay-vs-park.jsonl`: 0.13.0 only, 3 rounds, `park-load.cjs` `delay` and `park` at 200 and 2,000 + 50 jobs: the loop against parking in the same session.
@@ -24,7 +24,7 @@ REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh node bench/line-cost.cjs <
 
 Medians and ranges.
 
-| load | version | total | Redis CPU, ms | server commands | scripts (package + BullMQ) | out of order (of refused), max places |
+| load | version | total | Redis CPU, ms | server commands | scripts (package + BullMQ) | out of order (of refused), median of the rounds' largest displacement |
 |---|---|---|---|---|---|---|
 | park 200 | 0.12.0 | 0.77 s (0.68–0.78) | 149 (130–181) | 47,312 | 1,005 + 1,172 | 8 (0–22), 5 of 189 |
 | park 200 | f8cd5a6 | 0.80 s (0.75–0.88) | 193 (185–198) | 60,834 | 1,019 + 1,195 | 9 (0–23), 4 of 189 |
@@ -35,6 +35,8 @@ Medians and ranges.
 | line scripts alone, 10,400 scripts | 0.12.0 | 0.99 s | 473 (419–532) | 294,853 | 10,400 | — |
 | line scripts alone, 10,400 scripts | f8cd5a6 | 1.07 s | 594 (515–625) | 391,717 | 10,400 | — |
 | line scripts alone, 10,400 scripts | 0.13.0 | 1.00 s | 489 (454–502) | 294,753 | 10,400 | — |
+
+The largest displacement of any round (`park-load.jsonl`): park 200 — 7 (0.12.0), 9 (`f8cd5a6`), 5 (0.13.0); park 2,000 A + 50 B — 8, 9, 9.
 
 Memory per parked entry: 536 bytes (0.12.0), 610 (`f8cd5a6`), 536 (0.13.0).
 

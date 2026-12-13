@@ -5,6 +5,16 @@ All notable changes to this package are documented here. The format follows
 [semantic versioning](https://semver.org/) with the pre-1.0 convention that a
 minor version may break the API (each such version has a **Migration** section).
 
+## [0.13.1] — 2026-12-13
+
+Documentation only; the code is that of 0.13.0.
+
+### Documentation
+- The reference table lists the `paused` outcome of `acquire` and `withSlot` (0.13.0 returns it; the Migration section of 0.13.0 already described it).
+- The order within one priority is quoted from the released build (`bench/results/2026-12-13/sparse-order/`) instead of the earlier commit `2cb3ea4`, and "at most" is the largest displacement of any round, not the median of the rounds' maxima: 15 (11–20) of 189 by at most 9 places and 83 (66–86) of 1,989 by at most 6; the delay loop by up to 177 and 1,842 places.
+- The lab machine is Docker Desktop 4.99.0 with Docker Engine 29.9.3 (it said "Docker Desktop 29.9.3"), in the README, `repro/README.md` and the benchmark READMEs.
+- `repro/README.md`: the 69 s full run was the repro of 0.11.1; since 0.12.0 every round also runs the parking side.
+
 ## [0.13.0] — 2026-12-13
 
 The package is described as what it is: a production ops kit for open-source BullMQ (limits, parking, shutdown, dead letters, orphan cleanup, the inspector), not a BullMQ Pro clone. Three group controls that BullMQ Pro has inside the queue come here as a wrapper around fetching (a job is still fetched once before it parks): pausing a group, a size cap of its line and priorities inside the line. Round-robin fetching between groups, batches and resuming a retried job from its last emitted value stay out of scope (README, "Why not X?").

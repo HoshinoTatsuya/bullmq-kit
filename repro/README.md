@@ -27,7 +27,7 @@ REPRO_REDIS_IMAGE=valkey/valkey:8-alpine sh repro/run.sh      # another server i
 3. type-checks the scripts against that package (`tsc -p repro/tsconfig.json`);
 4. runs each script with Node 24 (type stripping, no build step for the scripts).
 
-A full run of both scripts took 69 s on the machine below (2026-12-08); `bullmq-tenant-limit` alone 60 to 95 s, depending on the kill moment.
+A full run of both scripts took 69 s on the machine below (2026-12-08, the repro of 0.11.1); `bullmq-tenant-limit` alone 60 to 95 s, depending on the kill moment. Since 0.12.0 every round also runs the parking side (`acquireOrPark`), one more run per round, so a full run takes longer; it was not timed again.
 
 ## The scripts
 
@@ -62,7 +62,7 @@ Every `INCR` and `DECR` of the counter is counted in the same Lua script that ma
 
 ## Expected output
 
-A real run (2026-12-08, Apple M4, 10 cores, macOS 27.0.1, Docker Desktop 29.9.3 with 10 CPUs and 8 GB; the version printed is the package code, 0.11.0, unchanged in 0.11.1):
+A real run (2026-12-08, Apple M4, 10 cores, macOS 27.0.1, Docker Desktop 4.99.0 (Docker Engine 29.9.3) with 10 CPUs and 8 GB; the version printed is the package code, 0.11.0, unchanged in 0.11.1):
 
 ```text
 versions: node v24.11.0, bullmq 6.7.7, ioredis 6.0.0, redis 8.12.0, @hoshinotatsuya/bullmq-kit 0.11.0 (built from this checkout)
@@ -223,7 +223,7 @@ The checks were themselves checked by breaking the library (0.10.1, 2026-12-07):
 
 ## Benchmark: the cost of a slot
 
-[`bench/capacity.cjs`](../bench/capacity.cjs), run as `pnpm build && REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh node bench/capacity.cjs ../dist` on 2026-12-07: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 29.9.3 (linux/arm64), Redis 8.12.0 in docker, Node 24.22.1 on the host. All clients run in one Node process (up to 8 connections). Every row is 5 runs; a value is the median and, in brackets, the range. Leave `REDIS_TEST_URL` unset: `with-redis.sh` keeps an address that is already set, the benchmark starts with `FLUSHALL`, and it refuses a Redis that holds any key.
+[`bench/capacity.cjs`](../bench/capacity.cjs), run as `pnpm build && REDIS_TEST_IMAGE=redis:8-alpine scripts/with-redis.sh node bench/capacity.cjs ../dist` on 2026-12-07: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 4.99.0 (Docker Engine 29.9.3) (linux/arm64), Redis 8.12.0 in docker, Node 24.22.1 on the host. All clients run in one Node process (up to 8 connections). Every row is 5 runs; a value is the median and, in brackets, the range. Leave `REDIS_TEST_URL` unset: `with-redis.sh` keeps an address that is already set, the benchmark starts with `FLUSHALL`, and it refuses a Redis that holds any key.
 
 ```text
 # redis 8.12.0, node v24.22.1, ioredis 6.1.1, bullmq-kit 0.11.0 from dist; 5 runs per row, 8000 operations per run (rounded up to a multiple of the callers), at most 8 connections; values are median (min–max) across the runs

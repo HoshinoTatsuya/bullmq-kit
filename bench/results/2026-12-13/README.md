@@ -4,7 +4,7 @@
 
 0.12.0 (the published package, `node_modules/bullmq-kit-0-12/dist`) against the 0.13.0 code (`dist`, built before the version in `package.json` was raised, so `capacity-0.13.0.txt` names itself "0.12.0 from dist" in its header line), on the same machine, one run at a time, each on a fresh server from `scripts/with-redis.sh` (`redis:8-alpine`, Redis 8.12.0).
 
-- Machine: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 29.9.3; Node.js 24.22.1 on the host; BullMQ 6.7.7, ioredis 6.1.1.
+- Machine: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 4.99.0 (Docker Engine 29.9.3); Node.js 24.22.1 on the host; BullMQ 6.7.7, ioredis 6.1.1.
 - `capacity-0.12.0.txt`, `capacity-0.13.0.txt`: [`bench/capacity.cjs`](../../capacity.cjs), 5 runs per row (the take scripts of 0.13 read the group's pause, one `ZSCORE`, and take the group name).
 - `park-load.jsonl`: [`bench/park-load.cjs`](../../park-load.cjs) `park` mode, 200 jobs and 2,000 + 50 jobs, limit 10, 20 ms of work, `ttlMs` 30 s; 3 rounds, the two versions interleaved within each round. One line per run, `{round, version, image, result}`. No job carries a priority and no group is paused: this is the cost of the new checks on the old workload (the order kept next to the line, the pause read by every hand-off).
 - `memory.jsonl`: `park-load.cjs ../dist memory 100000`, bytes per parked entry.

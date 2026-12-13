@@ -4,7 +4,7 @@ In commit `2cb3ea4` (measured in [`../fifo-lines/`](../fifo-lines), named 0.13.0
 
 The 0.13.0 build, a build of `2cb3ea4`, a build of `f8cd5a6` (the first build, which kept an order next to every line) and the published 0.12.0 (`node_modules/bullmq-kit-0-12/dist`), on the same machine, one run at a time, each on a fresh server from `scripts/with-redis.sh` (`redis:8-alpine`, Redis 8.12.0), the versions interleaved within each round (the order reversed every other round). Other work ran on the machine at the same time (load average 5 to 20), so the Redis CPU of single runs spreads widely; the commands do not depend on it.
 
-- Machine: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 29.9.3; Node.js 24.22.1 on the host; BullMQ 6.7.7, ioredis 6.1.1.
+- Machine: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 4.99.0 (Docker Engine 29.9.3); Node.js 24.22.1 on the host; BullMQ 6.7.7, ioredis 6.1.1.
 - `order-flip.jsonl`: [`bench/order-flip.cjs`](../../../order-flip.cjs), lines of 1,000, 10,000 and 50,000 entries of priority 0, 5 rounds each (medians; every round's `[µs, commands]` in `rounds`).
 - `park-load.jsonl`: [`bench/park-load.cjs`](../../../park-load.cjs) `park`, 3 rounds: 200 jobs and 2,000 + 50 jobs without priorities (0.12.0, `2cb3ea4`, 0.13.0); with a priority on every job of tenant A (`priority every` 1) and on every tenth (10), `2cb3ea4` and 0.13.0. `memory.jsonl`: the `memory` mode, 100,000 entries without priorities, once per version.
 - `line-cost.jsonl`: [`bench/line-cost.cjs`](../../../line-cost.cjs), the line scripts alone (20 groups, 100 parked jobs each, drained through releases), 5 rounds, the same versions and priorities.

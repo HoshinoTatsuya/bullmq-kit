@@ -5,7 +5,7 @@
 
 Measured on the build with the parking fixes of 0.12.0 (wakes in the background, renewal of a woken job's place while it is on its way, the ticket map); the numbers of the first version of parking are kept in the CHANGELOG for comparison.
 
-- Machine: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 29.9.3; Node.js 24.22.1 on the host; BullMQ 6.7.7, ioredis 6.1.1; bullmq-kit 0.12.0 from `dist`.
+- Machine: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 4.99.0 (Docker Engine 29.9.3); Node.js 24.22.1 on the host; BullMQ 6.7.7, ioredis 6.1.1; bullmq-kit 0.12.0 from `dist`.
 - Every run on a fresh server from `scripts/with-redis.sh` (`redis:8-alpine`, Redis 8.12.0; one Valkey round on `valkey/valkey:8-alpine`, Valkey 8.1.12), one run at a time on the machine.
 - `park-load`: one Worker, concurrency 50, 20 ms of work, `ttlMs` 30 s, limit 10 per tenant. Modes: `delay` (`acquireOrDelay` + `acquireDetailed`, a `GroupConcurrency` without `line`), `park` (`acquireOrPark` + `bullmqWaker`, defaults), `wait` (`withSlot(..., { timeoutMs })` inside the processor). 3 rounds; within a round the modes run one after another (delay, park, wait at 200 jobs; delay, park at 2,000 + 50).
 - `park-deep-wait`: tenant A, 40 jobs at limit 2 with 100 ms of work; tenant B kept at 200 waiting jobs for 15 s (about 2.5 s in `wait` for every job of A that comes back to it); one Worker, concurrency 8; `promoteRetryMs` 250, a sweeper every 250 ms. 3 rounds: delay, park with `claimWindowMs` 1 s, park with the default window.
