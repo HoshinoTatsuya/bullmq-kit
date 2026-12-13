@@ -126,12 +126,20 @@ describeRedis('withSlot with a frozen network [needs REDIS_TEST_URL]', () => {
         const a = new GroupConcurrency(counted, { prefix });
         const b = new GroupConcurrency(direct, { prefix });
         const events: string[] = [];
-        const finished = a.withSlot('g', 'A', slot, untilAborted(events, 'A'));
+        // The freeze comes once A's work runs, that is once the take's reply passed the proxy: Redis
+        // counting A as a holder is not enough, the reply may still be in the proxy, and a freeze then hangs
+        // the take itself.
+        let begin: () => void = () => undefined;
+        const begun = new Promise<void>((resolve) => {
+          begin = resolve;
+        });
+        const finished = a.withSlot('g', 'A', slot, (signal) => {
+          begin();
+          return untilAborted(events, 'A')(signal);
+        });
         // The rejection (0.9.0) arrives before the check below subscribes to it: marked as handled right away.
         finished.catch(() => undefined);
-        for (let i = 0; i < 100 && (await b.count('g')) === 0; i += 1) {
-          await sleep(10);
-        }
+        expect(await within(begun, slot.ttlMs)).toBeUndefined();
         // Fixture control: A really holds the slot before the freeze.
         expect(await b.count('g')).toBe(1);
         proxy.freeze();
@@ -167,8 +175,16 @@ describeRedis('withSlot with a frozen network [needs REDIS_TEST_URL]', () => {
         // the marker; 0.12.0 waited another whole ttlMs (3 000 ms) for the release.
         const events: string[] = [];
         let marker: NodeJS.Timeout | undefined;
+        // The freeze comes once the work runs, that is once the take's reply reached the client: a freeze
+        // with the take still in flight would hang the take itself (on a loaded CI runner 200 ms did not
+        // suffice), and the lease this test is about would never start.
+        let begin: () => void = () => undefined;
+        const begun = new Promise<void>((resolve) => {
+          begin = resolve;
+        });
         const work = (signal: AbortSignal) =>
           new Promise<string>((resolve) => {
+            begin();
             signal.addEventListener('abort', () => {
               events.push('lost');
               marker = setTimeout(() => events.push('half a ttl after the loss'), slot.ttlMs / 2);
@@ -183,7 +199,8 @@ describeRedis('withSlot with a frozen network [needs REDIS_TEST_URL]', () => {
             ? a.withSlot('g', 'A', slot, work)
             : a.withAcquiredSlot('g', 'A', 'acquired', slot.ttlMs, work);
         finished.catch(() => undefined);
-        await sleep(200);
+        // Fixture control: the work started before the freeze.
+        expect(await within(begun, slot.ttlMs)).toBeUndefined();
         proxy.freeze();
         const error = await within(finished, 3 * slot.ttlMs).then(
           (value) => value,
