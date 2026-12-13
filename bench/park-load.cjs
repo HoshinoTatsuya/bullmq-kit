@@ -2,8 +2,11 @@
 /**
  * Parking (`acquireOrPark`) against the take-and-delay loop (`acquireOrDelay`) and waiting inside the
  * processor (`withSlot(..., { timeoutMs })`), on real BullMQ. Run:
- * `pnpm build && scripts/with-redis.sh node bench/park-load.cjs [dist] <delay|park|wait> [jobsA] [jobsB] [limit] [work ms] [ttl ms]`
+ * `pnpm build && scripts/with-redis.sh node bench/park-load.cjs [dist] <delay|park|wait> [jobsA] [jobsB] [limit] [work ms] [ttl ms] [priority every]`
  * or `... node bench/park-load.cjs [dist] memory [entries]`.
+ *
+ * `priority every` N (park mode, 0.13 and later; default 0 — none): every N-th job of tenant A parks with a
+ * priority (1, 2 or 3 in turn, `acquireOrPark`'s `priority` option), the rest with 0; 1 — every job of A.
  *
  * Tenant A's jobs are added first, tenant B's after them (B shows how a backlog of A delays another
  * tenant). One Worker, concurrency 50. What is measured is what the queue owner sees: the total time,
@@ -122,12 +125,17 @@ async function memory(redis, entries) {
     redis.disconnect();
     return;
   }
-  const [jobsAArg, jobsBArg, limitArg, workArg, ttlArg] = rest;
+  const [jobsAArg, jobsBArg, limitArg, workArg, ttlArg, priorityArg] = rest;
   const jobsA = Number(jobsAArg ?? 200);
   const jobsB = Number(jobsBArg ?? 0);
   const limit = Number(limitArg ?? 10);
   const workMs = Number(workArg ?? 20);
   const ttlMs = Number(ttlArg ?? 30_000);
+  const priorityEvery = Number(priorityArg ?? 0);
+  const priorityOf = (job) =>
+    priorityEvery > 0 && job.data.t === 'A' && job.data.i % priorityEvery === 0
+      ? 1 + (Math.floor(job.data.i / priorityEvery) % 3)
+      : 0;
   const name = `bench-${randomUUID()}`;
   const queue = new Queue(name, { connection });
   const subscriber = new Redis(connection);
@@ -227,7 +235,13 @@ async function memory(redis, entries) {
         park: (...args) => slots.park(...args),
         unpark: (...args) => slots.unpark(...args),
       };
-      const taken = await acquireOrPark(job, token, { slots: counting, group: tenant, holder, slot });
+      const priority = priorityOf(job);
+      const taken = await acquireOrPark(
+        job,
+        token,
+        { slots: counting, group: tenant, holder, slot },
+        priority > 0 ? { priority } : {},
+      );
       try {
         await work();
       } finally {
@@ -272,6 +286,7 @@ async function memory(redis, entries) {
       limit,
       workMs,
       ttlMs,
+      priorityEvery,
       completed: completed.length,
       totalMs,
       idealMs: Math.ceil(jobsA / limit) * workMs,

@@ -46,10 +46,11 @@ describe('bench guard: a benchmark runs only against an empty Redis', () => {
       .filter((file) => file.endsWith('.cjs') && file !== 'throwaway-redis.cjs')
       .map((file) => ({ file, text: readFileSync(join(BENCH, file), 'utf8') }))
       .filter(({ text }) => text.includes('flushall('));
-    // Not a degenerate sample: bench/ has six benchmarks that flush.
+    // Not a degenerate sample: bench/ has seven benchmarks that flush.
     expect(flushing.map(({ file }) => file).sort()).toEqual([
       'acquire-or-delay-load.cjs',
       'capacity.cjs',
+      'line-cost.cjs',
       'meta-probe.cjs',
       'orphan-cleanup.cjs',
       'park-load.cjs',

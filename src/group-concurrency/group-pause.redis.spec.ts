@@ -190,6 +190,67 @@ describeRedis('GroupConcurrency: pausing a group [needs REDIS_TEST_URL]', () => 
     expect(await redis.zrange(`${prefix}~l:g`, 0, -1)).toEqual(['C']);
   });
 
+  it('a claim refused by a pause says when the pause ends: null for a pause without an end', async () => {
+    const slots = make();
+    await slots.pause('g');
+    expect(await slots.claim('g', 'A', slot, { ticket: 't-A', safetyDelayMs: MINUTE })).toMatchObject({
+      outcome: 'paused',
+      retryAfterMs: null,
+    });
+    const pause = await slots.pause('h', { forMs: MINUTE });
+    const before = await redisNow();
+    const timed = await slots.claim('h', 'B', slot, { ticket: 't-B', safetyDelayMs: MINUTE });
+    expect(timed.outcome).toBe('paused');
+    expect(timed.retryAfterMs).toBeGreaterThan(0);
+    expect(timed.retryAfterMs as number).toBeLessThanOrEqual((pause.until as number) - before);
+  });
+
+  it('resume wakes the line at once while another group of the prefix stays paused', async () => {
+    const slots = make();
+    expect(await slots.acquire('g', 'X', slot)).toBe('acquired');
+    await slots.pause('h');
+    await slots.pause('g');
+    expect((await park(slots, 'A')).refused.outcome).toBe('paused');
+    expect(await slots.release('g', 'X')).toBe(true);
+    expect(await settled(slots)).toEqual([]);
+    expect(await slots.resume('g')).toBe(true);
+    // The resume itself hands the line off, though the prefix still has a paused group (h).
+    expect(await settled(slots)).toEqual(['t-A']);
+    expect(await slots.paused('h')).not.toBeNull();
+  });
+
+  it('a release in a group with a line does not wake a waiter of a paused group', async () => {
+    const slots = make();
+    const listener = new Redis(url as string, { maxRetriesPerRequest: null });
+    try {
+      const messages: string[] = [];
+      listener.on('message', (_channel: string, message: string) => {
+        messages.push(message);
+      });
+      await listener.subscribe(`${prefix}~c:g`);
+      expect(await slots.acquire('g', 'X', slot)).toBe('acquired');
+      // A registered waiter (as `acquireWaiting` leaves one).
+      await redis.zadd(`${prefix}~q:g`, 1, 'W');
+      await redis.zadd(`${prefix}~qd:g`, (await redisNow()) + MINUTE, 'W');
+      await slots.pause('g');
+      expect(await slots.release('g', 'X')).toBe(true);
+      // Messages of one channel arrive in order: once the marker is in, a wake of the release would be too.
+      await redis.publish(`${prefix}~c:g`, 'marker');
+      for (let poll = 0; poll < 400 && !messages.includes('marker'); poll += 1) {
+        await sleep(5);
+      }
+      expect(messages).toEqual(['marker']);
+      // Control: the resume wakes the same waiter.
+      await slots.resume('g');
+      for (let poll = 0; poll < 400 && messages.length < 2; poll += 1) {
+        await sleep(5);
+      }
+      expect(messages).toEqual(['marker', 'W']);
+    } finally {
+      await listener.quit();
+    }
+  });
+
   it('a job woken before the pause is refused when it arrives and keeps its place; resume wakes it again', async () => {
     const slots = make();
     expect(await slots.acquire('g', 'X', slot)).toBe('acquired');

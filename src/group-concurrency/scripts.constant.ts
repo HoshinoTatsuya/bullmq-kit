@@ -1,4 +1,5 @@
 import { LINE_DEFAULTS } from './line-defaults.constant';
+import { PAUSE_PRELUDE } from './pause-prelude.constant';
 
 /**
  * Group cap Lua scripts. Time is the Redis server `TIME`, not the replica clock:
@@ -26,30 +27,6 @@ local function lineLoad(deadlines)
     return 0
   end
   return redis.call('ZCOUNT', deadlines, '(' .. string.format('%.0f', now), '+inf')
-end
--- The pause of a group by the prefix's pauses (a ZSET, member — the group name, score — when the pause
--- ends, server ms; 0 — it does not end by itself): that end, or nil when the group is not paused (never
--- paused, resumed, or its pause is over by Redis time). No key — no pauses known, nil.
-local function pauseOf(pauses, name)
-  if not pauses then
-    return nil
-  end
-  local ends = redis.call('ZSCORE', pauses, name)
-  if not ends then
-    return nil
-  end
-  ends = tonumber(ends)
-  if ends == 0 or ends > now then
-    return ends
-  end
-  return nil
-end
--- The retry hint of a paused group: when its pause ends; -1 — it never ends by itself.
-local function pauseRetry(ends)
-  if ends == 0 then
-    return -1
-  end
-  return math.max(1, ends - now)
 end
 local function expireByLatest(key)
   local latest = redis.call('ZRANGE', key, -1, -1, 'WITHSCORES')
@@ -94,7 +71,7 @@ export const GROUP_CONCURRENCY_SCRIPTS = {
    * 0 — cap reached, 3 — the group is paused; retryAfterMs is meaningful only with 0 and 3 (-1 — will
    * not free up by TTL / the pause does not end by itself), otherwise -1.
    */
-  acquire: `${PRELUDE}
+  acquire: `${PRELUDE}${PAUSE_PRELUDE}
 local key = KEYS[1]
 prune(key)
 local deadline = now + tonumber(ARGV[2])
@@ -122,7 +99,7 @@ return {1, -1}
    * with it would shorten the slot of work in progress. Reply as for `acquire` (2 — already held, TTL
    * unchanged).
    */
-  reserve: `${PRELUDE}
+  reserve: `${PRELUDE}${PAUSE_PRELUDE}
 local key = KEYS[1]
 prune(key)
 if redis.call('ZSCORE', key, ARGV[1]) then
@@ -151,7 +128,7 @@ return {1, -1}
    * must free up), -1 — at least one is closed or paused without an end; codes per group: 1 — free,
    * 2 — already held, 0 — cap, 3 — paused.
    */
-  acquireMany: `${PRELUDE}
+  acquireMany: `${PRELUDE}${PAUSE_PRELUDE}
 local holder = ARGV[1]
 local deadline = now + tonumber(ARGV[2])
 local codes = {}
@@ -232,7 +209,7 @@ return 1
    * the FIRST waiter, and without the chain the others would wait for the re-check. Reply
    * `{code, retryAfterMs, place}` — codes as for `acquire`.
    */
-  acquireQueued: `${PRELUDE}
+  acquireQueued: `${PRELUDE}${PAUSE_PRELUDE}
 local key, queue, deadlines = KEYS[1], KEYS[2], KEYS[3]
 local holder = ARGV[1]
 prune(key)
@@ -296,7 +273,7 @@ return {0, retryAfter(key, limit), rank}
    * to a dead one, and the live next one would wait for the re-check.
    * Reply: 1 — the slot existed, 0 — it did not.
    */
-  releaseNotify: `${PRELUDE}
+  releaseNotify: `${PRELUDE}${PAUSE_PRELUDE}
 local removed = redis.call('ZREM', KEYS[1], ARGV[1])
 if removed == 1 and not pauseOf(KEYS[4], ARGV[3]) then
   for _, member in ipairs(redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now)) do
@@ -319,7 +296,7 @@ return removed
    * a head that leaves right after it would otherwise take the wake-up with it, leaving the next waiter to
    * its poll. Reply: 1.
    */
-  leaveQueue: `${PRELUDE}
+  leaveQueue: `${PRELUDE}${PAUSE_PRELUDE}
 local key, queue, deadlines = KEYS[1], KEYS[2], KEYS[3]
 redis.call('ZREM', queue, ARGV[1])
 redis.call('ZREM', deadlines, ARGV[1])
@@ -346,7 +323,7 @@ return 1
    * removed yet is replaced by a new one (a new start). Reply `{since, until, ended}` (until 0 — no end;
    * ended 1 — an ended pause was replaced, so the caller reports its end before the new pause).
    */
-  pause: `${PRELUDE}
+  pause: `${PRELUDE}${PAUSE_PRELUDE}
 local live = pauseOf(KEYS[1], ARGV[1])
 local ended = 0
 if not live and redis.call('ZSCORE', KEYS[1], ARGV[1]) then
@@ -372,7 +349,7 @@ return {redis.call('ZSCORE', KEYS[2], ARGV[1]), ends, ended}
    * free slots). Reply: 1 — the group was paused, 2 — its pause had ended by itself (the caller reports
    * that end), 0 — it was not paused.
    */
-  resume: `${PRELUDE}
+  resume: `${PRELUDE}${PAUSE_PRELUDE}
 local live = pauseOf(KEYS[1], ARGV[1])
 local was = 0
 if live then
@@ -399,7 +376,7 @@ return was
    * KEYS: the pauses, their starts. ARGV: group name. The group's live pause as `{since, until}` (until 0 —
    * no end), or an empty reply. Changes nothing: a pause that is over is removed by `pauses`.
    */
-  pauseState: `${PRELUDE}
+  pauseState: `${PRELUDE}${PAUSE_PRELUDE}
 local live = pauseOf(KEYS[1], ARGV[1])
 if not live then
   return {}

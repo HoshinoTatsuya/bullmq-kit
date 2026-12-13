@@ -1,5 +1,7 @@
 # The cost of pause, size cap and priorities, 2026-12-13
 
+> These measurements are of the first build of 0.13.0 (commit `f8cd5a6`), which kept a priority order next to every line. In 0.13.0 as released a line without priorities has no order and runs the commands of 0.12.0: see [`fifo-lines/`](./fifo-lines).
+
 0.12.0 (the published package, `node_modules/bullmq-kit-0-12/dist`) against the 0.13.0 code (`dist`, built before the version in `package.json` was raised, so `capacity-0.13.0.txt` names itself "0.12.0 from dist" in its header line), on the same machine, one run at a time, each on a fresh server from `scripts/with-redis.sh` (`redis:8-alpine`, Redis 8.12.0).
 
 - Machine: Apple M4 (10 cores, 16 GB), macOS 27.0.1, Docker Desktop 29.9.3; Node.js 24.22.1 on the host; BullMQ 6.7.7, ioredis 6.1.1.

@@ -86,12 +86,19 @@ export const LINE_DEFAULTS = {
    */
   PAUSE_PRUNE_BATCH: 1_000,
   /**
-   * How long a line's priority order (`~lp:`) outlives the line's own keys. An instance of 0.12 extends the
-   * line's keys and does not know the order key: in a rolling update, the order would otherwise expire
-   * under a line that only 0.12 instances keep alive, and the order rebuilt from the line would lose every
-   * priority. Any 0.13 script on the group (a `LineSweeper` pass, every 5 s by default) moves the order's
-   * expiry this far past the line's again. After a line expires by itself its order stays this much longer
-   * (about 75 bytes per entry); a line that empties is deleted with its order at once.
+   * Entries per `ZADD` when a line's priority order is built from the line (the first prioritized entry, or
+   * a rebuild after a 0.12 instance changed the line): a line of any length is built in a few commands.
+   */
+  ORDER_BUILD_BATCH: 500,
+  /**
+   * How long a line's priority order (`~lp:`) outlives the line's own keys. Only a line holding an entry of
+   * a priority above 0 has an order; a line whose entries all have priority 0 has none. An instance of 0.12
+   * extends the line's keys and does not know the order key: in a rolling update, the order would otherwise
+   * expire under a line that only 0.12 instances keep alive, and the order rebuilt from the line would lose
+   * every priority. Any 0.13 script on the group (a `LineSweeper` pass, every 5 s by default) moves the
+   * order's expiry this far past the line's again. An order whose line is gone (expired by itself, or
+   * emptied by a 0.12 instance) is deleted by the next 0.13 script on the group, or expires this much later
+   * (about 75 bytes per entry); a line that empties in a 0.13 script is deleted with its order at once.
    */
   ORDER_TTL_MARGIN_MS: 3_600_000,
 } as const;

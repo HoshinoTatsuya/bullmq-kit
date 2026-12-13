@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
 
 import { GroupConcurrency } from './group-concurrency';
+import { LINE_DEFAULTS } from './line-defaults.constant';
 import type { LineOptions } from './line-options.type';
 import { WAKE_OUTCOME } from './wake-outcome.constant';
 import type { WakeOutcome } from './wake-outcome.type';
@@ -291,6 +292,154 @@ describeRedis('GroupConcurrency parking: priorities inside a line [needs REDIS_T
     expect(woken).toHaveLength(30);
     // The first four started in priority order: the highest priority went first.
     expect(woken.slice(0, 4)).toEqual(['t-P29', 't-P28', 't-P27', 't-P26']);
+  });
+
+  const orderKey = () => `${prefix}~lp:g`;
+  const handOffOrder = async (slots: GroupConcurrency, count: number, first = 'X') => {
+    const ran: string[] = [];
+    let holder = first;
+    for (let turn = 0; turn < count; turn += 1) {
+      woken = [];
+      await slots.release('g', holder);
+      await slots.wakesSettled();
+      holder = (woken[0] as string).slice(2);
+      const taken = await slots.claim('g', holder, slot, { ticket: `t-${holder}`, safetyDelayMs: MINUTE });
+      expect(taken.outcome).toBe('acquired');
+      ran.push(holder);
+    }
+    return ran;
+  };
+
+  it('a line without a priority has no order key; the first prioritized entry builds it, and the order holds', async () => {
+    const slots = make();
+    await slots.claim('g', 'X', slot);
+    await park(slots, 'A', 0);
+    await park(slots, 'B', 0);
+    expect(await redis.exists(orderKey())).toBe(0);
+    await park(slots, 'C', 5);
+    // The order: A, B at 0, the sentinel, C at 5.
+    expect(await redis.zcard(orderKey())).toBe(4);
+    expect(await redis.pttl(orderKey())).toBeGreaterThanOrEqual(await redis.pttl(`${prefix}~l:g`));
+    // A newcomer of priority 0 stands ahead of C.
+    expect(await park(slots, 'D', 0)).toMatchObject({ outcome: 'limit', position: 2 });
+    expect(await handOffOrder(slots, 2)).toEqual(['A', 'B']);
+    expect(await redis.exists(orderKey())).toBe(1);
+    // D's admission left only C, of priority 5: the order stays while a priority above 0 is in the line.
+    expect(await handOffOrder(slots, 1, 'B')).toEqual(['D']);
+    expect(await redis.exists(orderKey())).toBe(1);
+    expect(await handOffOrder(slots, 1, 'D')).toEqual(['C']);
+    expect(await redis.exists(orderKey(), `${prefix}~l:g`)).toBe(0);
+  });
+
+  it('a claim that gives a parked entry a priority builds the order: the entry moves behind the priority-0 entries', async () => {
+    const slots = make();
+    await slots.claim('g', 'X', slot);
+    const a = await park(slots, 'A', 0);
+    await park(slots, 'B', 0);
+    await park(slots, 'E', 0);
+    expect(await redis.exists(orderKey())).toBe(0);
+    const moved = await slots.claim('g', 'A', slot, { ticket: 't-A', safetyDelayMs: MINUTE, priority: 3 });
+    expect(moved).toMatchObject({ outcome: 'limit', position: 2, seq: a.seq });
+    expect(await redis.exists(orderKey())).toBe(1);
+    expect(await handOffOrder(slots, 3)).toEqual(['B', 'E', 'A']);
+  });
+
+  it.each([
+    ['unparked', 'unpark'],
+    ['claimed again at priority 0', 'claim'],
+    ['moved to the line of another group', 'leave'],
+    ['expired', 'expiry'],
+  ] as const)(
+    'the order key is deleted when the last prioritized entry leaves the line (%s); the line hands off FIFO again',
+    async (_name, how) => {
+      const slots = make({ claimWindowMs: 1_000, promoteRetryMs: 1_000 });
+      await slots.claim('g', 'X', slot);
+      await park(slots, 'A', 0);
+      const c = await slots.claim(
+        'g',
+        'C',
+        slot,
+        // Only C may expire: a short safety delay; A and B keep theirs.
+        { ticket: 't-C', safetyDelayMs: how === 'expiry' ? 200 : MINUTE, priority: 5 },
+      );
+      await slots.park('g', 'C', {
+        seq: c.seq as number,
+        limit: 1,
+        safetyDelayMs: how === 'expiry' ? 200 : MINUTE,
+      });
+      // C's deadline is at most its safety delay and the claim window past this moment.
+      const parked = await redisNow();
+      await park(slots, 'B', 0);
+      expect(await redis.exists(orderKey())).toBe(1);
+      if (how === 'unpark') {
+        expect(await slots.unpark('g', 'C')).toBe(true);
+      } else if (how === 'claim') {
+        expect(
+          await slots.claim('g', 'C', slot, { ticket: 't-C', safetyDelayMs: MINUTE, priority: 0 }),
+        ).toMatchObject({ outcome: 'limit', position: 1 });
+      } else if (how === 'leave') {
+        expect(
+          (await slots.claim('h', 'C', { limit: 0, ttlMs: MINUTE }, { ticket: 't-C', safetyDelayMs: MINUTE }))
+            .outcome,
+        ).toBe('limit');
+      } else {
+        // C's deadline (entry + safety delay + claim window) passes by Redis time; the next script prunes it.
+        while ((await redisNow()) <= parked + 1_200) {
+          await sleep(20);
+        }
+        expect((await slots.line('g')).length).toBe(2);
+        await slots.sweepLines();
+      }
+      expect(await redis.exists(orderKey())).toBe(0);
+      expect(await handOffOrder(slots, how === 'claim' ? 3 : 2)).toEqual(
+        how === 'claim' ? ['A', 'C', 'B'] : ['A', 'B'],
+      );
+    },
+  );
+
+  it('with two prioritized entries the order stays when one of them leaves', async () => {
+    const slots = make();
+    await slots.claim('g', 'X', slot);
+    await park(slots, 'C', 5);
+    await park(slots, 'D', 2);
+    await park(slots, 'A', 0);
+    expect(await slots.unpark('g', 'C')).toBe(true);
+    expect(await redis.exists(orderKey())).toBe(1);
+    expect(await handOffOrder(slots, 2)).toEqual(['A', 'D']);
+    expect(await redis.exists(orderKey())).toBe(0);
+  });
+
+  it('a long FIFO line meeting its first priority is ordered whole: every entry, in batches', async () => {
+    const slots = make();
+    await slots.claim('g', 'X', slot);
+    const count = 2 * LINE_DEFAULTS.ORDER_BUILD_BATCH + 1;
+    for (let start = 0; start < count; start += 100) {
+      await Promise.all(
+        Array.from({ length: Math.min(100, count - start) }, (_, offset) =>
+          slots.claim('g', `F${start + offset}`, slot, {
+            ticket: `t-F${start + offset}`,
+            safetyDelayMs: MINUTE,
+          }),
+        ),
+      );
+    }
+    expect(await redis.exists(orderKey())).toBe(0);
+    expect(
+      await slots.claim('g', 'P', slot, { ticket: 't-P', safetyDelayMs: MINUTE, priority: 1 }),
+    ).toMatchObject({
+      outcome: 'limit',
+      position: count,
+    });
+    // Every entry of the line in the order, in the line's own order, then P (priority 1), then the sentinel.
+    const order = await redis.zrange(orderKey(), 0, -1);
+    const line = await redis.zrange(`${prefix}~l:g`, 0, -1);
+    expect(line).toHaveLength(count + 1);
+    expect(order.map((member) => member.slice(17))).toEqual([
+      ...line.filter((holder) => holder !== 'P'),
+      'P',
+      '',
+    ]);
+    expect(order[count + 1]).toBe('~seen');
   });
 
   it('a priority is checked before Redis: an integer from 0 to 2^21', async () => {

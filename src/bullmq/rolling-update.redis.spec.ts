@@ -219,6 +219,191 @@ describeRedis('a rolling update: 0.12.0 and 0.13 on one Redis [needs REDIS_TEST_
     }
   }, 60_000);
 
+  /** Both versions on one prefix, wakes recorded as `[version, ticket]`. */
+  const pair = () => {
+    const prefix = `gru-${randomUUID()}`;
+    const woken: Array<[string, string]> = [];
+    const line = (version: string) => ({
+      wake: async (ticket: string) => {
+        woken.push([version, ticket]);
+        return WAKE_OUTCOME.woken;
+      },
+      promoteRetryMs: MINUTE,
+      claimWindowMs: 5 * MINUTE,
+    });
+    const old = new GroupConcurrency012(redis, { prefix, line: line('0.12') });
+    const now = new GroupConcurrency(redis, { prefix, line: line('0.13') });
+    const slot = { limit: 1, ttlMs: MINUTE };
+    const entry = (holder: string, priority = 0) => ({
+      ticket: `t-${holder}`,
+      safetyDelayMs: MINUTE,
+      priority,
+    });
+    const park = async (version: '0.12' | '0.13', holder: string, priority = 0) => {
+      if (version === '0.12') {
+        const { seq } = await old.claim('g', holder, slot, entry(holder));
+        await old.park('g', holder, { seq: seq as number, limit: 1, safetyDelayMs: MINUTE });
+      } else {
+        const { seq } = await now.claim('g', holder, slot, entry(holder, priority));
+        await now.park('g', holder, { seq: seq as number, limit: 1, safetyDelayMs: MINUTE });
+      }
+    };
+    /** `by` releases `holder`; the woken job is admitted by `admit` (the other version by default). */
+    const handOff = async (
+      by: '0.12' | '0.13',
+      holder: string,
+      admit: '0.12' | '0.13' = by === '0.12' ? '0.13' : '0.12',
+    ): Promise<string> => {
+      woken.length = 0;
+      await (by === '0.12' ? old : now).release('g', holder);
+      await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+      const next = (woken[0]?.[1] ?? '').slice(2);
+      const taken = await (admit === '0.12' ? old : now).claim('g', next, slot, entry(next));
+      expect(taken.outcome).toBe('acquired');
+      return next;
+    };
+    const orderKey = `${prefix}~lp:g`;
+    const settled = () => Promise.all([old.wakesSettled(), now.wakesSettled()]);
+    return { prefix, old, now, slot, park, handOff, orderKey, settled };
+  };
+
+  it('a line without priorities, shared by both versions, never has an order key and hands off in the order of entry', async () => {
+    const { old, now, slot, park, handOff, orderKey, settled } = pair();
+    try {
+      expect((await now.claim('g', 'X', slot)).outcome).toBe('acquired');
+      const keys: number[] = [];
+      for (const [version, holder] of [
+        ['0.12', 'A'],
+        ['0.13', 'B'],
+        ['0.12', 'C'],
+        ['0.13', 'D'],
+      ] as const) {
+        await park(version, holder);
+        keys.push(await redis.exists(orderKey));
+      }
+      const ran: string[] = [];
+      let holder = 'X';
+      for (const by of ['0.12', '0.13', '0.12', '0.13'] as const) {
+        holder = await handOff(by, holder);
+        ran.push(holder);
+        keys.push(await redis.exists(orderKey));
+      }
+      expect(ran).toEqual(['A', 'B', 'C', 'D']);
+      expect(keys).toEqual(keys.map(() => 0));
+      await old.release('g', holder);
+    } finally {
+      await settled();
+    }
+  }, 60_000);
+
+  it.each([
+    ['0.12 parks first', true],
+    ['0.13 parks first', false],
+  ] as const)(
+    'a line with an order (%s): 0.12 entries stand at priority 0, and 0.13 deletes the order once 0.12 removed the last prioritized entry',
+    async (_name, oldFirst) => {
+      const { old, now, slot, park, handOff, orderKey, settled } = pair();
+      try {
+        expect((await now.claim('g', 'X', slot)).outcome).toBe('acquired');
+        if (oldFirst) {
+          await park('0.12', 'O1');
+          expect(await redis.exists(orderKey)).toBe(0);
+          // The first prioritized entry builds the order over the entry 0.12 made.
+          await park('0.13', 'P', 5);
+        } else {
+          await park('0.13', 'P', 5);
+          await park('0.12', 'O1');
+        }
+        await park('0.12', 'O2');
+        expect(await redis.exists(orderKey)).toBe(1);
+        // 0.13 hands off by priority: both entries of 0.12 (priority 0) go before P. (0.12 would refuse O1
+        // when P is older: it admits by the line's FIFO order, the documented window of two orders.)
+        expect(await handOff('0.13', 'X', '0.13')).toBe('O1');
+        // The last prioritized entry leaves through 0.12, which does not know the order.
+        expect(await old.unpark('g', 'P')).toBe(true);
+        expect(await redis.exists(orderKey)).toBe(1);
+        // The next 0.13 script that syncs the order finds the line changed, rebuilds, and finds no priority.
+        await now.sweepLines();
+        expect(await redis.exists(orderKey)).toBe(0);
+        expect(await handOff('0.13', 'O1', '0.13')).toBe('O2');
+        await old.release('g', 'O2');
+      } finally {
+        await settled();
+      }
+    },
+    60_000,
+  );
+
+  it('an entry 0.12 moved to another holder in a line with an order is found by the hand-off and woken in its place', async () => {
+    const { old, orderKey, settled, prefix } = pair();
+    const two = { limit: 2, ttlMs: MINUTE };
+    const woken: string[] = [];
+    const watch = new GroupConcurrency(redis, {
+      prefix,
+      line: {
+        wake: async (ticket: string) => {
+          woken.push(ticket);
+          return WAKE_OUTCOME.woken;
+        },
+        promoteRetryMs: MINUTE,
+        claimWindowMs: 5 * MINUTE,
+      },
+    });
+    try {
+      for (const holder of ['X1', 'X2']) {
+        expect((await watch.claim('g', holder, two)).outcome).toBe('acquired');
+      }
+      const enter = async (holder: string, priority: number) => {
+        const { seq } = await watch.claim('g', holder, two, {
+          ticket: `t-${holder}`,
+          safetyDelayMs: MINUTE,
+          priority,
+        });
+        await watch.park('g', holder, { seq: seq as number, limit: 2, safetyDelayMs: MINUTE });
+      };
+      await enter('A', 0);
+      await enter('B', 0);
+      await enter('P', 5);
+      expect(await redis.exists(orderKey)).toBe(1);
+      // A's job comes back to a 0.12 worker under another holder: 0.12 moves the entry, keeping its place.
+      expect((await old.claim('g', 'A2', two, { ticket: 't-A', safetyDelayMs: MINUTE })).outcome).toBe(
+        'limit',
+      );
+      expect(await redis.zrange(`${prefix}~l:g`, 0, -1)).toEqual(['A2', 'B', 'P']);
+      // The first hand-off meets A's old member, skips it and wakes B; it rebuilds the order from the line.
+      await watch.release('g', 'X1');
+      await watch.wakesSettled();
+      expect(woken).toEqual(['t-B']);
+      // The next free slot goes to the moved entry (priority 0, the oldest), not to P (priority 5).
+      await watch.release('g', 'X2');
+      await watch.wakesSettled();
+      expect(woken).toEqual(['t-B', 't-A']);
+    } finally {
+      await watch.wakesSettled();
+      await settled();
+    }
+  }, 60_000);
+
+  it('0.12 empties a line that has an order: the next 0.13 script deletes the order left behind', async () => {
+    const { prefix, old, now, slot, park, orderKey, settled } = pair();
+    try {
+      expect((await now.claim('g', 'X', slot)).outcome).toBe('acquired');
+      await park('0.13', 'P', 5);
+      expect(await old.unpark('g', 'P')).toBe(true);
+      expect(await redis.exists(`${prefix}~l:g`)).toBe(0);
+      expect(await redis.exists(orderKey)).toBe(1);
+      // Any line script of 0.13 on the group: here a take of the holder that already holds.
+      expect((await now.claim('g', 'X', slot)).outcome).toBe('held');
+      expect(await redis.exists(orderKey)).toBe(0);
+      await park('0.13', 'A');
+      await park('0.12', 'B');
+      expect(await redis.exists(orderKey)).toBe(0);
+      expect(await redis.zrange(`${prefix}~l:g`, 0, -1)).toEqual(['A', 'B']);
+    } finally {
+      await settled();
+    }
+  }, 60_000);
+
   it.each([
     ['0.12', '0.13'],
     ['0.13', '0.12'],
