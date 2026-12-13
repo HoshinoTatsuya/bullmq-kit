@@ -39,7 +39,10 @@ import { PRELUDE } from './scripts.constant';
  *   its two members behind: the hand-off removes such a member when it meets it, every script removes
  *   them from the head of the order (`trim`), and until then they only make a place counted from the order
  *   smaller (an entry may be admitted a few places early, as 0.12 admits in FIFO order anyway) — never
- *   larger, so a woken entry is never refused for them. An order left without its line (a 0.12 instance
+ *   larger (a place is clamped at 0 only as a whole), so a woken entry is never refused for them. Nor do they
+ *   leave a free slot to the next sweep: the hand-off drops them without spending its budget and, having
+ *   dropped any, walks the entries of priority 0 again. They can make a prioritized entry be woken ahead of
+ *   an entry of priority 0 they hid: the order, never the limit. An order left without its line (a 0.12 instance
  *   emptied the line, or the line expired before the order's margin) is deleted by the next script on the
  *   group.
  *
@@ -157,9 +160,14 @@ local function ordering()
   function o.holderAt(g, key)
     return redis.call('ZRANGEBYSCORE', g.l, key, key, 'LIMIT', 0, 1)[1]
   end
-  -- The entries of priority 0: the line minus the order's priority members.
+  -- The entries of priority 0: the line minus the order's priority members. Members a 0.12 instance left
+  -- behind make it smaller than the truth, below 0 too: \`rank\` and \`place\` add the members ahead
+  -- (which those members make larger) before they clamp, so their sum stays at most the true place.
+  function o.zerosRaw(g)
+    return redis.call('ZCARD', g.l) - redis.call('ZCOUNT', g.lp, 1, MAXP)
+  end
   function o.zeros(g)
-    return math.max(0, redis.call('ZCARD', g.l) - redis.call('ZCOUNT', g.lp, 1, MAXP))
+    return math.max(0, o.zerosRaw(g))
   end
   -- An entry's place in the hand-off order (0-based), nil if the holder has no entry: a prioritized entry
   -- stands behind every entry of priority 0 and the prioritized entries ahead of it in the order; an entry
@@ -171,17 +179,17 @@ local function ordering()
     end
     local key = o.key(seq)
     if redis.call('ZSCORE', g.lp, key) then
-      return o.zeros(g) + redis.call('ZRANK', g.lp, key)
+      return math.max(0, o.zerosRaw(g) + redis.call('ZRANK', g.lp, key))
     end
     return math.max(0, redis.call('ZRANK', g.l, holder) - redis.call('ZCOUNT', g.lp, '(' .. MAXP, '(' .. seq))
   end
   -- A newcomer's place: behind every entry of its priority or a higher one (priority 0 is the highest).
   function o.place(g, priority)
-    local zeros = o.zeros(g)
+    local zeros = o.zerosRaw(g)
     if priority > 0 then
-      return zeros + redis.call('ZCOUNT', g.lp, 1, priority)
+      return math.max(0, zeros + redis.call('ZCOUNT', g.lp, 1, priority))
     end
-    return zeros
+    return math.max(0, zeros)
   end
   -- The entry of the line at a position: holder, sequence.
   local function at(g, position)
@@ -268,9 +276,10 @@ local function ordering()
   end
   -- Members a 0.12 instance left behind (it removed their entry) are removed from the head of the order:
   -- the next one to hand off is always a live entry or none, and an order whose last prioritized entry 0.12
-  -- removed disappears. At most a few per script; the hand-off removes the ones it meets further on.
+  -- removed disappears. Up to \`ORDER_LEFTOVERS_PER_SCRIPT\` per script (two commands when the head is
+  -- clean); the hand-off removes the ones it meets further on.
   function o.trim(g)
-    for _ = 1, 4 do
+    for _ = 1, ${LINE_DEFAULTS.ORDER_LEFTOVERS_PER_SCRIPT} do
       local head = redis.call('ZRANGE', g.lp, 0, 0)[1]
       if not head or string.sub(head, 1, 1) == '#' then
         g.ordered = head ~= nil
@@ -440,68 +449,93 @@ local function handOff(g, limit, retryMs, windowMs)
   end
   local o = ordering()
   local budget = 4 * free
+  local leftovers = ${LINE_DEFAULTS.ORDER_LEFTOVERS_PER_SCRIPT}
+  local seen = {}
   -- The entries of priority 0, by sequence: as many as the line holds beyond the order's priority members,
   -- read a window at a time (as without an order). A window whose sequences hold no \`#\` member is all of
   -- priority 0; otherwise every entry is checked against the order, and past a window of prioritized
-  -- entries only, a search jumps to the next entry of priority 0 instead of reading the run.
-  local zeros = length - redis.call('ZCOUNT', g.lp, 1, MAXP)
-  local position = 0
-  while live < free and budget > 0 and zeros > 0 do
-    local items = redis.call('ZRANGE', g.l, position, position + free - live - 1, 'WITHSCORES')
-    if #items == 0 then
-      break
-    end
-    local mixed = redis.call('ZCOUNT', g.lp, items[2], items[#items]) > 0
-    local advanced, met = 0, false
-    for i = 1, #items, 2 do
-      if mixed and redis.call('ZSCORE', g.lp, o.key(items[i + 1])) then
-        advanced = advanced + 1
-      else
-        met = true
-        budget = budget - 1
-        zeros = zeros - 1
-        if visit(items[i], items[i + 1]) then
-          advanced = advanced + 1
-        end
-      end
-    end
-    position = position + advanced
-    if not met and zeros > 0 then
-      local found = o.zeroFrom(g, position)
-      if not found then
+  -- entries only, a search jumps to the next entry of priority 0 instead of reading the run. An entry
+  -- visited by an earlier walk is passed over (the walk repeats after the order dropped leftovers).
+  local function zeroWalk()
+    local zeros = length - redis.call('ZCOUNT', g.lp, 1, MAXP)
+    local position = 0
+    while live < free and budget > 0 and zeros > 0 do
+      local items = redis.call('ZRANGE', g.l, position, position + free - live - 1, 'WITHSCORES')
+      if #items == 0 then
         break
       end
-      position = found
+      local mixed = redis.call('ZCOUNT', g.lp, items[2], items[#items]) > 0
+      local advanced, met = 0, false
+      for i = 1, #items, 2 do
+        if mixed and redis.call('ZSCORE', g.lp, o.key(items[i + 1])) then
+          advanced = advanced + 1
+        else
+          met = true
+          zeros = zeros - 1
+          if seen[items[i]] then
+            advanced = advanced + 1
+          else
+            budget = budget - 1
+            seen[items[i]] = true
+            if visit(items[i], items[i + 1]) then
+              advanced = advanced + 1
+            end
+          end
+        end
+      end
+      position = position + advanced
+      if not met and zeros > 0 then
+        local found = o.zeroFrom(g, position)
+        if not found then
+          break
+        end
+        position = found
+      end
     end
   end
-  -- Then the order: by priority, FIFO within one.
+  zeroWalk()
+  -- Then the order: by priority, FIFO within one. Members a 0.12 instance left behind are dropped on the
+  -- way without spending the budget (up to \`ORDER_LEFTOVERS_PER_SCRIPT\` of them): they hid entries of
+  -- priority 0 from the count above, so after dropping any the walk of those entries runs again — a free
+  -- slot is never left to the next sweep because of them.
   local start = 0
+  local stale = 0
   while live < free and budget > 0 do
     local items = redis.call('ZRANGE', g.lp, start, start + free - live - 1)
     if #items == 0 then
       break
     end
-    local dropped, ended = 0, false
+    local skipped, ended = 0, false
     for _, key in ipairs(items) do
       if string.sub(key, 1, 1) == '#' then
         -- The sequence members sort after every priority: the order ends here.
         ended = true
         break
       end
-      budget = budget - 1
       local member = o.holderAt(g, key)
       if not member then
+        if stale >= leftovers then
+          ended = true
+          break
+        end
         -- Its entry was removed by a 0.12 instance: the members go, the next entry takes the place.
         redis.call('ZREM', g.lp, key, '#' .. key)
-        dropped = dropped + 1
-      elseif not visit(member, asScore(tonumber(key))) then
-        dropped = dropped + 1
+        stale = stale + 1
+        skipped = skipped + 1
+      else
+        budget = budget - 1
+        if not visit(member, asScore(tonumber(key))) then
+          skipped = skipped + 1
+        end
       end
     end
     if ended then
       break
     end
-    start = start + #items - dropped
+    start = start + #items - skipped
+  end
+  if stale > 0 and live < free and budget > 0 then
+    zeroWalk()
   end
   return woke
 end

@@ -514,6 +514,164 @@ describeRedis('a rolling update: 0.12.0 and 0.13 on one Redis [needs REDIS_TEST_
     }
   }, 60_000);
 
+  const leftoverLine = (woken: string[]) => ({
+    wake: async (ticket: string) => {
+      woken.push(ticket);
+      return WAKE_OUTCOME.woken;
+    },
+    promoteRetryMs: 10 * MINUTE,
+    claimWindowMs: 10 * MINUTE,
+  });
+
+  it.each([
+    [6, 1, false],
+    [6, 2, false],
+    [8, 1, true],
+  ])(
+    'members of %i prioritized entries 0.12 removed hide %i entries of priority 0 (a live priority-7 entry too: %s): a release wakes the oldest one at once',
+    async (removed, zeros, withLive) => {
+      const prefix = `gru-${randomUUID()}`;
+      const woken: string[] = [];
+      const old = new GroupConcurrency012(redis, { prefix, line: leftoverLine(woken) });
+      const now = new GroupConcurrency(redis, { prefix, line: leftoverLine(woken) });
+      const one = { limit: 1, ttlMs: 30 * MINUTE };
+      const enter = async (holder: string, priority: number) => {
+        const { seq } = await now.claim('g', holder, one, {
+          ticket: `t-${holder}`,
+          safetyDelayMs: 30 * MINUTE,
+          priority,
+        });
+        await now.park('g', holder, { seq: seq as number, limit: 1, safetyDelayMs: 30 * MINUTE });
+      };
+      try {
+        expect((await now.claim('g', 'X', one)).outcome).toBe('acquired');
+        for (let i = 0; i < removed; i += 1) {
+          await enter(`P${i}`, 5);
+        }
+        if (withLive) {
+          await enter('Q', 7);
+        }
+        for (let i = 0; i < zeros; i += 1) {
+          await enter(`Z${i}`, 0);
+        }
+        // The jobs of P0.. are gone and a 0.12 instance removes their entries: their members stay behind.
+        for (let i = 0; i < removed; i += 1) {
+          expect(await old.unpark('g', `P${i}`)).toBe(true);
+        }
+        expect(await redis.zcount(`${prefix}~lp:g`, 1, LINE_DEFAULTS.MAX_PRIORITY)).toBe(
+          removed + (withLive ? 1 : 0),
+        );
+        await now.release('g', 'X');
+        await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+        // Without a sweep: the slot goes to the oldest entry of priority 0 in the same script.
+        expect(woken).toEqual(['t-Z0']);
+        expect(await now.line('g')).toMatchObject({ free: 1, inTransit: 1 });
+      } finally {
+        await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+      }
+    },
+    60_000,
+  );
+
+  it('members 0.12 left behind a live head of the order (out of reach of the head trim) still let an entry of priority 0 have a free slot', async () => {
+    const prefix = `gru-${randomUUID()}`;
+    const woken: string[] = [];
+    const old = new GroupConcurrency012(redis, { prefix, line: leftoverLine(woken) });
+    const now = new GroupConcurrency(redis, { prefix, line: leftoverLine(woken) });
+    const two = { limit: 2, ttlMs: 30 * MINUTE };
+    const enter = async (holder: string, priority: number) => {
+      const { seq } = await now.claim('g', holder, two, {
+        ticket: `t-${holder}`,
+        safetyDelayMs: 30 * MINUTE,
+        priority,
+      });
+      await now.park('g', holder, { seq: seq as number, limit: 2, safetyDelayMs: 30 * MINUTE });
+    };
+    try {
+      for (const holder of ['X1', 'X2']) {
+        expect((await now.claim('g', holder, two)).outcome).toBe('acquired');
+      }
+      await enter('L', 1);
+      for (let i = 0; i < 10; i += 1) {
+        await enter(`P${i}`, 2);
+      }
+      await enter('Z', 0);
+      for (let i = 0; i < 10; i += 1) {
+        expect(await old.unpark('g', `P${i}`)).toBe(true);
+      }
+      await now.release('g', 'X1');
+      await now.wakesSettled();
+      expect(woken).toHaveLength(1);
+      // The second slot: the walk of the order passes L (woken) and drops the ten leftovers (more than the walk's budget of
+      // 4 per free slot, which they do not spend), which hid Z
+      // from the count of entries of priority 0, and the walk of those entries runs again and finds it.
+      await now.release('g', 'X2');
+      await now.wakesSettled();
+      expect(woken).toHaveLength(2);
+      expect([...woken].sort()).toEqual(['t-L', 't-Z']);
+      expect(await now.line('g')).toMatchObject({ length: 2, free: 2, inTransit: 2 });
+      expect(await redis.zcard(`${prefix}~lp:g`)).toBe(2);
+    } finally {
+      await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+    }
+  }, 60_000);
+
+  it.each([
+    ['six leftovers at the head of the order', 7, false],
+    ['three leftovers behind a live woken head', 5, true],
+  ])(
+    'a woken prioritized entry is admitted: %s never count it past its place',
+    async (_label, limit, withLive) => {
+      const prefix = `gru-${randomUUID()}`;
+      const woken: string[] = [];
+      const old = new GroupConcurrency012(redis, { prefix, line: leftoverLine(woken) });
+      const now = new GroupConcurrency(redis, { prefix, line: leftoverLine(woken) });
+      const slot = { limit, ttlMs: 30 * MINUTE };
+      const removed = withLive ? 3 : 6;
+      const enter = async (holder: string, priority: number) => {
+        const { seq } = await now.claim('g', holder, slot, {
+          ticket: `t-${holder}`,
+          safetyDelayMs: 30 * MINUTE,
+          priority,
+        });
+        await now.park('g', holder, { seq: seq as number, limit, safetyDelayMs: 30 * MINUTE });
+      };
+      try {
+        for (let i = 0; i < limit; i += 1) {
+          expect((await now.claim('g', `X${i}`, slot)).outcome).toBe('acquired');
+        }
+        if (withLive) {
+          await enter('L', 1);
+        }
+        for (let i = 0; i < removed; i += 1) {
+          await enter(`S${i}`, 2);
+        }
+        await enter('E', 3);
+        for (let i = 0; i < limit; i += 1) {
+          await now.release('g', `X${i}`);
+        }
+        await now.wakesSettled();
+        expect(woken).toHaveLength(removed + 1 + (withLive ? 1 : 0));
+        // 0.12 admits the woken S0.. in FIFO order: their entries leave the line, their members stay.
+        for (let i = 0; i < removed; i += 1) {
+          const taken = await old.claim('g', `S${i}`, slot, {
+            ticket: `t-S${i}`,
+            safetyDelayMs: 30 * MINUTE,
+          });
+          expect(taken.outcome).toBe('acquired');
+        }
+        expect(await redis.zcount(`${prefix}~lp:g`, 1, LINE_DEFAULTS.MAX_PRIORITY)).toBe(
+          removed + 1 + (withLive ? 1 : 0),
+        );
+        const e = await now.claim('g', 'E', slot, { ticket: 't-E', safetyDelayMs: 30 * MINUTE, priority: 3 });
+        expect(e.outcome).toBe('acquired');
+      } finally {
+        await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+      }
+    },
+    60_000,
+  );
+
   it('0.12 empties a line that has an order: the next 0.13 script deletes the order left behind', async () => {
     const { prefix, old, now, slot, park, orderKey, settled } = pair();
     try {

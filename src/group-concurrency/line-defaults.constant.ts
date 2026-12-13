@@ -97,6 +97,12 @@ export const LINE_DEFAULTS = {
    * at once.
    */
   ORDER_TTL_MARGIN_MS: 3_600_000,
+  /**
+   * Members of the priority order whose entry a 0.12 instance removed (a rolling update), dropped by one
+   * script at most: from the head of the order before it counts places, and on the hand-off's walk of the
+   * order. Two or three commands each, only while such members exist; a line without them pays nothing.
+   */
+  ORDER_LEFTOVERS_PER_SCRIPT: 256,
 } as const;
 
 deepFreeze(LINE_DEFAULTS);
