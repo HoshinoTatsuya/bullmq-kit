@@ -4,9 +4,9 @@ import { LINE_PRELUDE } from './line-prelude.constant';
  * Parking scripts: a per-group line of jobs that hit the limit (FIFO within a priority), next to the
  * group's holders. Layout of KEYS and the shared functions: `LINE_PRELUDE` (five prefix keys, then five
  * per group). A line without an entry of a priority above 0 has no order key and runs the commands of
- * 0.12 (plus one read of the group's pause where a pause decides something, only while some group of
- * the prefix is paused). A
- * woken entry is returned as four flat items `holder, ticket, sequence, stamp`; the client
+ * 0.12 (plus one read of the group's pause where a pause decides something, only while the prefix has a
+ * pause record: a group is paused, or a timed pause has ended and the pause bookkeeping has not removed
+ * it yet). A woken entry is returned as four flat items `holder, ticket, sequence, stamp`; the client
  * wakes it (for BullMQ: promotes the delayed job, or only checks it once a wake has been confirmed) and
  * answers with `transit` (on its way), `unpark` (gone) or `unstamp` (this process cannot wake it), each
  * guarded by the sequence or the stamp the script returned.
@@ -51,7 +51,7 @@ prune(g.h)
 if lined then
   pruneLine(g)
   if g.ordered then
-    ordering().sync(g)
+    ordering().trim(g)
   end
   redis.call('HSET', g.lm, '__limit', limit)
   if ticket ~= '' then
@@ -65,8 +65,8 @@ if lined then
         if older and tonumber(older) < tonumber(own) then
           redis.call('ZADD', g.l, older, holder)
           if g.ordered then
-            redis.call('ZREM', g.lp, ordering().member(own, holder))
-            redis.call('ZADD', g.lp, priority, ordering().member(older, holder))
+            -- The holder's own sequence is gone; its priority is set at the older one below.
+            ordering().drop(g, own)
           end
         end
       else
@@ -79,15 +79,6 @@ if lined then
         redis.call('ZREM', g.ld, was)
         redis.call('HDEL', g.lm, 't:' .. was, 'w:' .. was)
         redis.call('ZADD', g.l, score, holder)
-        if g.ordered then
-          if old then
-            redis.call('ZREM', g.lp, ordering().member(old, was))
-          end
-          redis.call('ZADD', g.lp, priority, ordering().member(score, holder))
-          if not old then
-            ordering().seen(g)
-          end
-        end
         if deadline then
           redis.call('ZADD', g.ld, deadline, holder)
         end
@@ -98,16 +89,13 @@ if lined then
       end
     end
     -- The job's priority now (it may have changed while it waited): its entry moves to it, keeping its
-    -- sequence. A FIFO line with an entry of priority 0 has nothing to move; the first priority above 0
-    -- starts the order.
+    -- sequence (the order names entries by sequence, so an entry that moved to another holder above keeps
+    -- its members). A FIFO line with an entry of priority 0 has nothing to move; the first priority above 0
+    -- starts the order with one ZADD.
     if g.ordered or priority > 0 then
       local mine = redis.call('ZSCORE', g.l, holder)
       if mine then
-        if not g.ordered then
-          ordering().fill(g, {})
-        end
-        redis.call('ZADD', g.lp, priority, ordering().member(mine, holder))
-        g.reordered = true
+        ordering().set(g, mine, priority)
       end
     end
   end
@@ -133,7 +121,7 @@ else
   end
   if not rank then
     if ticket ~= '' and g.ordered then
-      rank = redis.call('ZCOUNT', g.lp, '-inf', priority)
+      rank = ordering().place(g, priority)
     else
       -- Every entry of a FIFO line has priority 0: a newcomer of any priority stands behind them all.
       rank = redis.call('ZCARD', g.l)
@@ -173,14 +161,10 @@ else
       else
         seq = asScore(nextSeq(g))
         redis.call('ZADD', g.l, seq, holder)
-        if g.ordered then
-          redis.call('ZADD', g.lp, priority, ordering().member(seq, holder))
-          ordering().seen(g)
-        elseif priority > 0 then
-          -- The first entry of a priority above 0: the order starts from the line (this entry at 0), then
-          -- the entry takes its priority.
-          ordering().fill(g, {})
-          redis.call('ZADD', g.lp, priority, ordering().member(seq, holder))
+        if priority > 0 then
+          -- Into the order (the first entry of a priority above 0 creates it: one ZADD, whatever the line's
+          -- length); an entry of priority 0 is only in the line.
+          ordering().set(g, seq, priority)
         end
       end
       if enter then
@@ -227,7 +211,7 @@ if g.lined then
   prune(g.h)
   pruneLine(g)
   if g.ordered then
-    ordering().sync(g)
+    ordering().trim(g)
   end
   local score = redis.call('ZSCORE', g.l, holder)
   local entered = nil
@@ -263,7 +247,7 @@ if g.lined then
   prune(g.h)
   pruneLine(g)
   if g.ordered then
-    ordering().sync(g)
+    ordering().trim(g)
   end
   local score = redis.call('ZSCORE', g.l, holder)
   if score and (ARGV[2] == '' or tonumber(score) == tonumber(ARGV[2])) then
@@ -296,7 +280,7 @@ if g.lined then
   prune(g.h)
   pruneLine(g)
   if g.ordered then
-    ordering().sync(g)
+    ordering().trim(g)
   end
   for i = 5, #ARGV, 2 do
     local score = redis.call('ZSCORE', g.l, ARGV[i])
@@ -324,14 +308,33 @@ if g.lined then
         probe[#probe + 1] = items[j + 1]
       end
     elseif want > 0 and skip < length then
-      -- Behind the entitled ones in the hand-off order (the sentinel and stale members are skipped).
-      for _, item in ipairs(redis.call('ZRANGE', g.lp, skip, skip + want - 1)) do
-        local member = string.sub(item, 18)
-        local seq = item ~= SEEN and redis.call('ZSCORE', g.l, member)
-        if seq and tonumber(seq) == tonumber(string.sub(item, 1, 17)) then
-          probe[#probe + 1] = member
-          probe[#probe + 1] = redis.call('HGET', g.lm, 't:' .. member) or ''
-          probe[#probe + 1] = seq
+      -- Behind the entitled ones in the hand-off order: the entries of priority 0 from place \`skip\` among
+      -- them (found by a binary search, not walked), then the order (members of removed entries skipped).
+      local o = ordering()
+      local zeros = o.zeros(g)
+      local found, member, seq = nil, nil, nil
+      if skip < zeros then
+        found, member, seq = o.zeroAt(g, skip)
+      end
+      while found and #probe < 3 * want do
+        probe[#probe + 1] = member
+        probe[#probe + 1] = redis.call('HGET', g.lm, 't:' .. member) or ''
+        probe[#probe + 1] = seq
+        found, member, seq = o.zeroFrom(g, found + 1)
+      end
+      local rest = want - #probe / 3
+      if rest > 0 then
+        local offset = math.max(0, skip - zeros)
+        for _, key in ipairs(redis.call('ZRANGE', g.lp, offset, offset + rest - 1)) do
+          if string.sub(key, 1, 1) == '#' then
+            break
+          end
+          member = o.holderAt(g, key)
+          if member then
+            probe[#probe + 1] = member
+            probe[#probe + 1] = redis.call('HGET', g.lm, 't:' .. member) or ''
+            probe[#probe + 1] = asScore(tonumber(key))
+          end
         end
       end
     end
@@ -353,7 +356,7 @@ if g.lined then
   prune(g.h)
   pruneLine(g)
   if g.ordered then
-    ordering().sync(g)
+    ordering().trim(g)
   end
   local member = memberOf(g, ARGV[1])
   if member then
@@ -464,7 +467,7 @@ if lined then
   prune(g.h)
   pruneLine(g)
   if g.ordered then
-    ordering().sync(g)
+    ordering().trim(g)
   end
   local limit = redis.call('HGET', g.lm, '__limit')
   if limit then
@@ -508,7 +511,7 @@ if was ~= 0 then
     prune(g.h)
     pruneLine(g)
     if g.ordered then
-      ordering().sync(g)
+      ordering().trim(g)
     end
     local limit = redis.call('HGET', g.lm, '__limit')
     if limit then
@@ -597,7 +600,7 @@ for i = 3, #ARGV do
   if lined then
     pruneLine(g)
     if g.ordered then
-      ordering().sync(g)
+      ordering().trim(g)
     end
     local limit = redis.call('HGET', g.lm, '__limit')
     if limit then

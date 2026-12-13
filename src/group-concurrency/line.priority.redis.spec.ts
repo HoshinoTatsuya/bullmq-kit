@@ -240,6 +240,122 @@ describeRedis('GroupConcurrency parking: priorities inside a line [needs REDIS_T
     expect(Math.max(...unseenAtLiveCheck)).toBe(0);
   });
 
+  it('the look-ahead behind the entitled entries counts the entries of priority 0 behind prioritized runs exactly', async () => {
+    const checked: string[] = [];
+    const slots = make({
+      wake: async (ticket, { confirmed }): Promise<WakeOutcome> => {
+        if (confirmed) {
+          checked.push(ticket);
+        } else {
+          woken.push(ticket);
+        }
+        return gone.has(ticket) ? WAKE_OUTCOME.gone : WAKE_OUTCOME.woken;
+      },
+    });
+    await slots.claim('g', 'X', slot);
+    // By entry: G (0, gone), a run of 30 at priority 5, A (0), a run of 30 at 5, B (0), C (0), D (0).
+    await park(slots, 'G', 0);
+    gone.add('t-G');
+    for (let index = 0; index < 30; index += 1) {
+      await park(slots, `R${index}`, 5);
+    }
+    await park(slots, 'A', 0);
+    for (let index = 30; index < 60; index += 1) {
+      await park(slots, `R${index}`, 5);
+    }
+    for (const holder of ['B', 'C', 'D']) {
+      await park(slots, holder, 0);
+    }
+    await slots.release('g', 'X');
+    await slots.wakesSettled();
+    // G is woken and gone; its removal entitles A (the next of priority 0), and the look-ahead (two entries
+    // per gone one) checks the two behind A in the hand-off order: B and C, not A itself, not D.
+    expect(woken).toEqual(['t-G', 't-A']);
+    expect(checked).toEqual(['t-B', 't-C']);
+  });
+
+  it('a job with two entries in a line with an order keeps the earlier place; the later entry leaves the order too', async () => {
+    const slots = make();
+    await slots.claim('g', 'X', slot);
+    const first = await slots.claim('g', 'H1', slot, { ticket: 't-1', safetyDelayMs: MINUTE, priority: 0 });
+    await slots.claim('g', 'H2', slot, { ticket: 't-2', safetyDelayMs: MINUTE, priority: 4 });
+    expect(await redis.exists(orderKey())).toBe(1);
+    // The job of t-1 comes back under H2, which holds an entry of its own (t-2's): H2 keeps the earlier
+    // place, at the job's priority now (0), and no member of its later entry stays in the order.
+    expect(
+      await slots.claim('g', 'H2', slot, { ticket: 't-1', safetyDelayMs: MINUTE, priority: 0 }),
+    ).toMatchObject({ outcome: 'limit', position: 0, seq: first.seq });
+    expect(await redis.zrange(`${prefix}~l:g`, 0, -1)).toEqual(['H2']);
+    expect(await redis.exists(orderKey())).toBe(0);
+  });
+
+  it.each([
+    ['of priority 0, behind a prioritized one', 0],
+    ['of a priority above 0', 9],
+  ] as const)(
+    'more expired entries than one prune batch ahead of live ones %s: the hand-off removes the rest and wakes the first live one',
+    async (_name, priority) => {
+      const slots = make();
+      await slots.claim('g', 'X', slot);
+      if (priority === 0) {
+        await park(slots, 'Q', 9);
+        // A sequence is the entry time in µs (at least): 10 ms leave room for the expired entries between Q and L.
+        await sleep(10);
+      }
+      const l = await park(slots, 'L', priority);
+      await park(slots, 'M', priority);
+      // PRUNE_BATCH + 3 entries of the same priority that expired unattended, ahead of L: the script's prune
+      // removes one batch, the hand-off meets the rest.
+      const past = Date.now() - MINUTE;
+      const pipeline = redis.pipeline();
+      for (let index = 0; index < LINE_DEFAULTS.PRUNE_BATCH + 3; index += 1) {
+        const member = `dead${index}`;
+        const seq = (l.seq as number) - 2_000 + index;
+        pipeline.zadd(`${prefix}~l:g`, seq, member);
+        pipeline.zadd(`${prefix}~ld:g`, past, member);
+        pipeline.hset(`${prefix}~lm:g`, `t:${member}`, `t-${member}`, `k:t-${member}`, member);
+        if (priority > 0) {
+          const key = String(seq).padStart(17, '0');
+          pipeline.zadd(orderKey(), priority, key, seq, `#${key}`);
+        }
+      }
+      await pipeline.exec();
+      if (priority === 0) {
+        // Fixture control: the expired entries stand between Q and L in the line.
+        expect((await redis.zrange(`${prefix}~l:g`, 0, 1))[0]).toBe('Q');
+      }
+      await slots.release('g', 'X');
+      await slots.wakesSettled();
+      expect(woken).toEqual(['t-L']);
+      expect(await redis.zrange(`${prefix}~l:g`, 0, -1)).toEqual(
+        priority === 0 ? ['Q', 'L', 'M'] : ['L', 'M'],
+      );
+      expect(await redis.zcard(orderKey())).toBe(priority === 0 ? 2 : 4);
+    },
+  );
+
+  it('behind a run of prioritized entries of any length from 1 to 40, the hand-off wakes the first entry of priority 0 after it', async () => {
+    const slots = make();
+    const lengths = Array.from({ length: 40 }, (_, index) => index + 1);
+    for (const length of lengths) {
+      const group = `run${length}`;
+      const enter = (holder: string, priority: number) =>
+        slots.claim(group, holder, slot, { ticket: `t-${group}-${holder}`, safetyDelayMs: MINUTE, priority });
+      await slots.claim(group, 'X', slot);
+      for (let index = 0; index < length; index += 1) {
+        await enter(`R${index}`, 1 + (index % 3));
+      }
+      await enter('Z1', 0);
+      await enter('Z2', 0);
+      await enter('R-last', 2);
+    }
+    for (const length of lengths) {
+      await slots.release(`run${length}`, 'X');
+    }
+    await slots.wakesSettled();
+    expect([...woken].sort()).toEqual(lengths.map((length) => `t-run${length}-Z1`).sort());
+  });
+
   it('a sweep hands a slot freed without a release (clear) to the highest priority', async () => {
     const slots = make();
     expect((await slots.claim('g', 'X', slot)).outcome).toBe('acquired');
@@ -310,15 +426,16 @@ describeRedis('GroupConcurrency parking: priorities inside a line [needs REDIS_T
     return ran;
   };
 
-  it('a line without a priority has no order key; the first prioritized entry builds it, and the order holds', async () => {
+  it('a line without a priority has no order key; the first prioritized entry creates it with its own members only, and the order holds', async () => {
     const slots = make();
     await slots.claim('g', 'X', slot);
     await park(slots, 'A', 0);
     await park(slots, 'B', 0);
     expect(await redis.exists(orderKey())).toBe(0);
-    await park(slots, 'C', 5);
-    // The order: A, B at 0, the sentinel, C at 5.
-    expect(await redis.zcard(orderKey())).toBe(4);
+    const c = await park(slots, 'C', 5);
+    // The order holds C alone: its sequence scored by its priority, and by the sequence itself.
+    const key = String(c.seq).padStart(17, '0');
+    expect(await redis.zrange(orderKey(), 0, -1, 'WITHSCORES')).toEqual([key, '5', `#${key}`, String(c.seq)]);
     expect(await redis.pttl(orderKey())).toBeGreaterThanOrEqual(await redis.pttl(`${prefix}~l:g`));
     // A newcomer of priority 0 stands ahead of C.
     expect(await park(slots, 'D', 0)).toMatchObject({ outcome: 'limit', position: 2 });
@@ -409,38 +526,72 @@ describeRedis('GroupConcurrency parking: priorities inside a line [needs REDIS_T
     expect(await redis.exists(orderKey())).toBe(0);
   });
 
-  it('a long FIFO line meeting its first priority is ordered whole: every entry, in batches', async () => {
-    const slots = make();
-    await slots.claim('g', 'X', slot);
-    const count = 2 * LINE_DEFAULTS.ORDER_BUILD_BATCH + 1;
-    for (let start = 0; start < count; start += 100) {
-      await Promise.all(
-        Array.from({ length: Math.min(100, count - start) }, (_, offset) =>
-          slots.claim('g', `F${start + offset}`, slot, {
-            ticket: `t-F${start + offset}`,
-            safetyDelayMs: MINUTE,
-          }),
+  it.each([1, 2, 3])(
+    'a deep line of mixed priorities (seed %i): every place counted at entry and the whole hand-off order equal a sort',
+    async (seed) => {
+      const slots = make({ promoteRetryMs: 10 * MINUTE, claimWindowMs: 10 * MINUTE });
+      let state = seed;
+      const random = () => {
+        state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
+        return state / 2_147_483_648;
+      };
+      // Runs of one priority and single entries in turn, so entries of priority 0 stand behind long runs
+      // of prioritized ones and the other way round.
+      const entries: Array<{ holder: string; priority: number }> = [];
+      while (entries.length < 600) {
+        const priority = [0, 0, 1, 2, 3][Math.floor(random() * 5)] as number;
+        const run = random() < 0.2 ? 1 + Math.floor(random() * 80) : 1;
+        for (let index = 0; index < run && entries.length < 600; index += 1) {
+          entries.push({ holder: `E${entries.length}`, priority });
+        }
+      }
+      await slots.claim('g', 'X', slot);
+      const sorted = () =>
+        [...entries.keys()]
+          .filter((index) => entered.has(index))
+          .sort(
+            (a, b) =>
+              (entries[a] as { priority: number }).priority - (entries[b] as { priority: number }).priority ||
+              a - b,
+          );
+      const entered = new Set<number>();
+      const places: string[] = [];
+      const expectedPlaces: string[] = [];
+      for (const [index, { holder, priority }] of entries.entries()) {
+        const refused = await slots.claim('g', holder, slot, {
+          ticket: `t-${holder}`,
+          safetyDelayMs: MINUTE,
+          priority,
+        });
+        // A newcomer stands behind every entry of its priority or a higher one.
+        expectedPlaces.push(
+          `${holder} ${[...entered].filter((other) => (entries[other] as { priority: number }).priority <= priority).length}`,
+        );
+        places.push(`${holder} ${refused.position}`);
+        entered.add(index);
+      }
+      expect(places).toEqual(expectedPlaces);
+      // Every entry's own place, as \`park\` reports it.
+      const order = sorted().map((index) => (entries[index] as { holder: string }).holder);
+      const parked: string[] = [];
+      for (const holder of ['E0', 'E299', 'E599', order[0], order[300], order[599]] as string[]) {
+        const seq = Number(await redis.zscore(`${prefix}~l:g`, holder));
+        const { position } = await slots.park('g', holder, { seq, limit: 1, safetyDelayMs: MINUTE });
+        parked.push(`${holder} ${position}`);
+      }
+      expect(parked).toEqual(
+        ['E0', 'E299', 'E599', order[0], order[300], order[599]].map(
+          (holder) => `${holder} ${order.indexOf(holder as string)}`,
         ),
       );
-    }
-    expect(await redis.exists(orderKey())).toBe(0);
-    expect(
-      await slots.claim('g', 'P', slot, { ticket: 't-P', safetyDelayMs: MINUTE, priority: 1 }),
-    ).toMatchObject({
-      outcome: 'limit',
-      position: count,
-    });
-    // Every entry of the line in the order, in the line's own order, then P (priority 1), then the sentinel.
-    const order = await redis.zrange(orderKey(), 0, -1);
-    const line = await redis.zrange(`${prefix}~l:g`, 0, -1);
-    expect(line).toHaveLength(count + 1);
-    expect(order.map((member) => member.slice(17))).toEqual([
-      ...line.filter((holder) => holder !== 'P'),
-      'P',
-      '',
-    ]);
-    expect(order[count + 1]).toBe('~seen');
-  });
+      // A limit raised under the line: one hand-off wakes all 600 in the hand-off order.
+      woken = [];
+      await slots.claim('g', 'X', { limit: Number.POSITIVE_INFINITY, ttlMs: MINUTE });
+      await slots.wakesSettled();
+      expect(woken).toEqual(order.map((holder) => `t-${holder}`));
+    },
+    120_000,
+  );
 
   it('a priority is checked before Redis: an integer from 0 to 2^21', async () => {
     const slots = make();

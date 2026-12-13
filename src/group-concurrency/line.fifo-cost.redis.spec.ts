@@ -23,7 +23,7 @@ import type { WakeOutcome } from './wake-outcome.type';
  * `ZADD` of the line index that comes with it (issued only when a key's TTL is shorter than the new one,
  * which depends on how many milliseconds passed between two calls, not on the code), and the prefix's pause bookkeeping (`~pu`/`~ps` and its `pauses` script,
  * once per sweep cycle and per `lineSummary`: 0.13's pause feature, not the line). That no line script
- * reads a pause while no group of the prefix is paused is asserted separately.
+ * reads a pause while the prefix has no pause record is asserted separately.
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;

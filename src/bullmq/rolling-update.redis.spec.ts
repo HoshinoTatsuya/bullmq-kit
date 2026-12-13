@@ -6,6 +6,7 @@ import { acquireOrPark as acquireOrPark012, bullmqWaker as bullmqWaker012 } from
 import Redis from 'ioredis';
 
 import { GroupConcurrency } from '../group-concurrency/group-concurrency';
+import { LINE_DEFAULTS } from '../group-concurrency/line-defaults.constant';
 import { WAKE_OUTCOME } from '../group-concurrency/wake-outcome.constant';
 import { acquireOrPark } from './acquire-or-park';
 import { bullmqWaker } from './bullmq-waker';
@@ -15,8 +16,10 @@ import { bullmqWaker } from './bullmq-waker';
  * version on the same Redis and the same prefix at the same time. The new structures (the priority order
  * of a line `~lp:`, the pauses `~pu`/`~ps`) have new key names, so no command of either version meets a
  * key of another type (no WRONGTYPE right after a deploy), and a line that one version changed is read by
- * the other: 0.13 rebuilds its priority order from the line when 0.12 entered or removed an entry. 0.12
- * knows nothing of pauses, caps and priorities: it hands off in FIFO order and ignores a pause.
+ * the other: 0.13's priority order holds only the prioritized entries, named by sequence, so an entry 0.12
+ * enters stands at priority 0, an entry it moves to another holder keeps its priority, and the members of
+ * an entry it removes are dropped by 0.13 when met. 0.12 knows nothing of pauses, caps and priorities: it
+ * hands off in FIFO order and ignores a pause.
  */
 const url = process.env.REDIS_TEST_URL;
 const describeRedis = url ? describe : describe.skip;
@@ -100,7 +103,7 @@ describeRedis('a rolling update: 0.12.0 and 0.13 on one Redis [needs REDIS_TEST_
       expect(await old.count('g')).toBe(2);
       expect((await now.claim('g', 'N', slot, entry('N'))).outcome).toBe('limit');
       expect((await old.claim('g', 'M', slot, entry('M'))).outcome).toBe('limit');
-      // 0.12 removed B's entry and entered M: 0.13 rebuilds its order and still knows C's priority.
+      // 0.12 removed B's entry and entered M (priority 0 for 0.13); 0.13 still knows C's priority.
       woken.length = 0;
       await old.release('g', 'B');
       await old.wakesSettled();
@@ -212,8 +215,13 @@ describeRedis('a rolling update: 0.12.0 and 0.13 on one Redis [needs REDIS_TEST_
       }
       await now.release('g', 'X');
       await now.wakesSettled();
-      // B (priority 1) before A (priority 5): the order 0.13 rebuilt kept the priorities it knew.
+      // The 0.13 script moved the order's expiry the margin past the line's again (0.12 had extended the line
+      // to minutes, past the order's first expiry by much less than the margin).
+      const margin = (await redis.pttl(`${prefix}~lp:g`)) - (await redis.pttl(`${prefix}~l:g`));
+      // B (priority 1) before A (priority 5): the order outlived the line's old expiry with its priorities.
       expect({ orderOutlivesLine, woken }).toEqual({ orderOutlivesLine: true, woken: ['t-B'] });
+      // (Two reads a few milliseconds apart, so ± 1 s.)
+      expect(Math.abs(margin - LINE_DEFAULTS.ORDER_TTL_MARGIN_MS)).toBeLessThan(1_000);
     } finally {
       await Promise.all([old.wakesSettled(), now.wakesSettled()]);
     }
@@ -322,7 +330,8 @@ describeRedis('a rolling update: 0.12.0 and 0.13 on one Redis [needs REDIS_TEST_
         // The last prioritized entry leaves through 0.12, which does not know the order.
         expect(await old.unpark('g', 'P')).toBe(true);
         expect(await redis.exists(orderKey)).toBe(1);
-        // The next 0.13 script that syncs the order finds the line changed, rebuilds, and finds no priority.
+        // The next 0.13 script finds P's members at the head of the order without an entry and removes them:
+        // the order key is gone.
         await now.sweepLines();
         expect(await redis.exists(orderKey)).toBe(0);
         expect(await handOff('0.13', 'O1', '0.13')).toBe('O2');
@@ -370,17 +379,138 @@ describeRedis('a rolling update: 0.12.0 and 0.13 on one Redis [needs REDIS_TEST_
         'limit',
       );
       expect(await redis.zrange(`${prefix}~l:g`, 0, -1)).toEqual(['A2', 'B', 'P']);
-      // The first hand-off meets A's old member, skips it and wakes B; it rebuilds the order from the line.
+      // The moved entry is still the oldest of priority 0: the first free slot goes to it (under its new
+      // holder), the next to B, neither to P (priority 5).
       await watch.release('g', 'X1');
       await watch.wakesSettled();
-      expect(woken).toEqual(['t-B']);
-      // The next free slot goes to the moved entry (priority 0, the oldest), not to P (priority 5).
+      expect(woken).toEqual(['t-A']);
       await watch.release('g', 'X2');
       await watch.wakesSettled();
-      expect(woken).toEqual(['t-B', 't-A']);
+      expect(woken).toEqual(['t-A', 't-B']);
     } finally {
       await watch.wakesSettled();
       await settled();
+    }
+  }, 60_000);
+
+  it.each([
+    ['of priority 0', 0, 5],
+    ['of a priority above 0', 5, 7],
+  ] as const)(
+    'an entry %s that 0.12 moved to another holder and woke counts as woken for 0.13: no more jobs in transit than free slots',
+    async (_name, moved, last) => {
+      const prefix = `gru-${randomUUID()}`;
+      const two = { limit: 2, ttlMs: MINUTE };
+      const woken: Array<[string, string]> = [];
+      const line = (version: string) => ({
+        wake: async (ticket: string) => {
+          woken.push([version, ticket]);
+          return WAKE_OUTCOME.woken;
+        },
+        promoteRetryMs: MINUTE,
+        claimWindowMs: 5 * MINUTE,
+      });
+      const old = new GroupConcurrency012(redis, { prefix, line: line('0.12') });
+      const now = new GroupConcurrency(redis, { prefix, line: line('0.13') });
+      const settled = () => Promise.all([old.wakesSettled(), now.wakesSettled()]);
+      try {
+        for (const holder of ['X1', 'X2']) {
+          expect((await now.claim('g', holder, two)).outcome).toBe('acquired');
+        }
+        // A (the entry 0.12 will move) and B at one priority, C at a later one: the line has an order, and
+        // 0.12's FIFO and 0.13's order agree (A, B, C), so only the move can make them differ.
+        for (const [holder, priority] of [
+          ['A', moved],
+          ['B', moved],
+          ['C', last],
+        ] as const) {
+          const { seq } = await now.claim('g', holder, two, {
+            ticket: `t-${holder}`,
+            safetyDelayMs: MINUTE,
+            priority,
+          });
+          await now.park('g', holder, { seq: seq as number, limit: 2, safetyDelayMs: MINUTE });
+        }
+        expect(await redis.exists(`${prefix}~lp:g`)).toBe(1);
+        // A's job comes back to a 0.12 worker under another holder: refused, the entry moves (keeping its
+        // sequence); then 0.12 frees a slot and wakes the oldest entry, A2.
+        expect((await old.claim('g', 'A2', two, { ticket: 't-A', safetyDelayMs: MINUTE })).outcome).toBe(
+          'limit',
+        );
+        expect(await redis.zrange(`${prefix}~l:g`, 0, -1)).toEqual(['A2', 'B', 'C']);
+        await old.release('g', 'X1');
+        await settled();
+        expect(woken).toEqual([['0.12', 't-A']]);
+        // One slot is free and A2's job travels to it. 0.13's hand-offs (a sweep, a release of nothing) find
+        // A2 woken in A's place and wake nobody else.
+        await now.sweepLines();
+        await now.release('g', 'nobody');
+        await settled();
+        const snapshot = await now.line('g');
+        expect({ woken, free: snapshot.free, inTransit: snapshot.inTransit }).toEqual({
+          woken: [['0.12', 't-A']],
+          free: 1,
+          inTransit: 1,
+        });
+        // A2's job arrives at 0.13 and takes the slot; the next free slot goes to B.
+        expect(
+          (await now.claim('g', 'A2', two, { ticket: 't-A', safetyDelayMs: MINUTE, priority: moved }))
+            .outcome,
+        ).toBe('acquired');
+        await now.release('g', 'X2');
+        await settled();
+        expect(woken.slice(1)).toEqual([['0.13', 't-B']]);
+      } finally {
+        await settled();
+      }
+    },
+    60_000,
+  );
+
+  it('0.12 removes a prioritized entry behind the head of the order: the hand-off drops its members and wakes the next entry', async () => {
+    const prefix = `gru-${randomUUID()}`;
+    const woken: string[] = [];
+    const line = {
+      wake: async (ticket: string) => {
+        woken.push(ticket);
+        return WAKE_OUTCOME.woken;
+      },
+      promoteRetryMs: MINUTE,
+      claimWindowMs: 5 * MINUTE,
+    };
+    const old = new GroupConcurrency012(redis, { prefix, line });
+    const now = new GroupConcurrency(redis, { prefix, line });
+    const three = { limit: 3, ttlMs: MINUTE };
+    try {
+      for (const holder of ['X1', 'X2', 'X3']) {
+        expect((await now.claim('g', holder, three)).outcome).toBe('acquired');
+      }
+      for (const [holder, priority] of [
+        ['P1', 1],
+        ['P2', 2],
+        ['P3', 3],
+      ] as const) {
+        const { seq } = await now.claim('g', holder, three, {
+          ticket: `t-${holder}`,
+          safetyDelayMs: MINUTE,
+          priority,
+        });
+        await now.park('g', holder, { seq: seq as number, limit: 3, safetyDelayMs: MINUTE });
+      }
+      // The job of P2 is gone and a 0.12 instance removes its entry: its members stay in the order, behind P1.
+      expect(await old.unpark('g', 'P2')).toBe(true);
+      await now.release('g', 'X1');
+      await now.wakesSettled();
+      expect(woken).toEqual(['t-P1']);
+      expect(await redis.zcard(`${prefix}~lp:g`)).toBe(6);
+      // Two slots free: P1 (woken) and the next live entry, P3; P2's members are dropped on the way.
+      await now.release('g', 'X2');
+      await now.wakesSettled();
+      expect(woken).toEqual(['t-P1', 't-P3']);
+      expect(await now.line('g')).toMatchObject({ length: 2, inTransit: 2, free: 2 });
+      expect(await redis.zcard(`${prefix}~lp:g`)).toBe(4);
+    } finally {
+      await Promise.all([old.wakesSettled(), now.wakesSettled()]);
     }
   }, 60_000);
 

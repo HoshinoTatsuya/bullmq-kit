@@ -1,0 +1,3 @@
+{"version": "0.12.0", "result": {"mode":"memory","entries":100000,"length":100000,"bytesPerEntry":536,"holderBytes":38,"ticketBytes":61}}
+{"version": "2cb3ea4", "result": {"mode":"memory","entries":100000,"length":100000,"bytesPerEntry":536,"holderBytes":38,"ticketBytes":61}}
+{"version": "0.13.0", "result": {"mode":"memory","entries":100000,"length":100000,"bytesPerEntry":536,"holderBytes":38,"ticketBytes":61}}
