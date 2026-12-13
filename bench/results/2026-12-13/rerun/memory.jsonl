@@ -1,0 +1,1 @@
+{"version": "0.13.0", "image": "redis:8-alpine", "result": {"mode":"memory","entries":100000,"length":100000,"bytesPerEntry":610,"holderBytes":38,"ticketBytes":61}}

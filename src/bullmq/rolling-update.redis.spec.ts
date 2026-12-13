@@ -162,105 +162,176 @@ describeRedis('a rolling update: 0.12.0 and 0.13 on one Redis [needs REDIS_TEST_
     }
   }, 60_000);
 
-  it('BullMQ workers of both versions park into one line of one group: every job completes, the limit holds', async () => {
+  it('a line only 0.12 keeps alive for a while keeps its priority order: the order outlives the line', async () => {
     const prefix = `gru-${randomUUID()}`;
-    const oldQueue = new Queue(`q-${randomUUID()}`, { connection: connection() });
-    const newQueue = new Queue(`q-${randomUUID()}`, { connection: connection() });
-    const wakes: Array<[string, string]> = [];
-    const recorded =
-      (version: string, inner: (ticket: string, context: { confirmed: boolean }) => Promise<string>) =>
-      async (ticket: string, context: { confirmed: boolean }) => {
-        if (!context.confirmed) {
-          wakes.push([version, ticket.startsWith(oldQueue.qualifiedName) ? 'old-job' : 'new-job']);
-        }
-        return await inner(ticket, context);
-      };
+    const woken: string[] = [];
+    const line = {
+      wake: async (ticket: string) => {
+        woken.push(ticket);
+        return WAKE_OUTCOME.woken;
+      },
+      promoteRetryMs: 1_000,
+      claimWindowMs: 1_000,
+    };
+    const now = new GroupConcurrency(redis, { prefix, line });
     const old = new GroupConcurrency012(redis, {
       prefix,
-      line: {
-        wake: recorded('0.12', bullmqWaker012([oldQueue, newQueue])) as never,
-        promoteRetryMs: MINUTE,
-        claimWindowMs: 5 * MINUTE,
-      },
+      line: { ...line, promoteRetryMs: MINUTE, claimWindowMs: 5 * MINUTE },
     });
-    const now = new GroupConcurrency(redis, {
-      prefix,
-      line: {
-        wake: recorded('0.13', bullmqWaker([oldQueue, newQueue])) as never,
-        promoteRetryMs: MINUTE,
-        claimWindowMs: 5 * MINUTE,
-      },
-    });
-    const slot = { limit: 3, ttlMs: MINUTE };
-    let active = 0;
-    let peak = 0;
-    const work = async () => {
-      active += 1;
-      peak = Math.max(peak, active);
-      await sleep(15);
-      active -= 1;
+    const slot = { limit: 1, ttlMs: MINUTE };
+    const redisNow = async () => {
+      const [seconds, micros] = await redis.time();
+      return Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
     };
-    const workers = [
-      new Worker(
-        oldQueue.name,
-        async (job, token) => {
-          const holder = `${job.queueQualifiedName}:${job.id}`;
-          const taken = await acquireOrPark012(job, token, { slots: old, group: 'g', holder, slot });
-          await old.withAcquiredSlot('g', holder, taken, MINUTE, work);
-        },
-        { connection: connection(), concurrency: 4 },
-      ),
-      new Worker(
-        newQueue.name,
-        async (job, token) => {
-          const holder = `${job.queueQualifiedName}:${job.id}`;
-          const taken = await acquireOrPark(job, token, { slots: now, group: 'g', holder, slot });
-          await now.withAcquiredSlot('g', holder, taken, MINUTE, work);
-        },
-        { connection: connection(), concurrency: 4 },
-      ),
-    ];
-    const failures: string[] = [];
-    for (const worker of workers) {
-      worker.on('failed', (_job, error) => {
-        failures.push(error.message);
-      });
-    }
     try {
-      // The slots are held outside BullMQ while the line fills, in blocks larger than the limit, so the
-      // hand-offs cross from one version to the other in both directions whatever the timing.
-      for (const holder of ['X1', 'X2', 'X3']) {
-        expect((await now.claim('g', holder, slot)).outcome).toBe('acquired');
+      expect((await now.claim('g', 'X', slot)).outcome).toBe('acquired');
+      // 0.13 parks A (priority 5) and B (priority 1) with an entry TTL of 3 s (safety delay + claim window).
+      for (const [holder, priority] of [
+        ['A', 5],
+        ['B', 1],
+      ] as const) {
+        const { seq } = await now.claim('g', holder, slot, {
+          ticket: `t-${holder}`,
+          safetyDelayMs: 2_000,
+          priority,
+        });
+        await now.park('g', holder, { seq: seq as number, limit: 1, safetyDelayMs: 2_000 });
       }
-      let parked = 0;
-      for (const queue of [oldQueue, newQueue, oldQueue, newQueue]) {
-        await queue.addBulk(Array.from({ length: 5 }, () => ({ name: 'w', data: {} })));
-        parked += 5;
-        await until(async () => (await redis.zcard(`${prefix}~l:g`)) === parked);
+      const parkedAt = await redisNow();
+      // Both jobs come back on 0.12 workers, are refused and keep their places: 0.12 extends the line's keys
+      // (to its own entry TTL, minutes), and knows nothing of the order key.
+      for (const holder of ['A', 'B']) {
+        expect(
+          (await old.claim('g', holder, slot, { ticket: `t-${holder}`, safetyDelayMs: MINUTE })).outcome,
+        ).toBe('limit');
       }
-      await old.release('g', 'X1');
-      await now.release('g', 'X2');
-      await old.release('g', 'X3');
-      await until(
-        async () =>
-          (await oldQueue.getCompletedCount()) === 10 && (await newQueue.getCompletedCount()) === 10,
-      );
-      expect(failures).toEqual([]);
-      expect(peak).toBeLessThanOrEqual(3);
-      expect(wakes).toContainEqual(['0.12', 'new-job']);
-      expect(wakes).toContainEqual(['0.13', 'old-job']);
-      for (const queue of [oldQueue, newQueue]) {
-        const jobs = await queue.getJobs(['completed'], 0, -1);
-        expect(jobs.map((job) => job.attemptsMade)).toEqual(jobs.map(() => 1));
+      const orderOutlivesLine = (await redis.pttl(`${prefix}~lp:g`)) >= (await redis.pttl(`${prefix}~l:g`));
+      // No 0.13 script touches the line until the order's TTL as 0.13 last set it would have passed.
+      for (let poll = 0; poll < 500 && (await redisNow()) <= parkedAt + 3_500; poll += 1) {
+        await sleep(10);
       }
-      expect(await redis.zcard(`${prefix}~l:g`)).toBe(0);
+      await now.release('g', 'X');
+      await now.wakesSettled();
+      // B (priority 1) before A (priority 5): the order 0.13 rebuilt kept the priorities it knew.
+      expect({ orderOutlivesLine, woken }).toEqual({ orderOutlivesLine: true, woken: ['t-B'] });
     } finally {
-      await Promise.all(workers.map((worker) => worker.close()));
       await Promise.all([old.wakesSettled(), now.wakesSettled()]);
-      for (const queue of [oldQueue, newQueue]) {
-        await queue.obliterate({ force: true });
-        await queue.close();
-      }
     }
   }, 60_000);
+
+  it.each([
+    ['0.12', '0.13'],
+    ['0.13', '0.12'],
+  ] as const)(
+    'BullMQ workers of both versions park into one line of one group (jobs of %s first): every job completes, the limit holds',
+    async (first, _second) => {
+      const prefix = `gru-${randomUUID()}`;
+      const oldQueue = new Queue(`q-${randomUUID()}`, { connection: connection() });
+      const newQueue = new Queue(`q-${randomUUID()}`, { connection: connection() });
+      const wakes: Array<[string, string]> = [];
+      const recorded =
+        (version: string, inner: (ticket: string, context: { confirmed: boolean }) => Promise<string>) =>
+        async (ticket: string, context: { confirmed: boolean }) => {
+          if (!context.confirmed) {
+            wakes.push([version, ticket.startsWith(oldQueue.qualifiedName) ? 'old-job' : 'new-job']);
+          }
+          return await inner(ticket, context);
+        };
+      const old = new GroupConcurrency012(redis, {
+        prefix,
+        line: {
+          wake: recorded('0.12', bullmqWaker012([oldQueue, newQueue])) as never,
+          promoteRetryMs: MINUTE,
+          claimWindowMs: 5 * MINUTE,
+        },
+      });
+      const now = new GroupConcurrency(redis, {
+        prefix,
+        line: {
+          wake: recorded('0.13', bullmqWaker([oldQueue, newQueue])) as never,
+          promoteRetryMs: MINUTE,
+          claimWindowMs: 5 * MINUTE,
+        },
+      });
+      const slot = { limit: 3, ttlMs: MINUTE };
+      let active = 0;
+      let peak = 0;
+      const work = async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await sleep(15);
+        active -= 1;
+      };
+      const workers = [
+        new Worker(
+          oldQueue.name,
+          async (job, token) => {
+            const holder = `${job.queueQualifiedName}:${job.id}`;
+            const taken = await acquireOrPark012(job, token, { slots: old, group: 'g', holder, slot });
+            await old.withAcquiredSlot('g', holder, taken, MINUTE, work);
+          },
+          { connection: connection(), concurrency: 4 },
+        ),
+        new Worker(
+          newQueue.name,
+          async (job, token) => {
+            const holder = `${job.queueQualifiedName}:${job.id}`;
+            const taken = await acquireOrPark(job, token, { slots: now, group: 'g', holder, slot });
+            await now.withAcquiredSlot('g', holder, taken, MINUTE, work);
+          },
+          { connection: connection(), concurrency: 4 },
+        ),
+      ];
+      const failures: string[] = [];
+      for (const worker of workers) {
+        worker.on('failed', (_job, error) => {
+          failures.push(error.message);
+        });
+      }
+      try {
+        // The slots are held outside BullMQ while the line fills, in blocks larger than the limit, so the
+        // hand-offs cross from one version to the other in both directions whatever the timing.
+        for (const holder of ['X1', 'X2', 'X3']) {
+          expect((await now.claim('g', holder, slot)).outcome).toBe('acquired');
+        }
+        // The line fills with blocks of the first version's jobs and the other's in turn, and the first
+        // release is the first version's: both orders of a rolling update (which side parked first).
+        const [a, b] = first === '0.12' ? [oldQueue, newQueue] : [newQueue, oldQueue];
+        const [releaseA, releaseB] =
+          first === '0.12'
+            ? [(holder: string) => old.release('g', holder), (holder: string) => now.release('g', holder)]
+            : [(holder: string) => now.release('g', holder), (holder: string) => old.release('g', holder)];
+        let parked = 0;
+        for (const queue of [a, b, a, b]) {
+          await queue.addBulk(Array.from({ length: 5 }, () => ({ name: 'w', data: {} })));
+          parked += 5;
+          await until(async () => (await redis.zcard(`${prefix}~l:g`)) === parked);
+        }
+        await releaseA('X1');
+        await releaseB('X2');
+        await releaseA('X3');
+        await until(
+          async () =>
+            (await oldQueue.getCompletedCount()) === 10 && (await newQueue.getCompletedCount()) === 10,
+        );
+        expect(failures).toEqual([]);
+        expect(peak).toBeLessThanOrEqual(3);
+        expect(wakes).toContainEqual(['0.12', 'new-job']);
+        expect(wakes).toContainEqual(['0.13', 'old-job']);
+        for (const queue of [oldQueue, newQueue]) {
+          const jobs = await queue.getJobs(['completed'], 0, -1);
+          expect(jobs.map((job) => job.attemptsMade)).toEqual(jobs.map(() => 1));
+        }
+        expect(await redis.zcard(`${prefix}~l:g`)).toBe(0);
+      } finally {
+        await Promise.all(workers.map((worker) => worker.close()));
+        await Promise.all([old.wakesSettled(), now.wakesSettled()]);
+        for (const queue of [oldQueue, newQueue]) {
+          await queue.obliterate({ force: true });
+          await queue.close();
+        }
+      }
+    },
+    60_000,
+  );
 });

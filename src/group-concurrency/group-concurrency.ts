@@ -344,14 +344,18 @@ export class GroupConcurrency {
   /**
    * Pause a group: from now on no new slot is handed out in it by any path — `acquire`, `reserve`, their
    * `Detailed` versions, `withSlot`, `acquireMany` (all or nothing: one paused group refuses the whole
-   * set), `acquireWaiting`, `claim`, and no release, park or sweep wakes its line. Each answers `paused`.
+   * set), `acquireWaiting`, `claim`, and no release, park or sweep wakes a job of its line that was not
+   * woken yet (the jobs woken before the pause go on being checked, so one that waits in its queue through
+   * the pause keeps its place). Each answers `paused`.
    * Holders already running keep their slots and renew them (`heartbeat`, `withSlot`'s lease, a repeated
    * take answers `held`); a pause never cancels work. Parked jobs keep their places, new ones keep
    * parking in order, waiters keep waiting; `resume` wakes them.
    *
    * `forMs` — the pause ends by itself after that long (Redis server time); without it only `resume` ends
-   * it. Pausing a paused group keeps its start and sets the new end. Works without `line`. Every instance
-   * on the prefix must be 0.13 or later: an older one does not see pauses.
+   * it. Pausing a paused group keeps its start and sets the new end. Pausing a group whose timed pause has
+   * already ended starts a new pause; the end of the old one is reported first (`resumed` with
+   * `expired: true`), if nothing reported it yet. Works without `line`. Every instance on the prefix must
+   * be 0.13 or later: an older one does not see pauses.
    */
   public async pause(group: string, options: PauseOptions = {}): Promise<GroupPause> {
     this._key(group);
@@ -367,10 +371,13 @@ export class GroupConcurrency {
       group,
       forMs ?? 0,
     );
-    if (!Array.isArray(reply) || reply.length !== 2) {
+    if (!Array.isArray(reply) || reply.length !== 3) {
       throw new Error(`unexpected reply from the pause script: ${String(reply)}`);
     }
     const pause = GroupConcurrency._pause(group, reply[0], reply[1]);
+    if (Number(reply[2]) === 1) {
+      this._groupEvent(group, { kind: 'resumed', expired: true });
+    }
     this._groupEvent(group, { kind: 'paused', until: pause.until });
     return pause;
   }
@@ -379,12 +386,16 @@ export class GroupConcurrency {
    * End a group's pause. With `line` the entitled heads of its line are woken at once (by the line's last
    * limit), and the first waiter of `acquireWaiting` is woken (the one that takes a slot wakes the next
    * ones). An instance without `line` wakes the waiters only; the line is then handed off by the next
-   * release, claim or sweep in the group. `true` means the group was paused.
+   * release, claim or sweep in the group. `true` means this call ended a live pause. A timed pause whose
+   * end has passed is no longer live: the call answers `false`, but if nothing has cleaned that pause up
+   * yet it still wakes as above (nobody did since the pause ended) and reports the end once (`resumed`
+   * with `expired: true`).
    */
   public async resume(group: string): Promise<boolean> {
     this._key(group);
     const line = this._line;
-    let was: boolean;
+    // 1 — a live pause was ended, 2 — the pause had ended by itself (reported here), 0 — none.
+    let was: number;
     if (line !== undefined) {
       const reply = await LuaScript.run(
         this._redis,
@@ -401,7 +412,7 @@ export class GroupConcurrency {
       );
       const [paused, woke] = this._lineReply(group, reply, 3);
       line.handOff.dispatch(group, woke);
-      was = Number(paused) === 1;
+      was = Number(paused);
     } else {
       const reply = await LuaScript.run(
         this._redis,
@@ -413,12 +424,12 @@ export class GroupConcurrency {
         group,
         this._channel(group),
       );
-      was = Number(reply) === 1;
+      was = Number(reply);
     }
-    if (was) {
-      this._groupEvent(group, { kind: 'resumed', expired: false });
+    if (was === 1 || was === 2) {
+      this._groupEvent(group, { kind: 'resumed', expired: was === 2 });
     }
-    return was;
+    return was === 1;
   }
 
   /** The group's pause, or `null` if it is not paused (never was, was resumed, or its pause is over). */
@@ -691,19 +702,27 @@ export class GroupConcurrency {
   private async _pauses(
     list: boolean,
   ): Promise<{ count: number; oldestAgeMs: number | null; list: GroupPause[] }> {
-    const reply = await LuaScript.run(
-      this._redis,
-      GROUP_CONCURRENCY_SCRIPTS.pauses,
-      2,
-      ...this._pauseKeys(),
-      list ? '1' : '0',
-    );
-    if (!Array.isArray(reply) || reply.length !== 4 || !Array.isArray(reply[0]) || !Array.isArray(reply[3])) {
-      throw new Error(`unexpected reply from the pauses script: ${String(reply)}`);
-    }
-    for (const group of reply[0] as unknown[]) {
-      this._groupEvent(String(group), { kind: 'resumed', expired: true });
-    }
+    let reply: unknown[];
+    let ended: unknown[];
+    // One script removes at most a batch of ended pauses; until a call removed fewer, the counts and the
+    // list could still hold ended ones.
+    do {
+      const raw = await LuaScript.run(
+        this._redis,
+        GROUP_CONCURRENCY_SCRIPTS.pauses,
+        2,
+        ...this._pauseKeys(),
+        list ? '1' : '0',
+      );
+      if (!Array.isArray(raw) || raw.length !== 4 || !Array.isArray(raw[0]) || !Array.isArray(raw[3])) {
+        throw new Error(`unexpected reply from the pauses script: ${String(raw)}`);
+      }
+      reply = raw;
+      ended = raw[0] as unknown[];
+      for (const group of ended) {
+        this._groupEvent(String(group), { kind: 'resumed', expired: true });
+      }
+    } while (ended.length >= LINE_DEFAULTS.PAUSE_PRUNE_BATCH);
     const items = reply[3] as unknown[];
     const pauses: GroupPause[] = [];
     for (let index = 0; index + 2 < items.length; index += 3) {

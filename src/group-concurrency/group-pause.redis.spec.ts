@@ -6,6 +6,7 @@ import { lineToPrometheus } from '../inspect/line-to-prometheus';
 import { ACQUIRE_OUTCOME } from './acquire-outcome.constant';
 import { GroupConcurrency } from './group-concurrency';
 import type { GroupEvent } from './group-event.type';
+import { LINE_DEFAULTS } from './line-defaults.constant';
 import type { LineEvent } from './line-event.type';
 import type { LineOptions } from './line-options.type';
 import { WAKE_OUTCOME } from './wake-outcome.constant';
@@ -301,6 +302,145 @@ describeRedis('GroupConcurrency: pausing a group [needs REDIS_TEST_URL]', () => 
       ['tenant-secret-1', { kind: 'paused', until: again.until }],
       ['tenant-secret-2', { kind: 'resumed', expired: false }],
     ]);
+  });
+
+  it('a pause goes on checking the jobs woken before it (their entries are renewed) and wakes no other entry', async () => {
+    // A woken job that waits in its queue longer than the claim window keeps its place only through its
+    // checks; a pause must not stop them. The check is made due by Redis time, not by a race with a timer.
+    const checks: string[] = [];
+    const slots = make({
+      promoteRetryMs: 100,
+      wake: async (ticket, context) => {
+        (context.confirmed ? checks : woken).push(ticket);
+        return context.confirmed ? WAKE_OUTCOME.inTransit : WAKE_OUTCOME.woken;
+      },
+    });
+    const two = { limit: 2, ttlMs: MINUTE };
+    expect(await slots.acquire('g', 'X1', two)).toBe('acquired');
+    expect(await slots.acquire('g', 'X2', two)).toBe('acquired');
+    for (const holder of ['A', 'B', 'C']) {
+      await park(slots, holder, 2);
+    }
+    await slots.release('g', 'X1');
+    expect(await settled(slots)).toEqual(['t-A']);
+    await slots.pause('g');
+    // A second slot frees during the pause: B is entitled to it by place, and must not be woken.
+    await slots.release('g', 'X2');
+    const stamp = await redis.hget(`${prefix}~lm:g`, 'w:A');
+    const due = Number(String(stamp).split(':')[0]);
+    const deadline = Number(await redis.zscore(`${prefix}~ld:g`, 'A'));
+    for (let poll = 0; poll < 500 && (await redisNow()) <= due; poll += 1) {
+      await sleep(5);
+    }
+    await slots.sweepLines();
+    await slots.wakesSettled();
+    // A was checked (on a loaded machine possibly twice: by the release too); nobody was woken.
+    expect(woken).toEqual(['t-A']);
+    expect(checks.length).toBeGreaterThan(0);
+    expect(new Set(checks)).toEqual(new Set(['t-A']));
+    expect(Number(await redis.zscore(`${prefix}~ld:g`, 'A'))).toBeGreaterThan(deadline);
+    expect(await redis.zrange(`${prefix}~l:g`, 0, -1)).toEqual(['A', 'B', 'C']);
+    // The job arrives during the pause: refused, it keeps its place.
+    expect(await slots.claim('g', 'A', two, { ticket: 't-A', safetyDelayMs: MINUTE })).toMatchObject({
+      outcome: 'paused',
+      position: 0,
+    });
+    expect(await slots.resume('g')).toBe(true);
+    expect(await settled(slots)).toEqual(['t-A', 't-A', 't-B']);
+  });
+
+  it('resume after a timed pause ended by itself (not yet cleaned up) hands the line off at once and reports the end once', async () => {
+    const slots = make();
+    expect(await slots.acquire('g', 'X', slot)).toBe('acquired');
+    await park(slots, 'A');
+    // The slot frees during the pause (an open one, so on any machine), then the pause gets an end.
+    const open = await slots.pause('g');
+    await slots.release('g', 'X');
+    expect(await settled(slots)).toEqual([]);
+    const pause = await slots.pause('g', { forMs: 200 });
+    expect(pause.since).toBe(open.since);
+    for (let poll = 0; poll < 500 && (await redisNow()) <= (pause.until as number); poll += 1) {
+      await sleep(10);
+    }
+    // The pause was over before this call: `false`, and its end is reported, not lost.
+    expect(await slots.resume('g')).toBe(false);
+    expect(await settled(slots)).toEqual(['t-A']);
+    await slots.pausedGroups();
+    await slots.lineSummary();
+    await slots.sweepLines();
+    expect(groupEvents).toEqual([
+      ['g', { kind: 'paused', until: null }],
+      ['g', { kind: 'paused', until: pause.until }],
+      ['g', { kind: 'resumed', expired: true }],
+    ]);
+    expect(await redis.exists(`${prefix}~pu`, `${prefix}~ps`)).toBe(0);
+  });
+
+  it('without line, resume after a timed pause ended by itself reports the end and wakes the first waiter', async () => {
+    const slots = make(null);
+    const listener = new Redis(url as string, { maxRetriesPerRequest: null });
+    try {
+      const messages: string[] = [];
+      listener.on('message', (_channel: string, message: string) => {
+        messages.push(message);
+      });
+      await listener.subscribe(`${prefix}~c:g`);
+      // A registered waiter (as `acquireWaiting` leaves one): a resume wakes the first one by publishing.
+      await redis.zadd(`${prefix}~q:g`, 1, 'W');
+      await redis.zadd(`${prefix}~qd:g`, (await redisNow()) + MINUTE, 'W');
+      const pause = await slots.pause('g', { forMs: 150 });
+      for (let poll = 0; poll < 500 && (await redisNow()) <= (pause.until as number); poll += 1) {
+        await sleep(10);
+      }
+      expect(await slots.resume('g')).toBe(false);
+      for (let poll = 0; poll < 200 && messages.length === 0; poll += 1) {
+        await sleep(5);
+      }
+      expect(messages).toEqual(['W']);
+      await slots.pausedGroups();
+      expect(groupEvents).toEqual([
+        ['g', { kind: 'paused', until: pause.until }],
+        ['g', { kind: 'resumed', expired: true }],
+      ]);
+    } finally {
+      await listener.quit();
+    }
+  });
+
+  it('pausing again after a timed pause ended by itself reports that end first and starts a new pause', async () => {
+    const slots = make();
+    const first = await slots.pause('g', { forMs: 150 });
+    for (let poll = 0; poll < 500 && (await redisNow()) <= (first.until as number); poll += 1) {
+      await sleep(10);
+    }
+    const second = await slots.pause('g');
+    expect(second.since).toBeGreaterThan(first.until as number);
+    await slots.pausedGroups();
+    await slots.lineSummary();
+    expect(groupEvents).toEqual([
+      ['g', { kind: 'paused', until: first.until }],
+      ['g', { kind: 'resumed', expired: true }],
+      ['g', { kind: 'paused', until: null }],
+    ]);
+    expect(await slots.paused('g')).toEqual(second);
+  });
+
+  it('more ended pauses than one cleanup batch: none is counted or listed as live, each end is reported once', async () => {
+    const slots = make();
+    const count = LINE_DEFAULTS.PAUSE_PRUNE_BATCH + 5;
+    const pauses = await Promise.all(
+      Array.from({ length: count }, (_, index) => slots.pause(`g${index}`, { forMs: 100 })),
+    );
+    const live = await slots.pause('live');
+    const last = Math.max(...pauses.map(({ until }) => until as number));
+    for (let poll = 0; poll < 500 && (await redisNow()) <= last; poll += 1) {
+      await sleep(10);
+    }
+    expect(await slots.pausedGroups()).toEqual([live]);
+    expect(await slots.lineSummary()).toMatchObject({ pausedGroups: 1 });
+    const ends = groupEvents.filter(([, event]) => event.kind === 'resumed');
+    expect(ends).toHaveLength(count);
+    expect(new Set(ends.map(([group]) => group)).size).toBe(count);
   });
 
   it('pause options are checked before Redis', async () => {

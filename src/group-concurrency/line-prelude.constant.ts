@@ -32,8 +32,12 @@ import { PRELUDE } from './scripts.constant';
  * - An entry is the JOB's (its ticket), not the holder string's: `k:<ticket>` finds it when the job comes
  *   back under another holder, and the ticket map finds it when the job comes back in another group.
  * - `handOff` is the only place that decides who is woken: the first `free` live entries of the line
- *   (`free = limit − live holders`). The woken entries RESERVE the free slots: a caller that is not one of
- *   them is refused (`claim` admits by place in the line, `acquire` counts the live entries). The wake
+ *   (`free = limit − live holders`) in the hand-off order. The woken entries RESERVE the free slots: a
+ *   caller that is not one of them is refused (`claim` admits by place in the order, `acquire` counts the
+ *   live entries) — unless its priority is strictly higher than a woken entry's: it then stands ahead of
+ *   that entry in the order and takes the slot, and the woken job parks again in its place. While the group
+ *   is paused nothing is woken for the first time; the entries woken before the pause go on being checked
+ *   (and woken again) when due, so a job that waits through the pause keeps its place. The wake
  *   stamp `w:` is `notBefore:gen:mode:intervalMs`: the entry is not woken again before `notBefore`; `gen`
  *   is unique per wake, so a late answer to an older wake changes nothing; `mode` 0 — a wake was sent
  *   and nothing confirmed it, 1 — the job was seen on its way (a promote, a state check), 2 — the job
@@ -68,6 +72,17 @@ end
 local function orderSeen(g)
   redis.call('ZADD', g.lp, redis.call('HGET', g.lm, '__seq'), SEEN)
 end
+-- The order outlives the line's keys by \`ORDER_TTL_MARGIN_MS\`: a 0.12 instance extends the line, not the
+-- order, and an order that expired under a live line would be rebuilt without its priorities.
+local function keepOrder(g)
+  local lineTtl = redis.call('PTTL', g.l)
+  if lineTtl > 0 then
+    local ttl = lineTtl + ${LINE_DEFAULTS.ORDER_TTL_MARGIN_MS}
+    if redis.call('PTTL', g.lp) < ttl then
+      redis.call('PEXPIRE', g.lp, ttl)
+    end
+  end
+end
 -- The order rebuilt from the line: every entry at the priority its sequence had in the old order (0 if it
 -- had none: entered by a 0.12 instance), the sentinel at the line's sequence floor.
 local function rebuildOrder(g)
@@ -91,10 +106,7 @@ local function rebuildOrder(g)
     redis.call('HSET', g.lm, '__seq', asScore(tonumber(entries[#entries])))
   end
   orderSeen(g)
-  local ttl = redis.call('PTTL', g.l)
-  if ttl > 0 then
-    redis.call('PEXPIRE', g.lp, ttl)
-  end
+  keepOrder(g)
 end
 -- The order is in step with the line unless someone else changed the line: an entry entered moved
 -- \`__seq\` past the sentinel, an entry removed made the counts differ (a move to another holder is found
@@ -191,10 +203,11 @@ local function writeStamp(g, member, interval, mode)
 end
 local function handOff(g, limit, retryMs, windowMs)
   local woke = {}
-  if pauseOf(PAUSE, g.name) then
-    -- A paused group hands out no slot: its entries keep their places until \`resume\` (or the end of the pause).
-    return woke
-  end
+  -- A paused group hands out no slot: no entry is woken for the first time, the entries keep their places
+  -- until \`resume\` (or the end of the pause). The entries woken BEFORE the pause are still checked (and
+  -- woken again) when due: a job that waits in its queue through the pause keeps its entry only by the
+  -- renewals those checks bring, so without them it would lose its place after \`windowMs\`.
+  local paused = pauseOf(PAUSE, g.name)
   local length = redis.call('ZCARD', g.l)
   if length == 0 then
     return woke
@@ -237,7 +250,7 @@ local function handOff(g, limit, retryMs, windowMs)
       else
         live = live + 1
         local notBefore, mode, interval = readStamp(g, member)
-        if not notBefore or now >= notBefore then
+        if notBefore and now >= notBefore or not notBefore and not paused then
           if not deadline or tonumber(deadline) > cap then
             setDeadline(g, member, cap)
             deadline = cap
@@ -290,18 +303,12 @@ local function settle(g, deadline)
     return
   end
   redis.call('ZADD', LHEAD, head[2], g.name)
-  -- A 0.12 instance extends the line's keys without the order: the order follows the line here.
-  local lineTtl = redis.call('PTTL', g.l)
-  if lineTtl > 0 and redis.call('PTTL', g.lp) < lineTtl then
-    redis.call('PEXPIRE', g.lp, lineTtl)
-  end
   if deadline then
     local ttl = math.max(1, deadline - now)
     if redis.call('PTTL', g.l) < ttl then
       redis.call('PEXPIRE', g.l, ttl)
       redis.call('PEXPIRE', g.ld, ttl)
       redis.call('PEXPIRE', g.lm, ttl)
-      redis.call('PEXPIRE', g.lp, ttl)
       redis.call('ZADD', IDX, asScore(deadline), g.name)
     end
     for _, key in ipairs({ IDX, LT, LTD, LHEAD }) do
@@ -310,6 +317,8 @@ local function settle(g, deadline)
       end
     end
   end
+  -- A 0.12 instance extends the line's keys without the order: the order follows the line here.
+  keepOrder(g)
 end
 -- The member of a ticket in this group's line, if the entry is that ticket's.
 local function memberOf(g, ticket)

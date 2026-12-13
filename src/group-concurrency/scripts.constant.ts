@@ -342,10 +342,16 @@ return 1
   /**
    * Pause a group. KEYS: the prefix's pauses (score — when the pause ends, 0 — never by itself), their
    * starts (score — when the pause began). ARGV: group name, duration ms (0 — no end). A group that is
-   * already paused keeps its start and gets the new end. Reply `{since, until}` (until 0 — no end).
+   * already paused keeps its start and gets the new end. A pause whose end has passed but that nobody
+   * removed yet is replaced by a new one (a new start). Reply `{since, until, ended}` (until 0 — no end;
+   * ended 1 — an ended pause was replaced, so the caller reports its end before the new pause).
    */
   pause: `${PRELUDE}
 local live = pauseOf(KEYS[1], ARGV[1])
+local ended = 0
+if not live and redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+  ended = 1
+end
 local ends = 0
 if tonumber(ARGV[2]) > 0 then
   ends = now + tonumber(ARGV[2])
@@ -356,19 +362,27 @@ if live then
 else
   redis.call('ZADD', KEYS[2], now, ARGV[1])
 end
-return {redis.call('ZSCORE', KEYS[2], ARGV[1]), ends}
+return {redis.call('ZSCORE', KEYS[2], ARGV[1]), ends, ended}
 `,
   /**
    * Resume a group, without a line hand-off (a `GroupConcurrency` without `line`). KEYS: the pauses, their
    * starts, the waiter queue, waiter registration deadlines. ARGV: group name, the group channel. Removes
-   * the pause and, if it was live, wakes the first live waiter of `acquireWaiting` (the taker wakes the
-   * next ones by the free slots). Reply: 1 — the group was paused, 0 — it was not.
+   * the pause and, if there was one (live, or over by time and not removed yet: nobody has woken anyone
+   * since it ended), wakes the first live waiter of `acquireWaiting` (the taker wakes the next ones by the
+   * free slots). Reply: 1 — the group was paused, 2 — its pause had ended by itself (the caller reports
+   * that end), 0 — it was not paused.
    */
   resume: `${PRELUDE}
 local live = pauseOf(KEYS[1], ARGV[1])
+local was = 0
+if live then
+  was = 1
+elseif redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+  was = 2
+end
 redis.call('ZREM', KEYS[1], ARGV[1])
 redis.call('ZREM', KEYS[2], ARGV[1])
-if not live then
+if was == 0 then
   return 0
 end
 for _, member in ipairs(redis.call('ZRANGEBYSCORE', KEYS[4], '-inf', now)) do
@@ -379,7 +393,7 @@ local head = redis.call('ZRANGE', KEYS[3], 0, 0)
 if head[1] then
   redis.call('PUBLISH', ARGV[2], head[1])
 end
-return 1
+return was
 `,
   /**
    * KEYS: the pauses, their starts. ARGV: group name. The group's live pause as `{since, until}` (until 0 —

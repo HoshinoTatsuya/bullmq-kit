@@ -387,7 +387,8 @@ return 0
    * Release with hand-off. KEYS: the prefix keys, holders, line, deadlines, metadata, order, waiter queue,
    * waiter deadlines. ARGV: holder, waiter channel, retry ms, claim window ms, group name. Releases the
    * slot, wakes the first live waiter of `acquireWaiting` as `releaseNotify` does, and wakes the entitled
-   * line entries by the last limit a claim or a park saw — neither while the group is paused. The
+   * line entries by the last limit a claim or a park saw — neither while the group is paused (then only the
+   * due checks of entries woken before the pause run). The
    * hand-off runs even if the holder held nothing: a slot freed by expiry is handed off by the next release
    * in the group. Reply `{removed, expired, woke}`.
    */
@@ -420,17 +421,24 @@ return {removed, expiredEntries, woke}
   /**
    * Resume a group with a line. KEYS: the prefix keys, holders, line, deadlines, metadata, order, waiter
    * queue, waiter deadlines, the starts of the pauses. ARGV: group name, waiter channel, retry ms, claim
-   * window ms. Removes the pause and, if it was live, wakes the first live waiter of `acquireWaiting` and
-   * the entitled entries of the line by its last limit at once (not at the next sweep). Reply `{was
-   * paused (1/0), expired, woke}`.
+   * window ms. Removes the pause and, if there was one (live, or over by time and not removed yet: nothing
+   * has handed the line off since it ended), wakes the first live waiter of `acquireWaiting` and the
+   * entitled entries of the line by its last limit at once (not at the next sweep). Reply `{was (1 — the
+   * group was paused, 2 — its pause had ended by itself and the caller reports that end, 0 — not paused),
+   * expired, woke}`.
    */
   resume: `${LINE_PRELUDE}
 local g = lineOf(6, ARGV[1])
-local live = pauseOf(PAUSE, g.name)
+local was = 0
+if pauseOf(PAUSE, g.name) then
+  was = 1
+elseif redis.call('ZSCORE', PAUSE, g.name) then
+  was = 2
+end
 redis.call('ZREM', PAUSE, g.name)
 redis.call('ZREM', KEYS[13], g.name)
 local woke = {}
-if live then
+if was ~= 0 then
   for _, member in ipairs(redis.call('ZRANGEBYSCORE', KEYS[12], '-inf', now)) do
     redis.call('ZREM', KEYS[11], member)
   end
@@ -449,10 +457,6 @@ if live then
     end
     settle(g)
   end
-end
-local was = 0
-if live then
-  was = 1
 end
 return {was, expiredEntries, woke}
 `,
