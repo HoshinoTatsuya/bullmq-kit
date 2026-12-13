@@ -1065,7 +1065,24 @@ describeRedis('OrphanedJobsCleanup on BullMQ [needs REDIS_TEST_URL]', () => {
     await orphan('done1');
     await redis.zadd(`${prefix()}:completed`, Date.now(), 'done1');
     await orphan('lost');
-    const monitor = await redis.monitor();
+    // A MONITOR connection with an error listener from the start (as ioredis's own \`monitor()\` makes it
+    // otherwise): ioredis enters monitor mode a microtask after the server's OK, and lines in the same read
+    // before that, or still in flight when the connection closes, are parsed as replies and emitted as
+    // connection errors — unhandled, they fail whichever test runs next. Neither can be this test's own
+    // commands (sent after the connection monitors, counted up to the marker), so errors count only while
+    // measuring and are asserted to be none.
+    const monitor = redis.duplicate({ monitor: true, lazyConnect: false });
+    const monitorErrors: Error[] = [];
+    let measuring = false;
+    monitor.on('error', (error: Error) => {
+      if (measuring) {
+        monitorErrors.push(error);
+      }
+    });
+    await new Promise<void>((resolve) => {
+      monitor.once('monitoring', () => resolve());
+    });
+    measuring = true;
     const lpos: string[] = [];
     const marker = `monitor-end-${prefix()}`;
     let seenMarker: () => void = () => undefined;
@@ -1091,9 +1108,11 @@ describeRedis('OrphanedJobsCleanup on BullMQ [needs REDIS_TEST_URL]', () => {
       await redis.echo(marker);
       await ended;
     } finally {
+      measuring = false;
       monitor.disconnect();
     }
 
+    expect(monitorErrors).toEqual([]);
     // Fixture control: completed really did not get into the snapshot.
     expect(report.unsnapshottedIndexes).toContain(`${prefix()}:completed`);
     expect(report.kept.alive).toBe(1);
