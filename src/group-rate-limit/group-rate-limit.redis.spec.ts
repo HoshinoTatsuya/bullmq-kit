@@ -101,16 +101,22 @@ describeRedis('GroupRateLimit [needs REDIS_TEST_URL]', () => {
   });
 
   /**
-   * The script with the server clock replaced by ARGV (the only change), on real Redis Lua: a take
-   * exactly `retryAfterMs` after a refusal must be granted. With milliseconds plus a fraction
-   * stored by `tostring` about 2 % of such takes were refused once more with `wait = 1`.
+   * The script with the server clock replaced by ARGV, on real Redis Lua: a take exactly
+   * `retryAfterMs` after a refusal must be granted. With milliseconds plus a fraction stored by
+   * `tostring` about 2 % of such takes were refused once more with `wait = 1`. The key's expiry goes
+   * too: it is set in the server's REAL milliseconds (about 3 ms for 997 per 3 ms), while this clock is
+   * virtual, so under a loaded machine the key expired between two takes, the next take found a full
+   * bucket, and the bucket "never drained". The test deletes its keys itself.
    */
   it('a take exactly retryAfterMs after the refusal is granted (server clock replaced by ARGV)', async () => {
-    const clocked = RATE_LIMIT_SCRIPTS.take.replace(
-      "local t = redis.call('TIME')",
-      'local t = { ARGV[4], ARGV[5] }',
-    );
-    expect(clocked).not.toBe(RATE_LIMIT_SCRIPTS.take);
+    const expiry =
+      "  redis.call('PEXPIRE', KEYS[1], math.max(1, math.ceil((capacity - tokens) / (perUs * 1000))))\n";
+    expect(RATE_LIMIT_SCRIPTS.take).toContain(expiry);
+    const clocked = RATE_LIMIT_SCRIPTS.take
+      .replace("local t = redis.call('TIME')", 'local t = { ARGV[4], ARGV[5] }')
+      .replace(expiry, '');
+    expect(clocked).not.toContain('TIME');
+    expect(clocked).not.toContain('PEXPIRE');
     const take = async (key: string, limit: number, intervalMs: number, atUs: bigint) =>
       (await redis.eval(
         clocked,
