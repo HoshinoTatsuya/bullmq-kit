@@ -90,29 +90,44 @@ describeRedis('OrphanedJobsCleanup: run [needs REDIS_TEST_URL]', () => {
    * live ones: orphans further along the page were never cleaned up.
    */
   it('a SCAN page larger than the hash cap: the next run continues from the position inside the page', async () => {
-    for (let i = 0; i < 100; i += 1) {
-      await live(`live-${i}`);
+    // A logical database of its own: the page is the whole database, and the other specs fill database 0
+    // of the same server — SCAN with COUNT 10,000 covers it in one page only while it holds fewer keys
+    // than that (on CI it held more, and the fixture control below failed). Only this test uses it.
+    const own = new Redis(url as string, { db: 9, maxRetriesPerRequest: null });
+    try {
+      await own.flushdb();
+      await own.hset(`${prefix()}:meta`, await redis.hgetall(`${prefix()}:meta`));
+      const hash = (jobId: string) =>
+        own.hset(`${prefix()}:${jobId}`, { ...JOB_SHAPE, timestamp: String(Date.now() - 600_000) });
+      for (let i = 0; i < 100; i += 1) {
+        await hash(`live-${i}`);
+        await own.zadd(`${prefix()}:completed`, 1, `live-${i}`);
+      }
+      for (const id of ['lost-a', 'lost-b', 'lost-c']) {
+        await hash(id);
+      }
+      // Fixture control: all keys of the queue come in one page.
+      const [cursor, keys] = await own.scan('0', 'MATCH', `${prefix()}:*`, 'COUNT', 10_000);
+      expect(cursor).toBe('0');
+      expect(keys).toHaveLength(105);
+      const cleanup = new OrphanedJobsCleanup(own, {
+        queuePrefixes: [prefix()],
+        maxJobsPerRun: 10,
+        scanCount: 10_000,
+      });
+      let deleted = 0;
+      let runs = 0;
+      for (; runs < 15 && deleted < 3; runs += 1) {
+        deleted += (await cleanup.run()).deleted;
+      }
+      expect(deleted).toBe(3);
+      // No more runs than needed to walk the page by 10: 103 hashes → 11.
+      expect(runs).toBeLessThanOrEqual(11);
+      expect(await own.zcard(`${prefix()}:completed`)).toBe(100);
+    } finally {
+      await own.flushdb();
+      await own.quit();
     }
-    for (const id of ['lost-a', 'lost-b', 'lost-c']) {
-      await orphan(id);
-    }
-    // Fixture control: all keys of the queue come in one page.
-    const [cursor] = await redis.scan('0', 'MATCH', `${prefix()}:*`, 'COUNT', 10_000);
-    expect(cursor).toBe('0');
-    const cleanup = new OrphanedJobsCleanup(redis, {
-      queuePrefixes: [prefix()],
-      maxJobsPerRun: 10,
-      scanCount: 10_000,
-    });
-    let deleted = 0;
-    let runs = 0;
-    for (; runs < 15 && deleted < 3; runs += 1) {
-      deleted += (await cleanup.run()).deleted;
-    }
-    expect(deleted).toBe(3);
-    // No more runs than needed to walk the page by 10: 103 hashes → 11.
-    expect(runs).toBeLessThanOrEqual(11);
-    expect(await redis.zcard(`${prefix()}:completed`)).toBe(100);
   });
 
   it('scanClients as a function is called on every run (after a failover the walk goes over the new nodes)', async () => {
