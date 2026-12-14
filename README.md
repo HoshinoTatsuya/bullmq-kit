@@ -814,6 +814,10 @@ The substitution is jest's `moduleNameMapper` (`BULLMQ_UNDER_TEST`, `IOREDIS_UND
 
 Benchmarks are in [`bench/`](./bench) (`pnpm build && scripts/with-redis.sh node bench/<script>.cjs`).
 
+## Security
+
+Report vulnerabilities privately, as described in [SECURITY.md](./SECURITY.md); please do not open a public issue for one.
+
 ## License
 
 [MIT](./LICENSE) © 2026 Hoshino Tatsuya

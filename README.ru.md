@@ -814,6 +814,10 @@ pnpm run build
 
 Бенчмарки — в [`bench/`](./bench) (`pnpm build && scripts/with-redis.sh node bench/<script>.cjs`).
 
+## Безопасность
+
+Об уязвимостях сообщайте закрыто, как описано в [SECURITY.md](./SECURITY.md); пожалуйста, не открывайте для этого публичный issue.
+
 ## Лицензия
 
 [MIT](./LICENSE) © 2026 Hoshino Tatsuya

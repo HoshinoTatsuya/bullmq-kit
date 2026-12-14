@@ -1,6 +1,6 @@
 {
   "name": "@hoshinotatsuya/bullmq-kit",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "description": "A production ops kit for open-source BullMQ: Redis-backed concurrency, rate and fair-share limits per group, parking with pause, size cap and priorities per group, graceful Worker shutdown, a dead-letter queue, orphaned job cleanup and queue inspection.",
   "keywords": [
     "bullmq",

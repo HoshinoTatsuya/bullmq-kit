@@ -5,6 +5,12 @@ All notable changes to this package are documented here. The format follows
 [semantic versioning](https://semver.org/) with the pre-1.0 convention that a
 minor version may break the API (each such version has a **Migration** section).
 
+## [0.13.2] — 2026-12-14
+
+### Documentation
+- `SECURITY.md`: how to report a vulnerability privately (a GitHub private security advisory), what to
+  expect and which versions get fixes; both READMEs link it.
+
 ## [0.13.1] — 2026-12-13
 
 Documentation only; the code is that of 0.13.0.
