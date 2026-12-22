@@ -172,9 +172,10 @@ describeRedis('GroupConcurrency parking at scale [needs REDIS_TEST_URL]', () => 
     expect(peak).toBeLessThanOrEqual(64);
     // Fixture control: the sweep found most entries due (one confirmed just before it is not due yet).
     expect(wakes).toBeGreaterThan(GROUPS * PER_GROUP * 0.9);
-    // A wake still waiting for its place is replaced by the newer one, not queued a second time: at most one
-    // wake per entry after the sweep began, plus the claims' wakes already running then (at most 64).
-    expect(wakes).toBeLessThanOrEqual(GROUPS * PER_GROUP + 64);
+    // A wake still waiting for its place is replaced by the newer one, not queued a second time. The claims'
+    // wakes that START before the sweep's script answers are woken again by design (their stamp is older), and
+    // how many do depends on the machine; queuing every waiting wake twice gives close to 2 per entry.
+    expect(wakes).toBeLessThanOrEqual(GROUPS * PER_GROUP * 1.1);
   }, 300_000);
 
   it('lineSummary: the oldest head is exact in every call, also outside the sample and past an expired head', async () => {
