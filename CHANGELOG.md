@@ -5,6 +5,12 @@ All notable changes to this package are documented here. The format follows
 [semantic versioning](https://semver.org/) with the pre-1.0 convention that a
 minor version may break the API (each such version has a **Migration** section).
 
+## [Unreleased]
+
+### Documentation
+
+- README: `@sparq/bullmq-groups` in the comparison table.
+
 ## [0.13.2] — 2026-12-14
 
 ### Documentation
